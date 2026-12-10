@@ -1003,6 +1003,7 @@ struct common_speculative_impl_draft_dflash : public common_speculative_impl {
 
     // block-internal attention
     bool causal_attn = false;
+    enum llama_layer_inp_feature target_feature = LLAMA_LAYER_INP_FEATURE_DEFAULT;
 
     const int32_t * target_layer_ids   = nullptr; // model_dft's extract layer indices
     uint32_t        target_layer_ids_n = 0;
@@ -1058,12 +1059,22 @@ protected:
         // read the trained block size from the dflash.block_size metadata key
         block_size = 16;
         {
-            char buf[32] = {};
+            char buf[64] = {};
             if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
                 block_size = std::atoi(buf);
             }
             if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
                 causal_attn = std::strcmp(buf, "true") == 0;
+            }
+            if (llama_model_meta_val_str(model_dft, "dflash.target_feature", buf, sizeof(buf)) >= 0 && buf[0] != '\0') {
+                if (std::strcmp(buf, "hc_mixed") == 0) {
+                    target_feature = LLAMA_LAYER_INP_FEATURE_HC_MIXED;
+                } else if (std::strcmp(buf, "hc_mean") == 0 || std::strcmp(buf, "default") == 0) {
+                    target_feature = LLAMA_LAYER_INP_FEATURE_DEFAULT;
+                } else {
+                    LOG_ERR("%s: unsupported dflash.target_feature='%s'\n", __func__, buf);
+                    GGML_ABORT("unsupported dflash.target_feature");
+                }
             }
         }
 
@@ -1071,8 +1082,9 @@ protected:
 
         LOG_INF("%s: adding speculative implementation '%s'\n", __func__, common_speculative_type_to_str(type).c_str());
         LOG_INF("%s: - n_max=%d, n_min=%d, p_min=%.2f\n", __func__, this->params.n_max, this->params.n_min, this->params.p_min);
-        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u\n", __func__,
-                block_size, mask_token_id, target_layer_ids_n);
+        LOG_INF("%s: - block_size=%d, mask_token_id=%d, n_extract=%u, causal=%s, target_feature=%s\n", __func__,
+                block_size, mask_token_id, target_layer_ids_n, causal_attn ? "true" : "false",
+                target_feature == LLAMA_LAYER_INP_FEATURE_HC_MIXED ? "hc_mixed" : "default");
     }
 
     void init(const dflash_options & opt) {
@@ -1084,9 +1096,8 @@ protected:
         const int32_t n_swa_dft = llama_model_n_swa(model_dft);
 
         {
-            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_meta_val_str(model_dft, "dflash.hyper_connection.count", nullptr, 0) >= 0;
+            const bool is_swa_bounded = n_swa_dft > 1 && llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft);
             if (is_swa_bounded) {
-                GGML_ASSERT(llama_model_n_layer(model_dft) == llama_model_n_layer_swa(model_dft));
                 swa_bound = n_swa_dft - 1 + (int32_t) llama_n_rs_seq(ctx_tgt);
             }
         }
@@ -1129,6 +1140,7 @@ protected:
         }
 
         // turn on extraction of the target layers' input embeddings
+        llama_set_embeddings_layer_inp_feature(ctx_tgt, target_feature);
         for (uint32_t k = 0; k < target_layer_ids_n; ++k) {
             llama_set_embeddings_layer_inp(ctx_tgt, (uint32_t) target_layer_ids[k], true);
         }

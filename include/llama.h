@@ -1209,6 +1209,15 @@ extern "C" {
     // Row r holds the token at batch index r, layers in ascending layer id order.
     LLAMA_API void llama_set_embeddings_layer_inp_dev(struct llama_context * ctx, bool value);
 
+    // Feature source exported by llama_set_embeddings_layer_inp() for hyper-connection models (e.g. qwen4exp)
+    enum llama_layer_inp_feature {
+        LLAMA_LAYER_INP_FEATURE_DEFAULT  = 0,
+        LLAMA_LAYER_INP_FEATURE_HC_MIXED = 1,
+    };
+
+    // Select which per-layer feature is exported for llama_set_embeddings_layer_inp()
+    LLAMA_API void llama_set_embeddings_layer_inp_feature(struct llama_context * ctx, enum llama_layer_inp_feature feature);
+
     // Whether decode accepts entries added with llama_batch_ext_add_embd_row()
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);

@@ -11,6 +11,8 @@
 #include <Metal/Metal.h>
 
 #include <stdatomic.h>
+#include <sys/sysctl.h>
+#include <time.h>
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -974,19 +976,39 @@ struct ggml_metal_rsets {
     NSLock * lock;
 
     NSMutableArray * data;
+    NSMutableArray * bufs;
 
     // number of seconds since the last graph computation
     // keep the residency sets wired for that amount of time to avoid being collected by the OS
     int keep_alive_s;
+    int keepalive_ms;
     int loops_per_s;
     int time_per_loop_ms;
 
+    id<MTLComputePipelineState> ka_pipeline;
+    id<MTLBuffer>               ka_buf;
+
     // background heartbeat thread to keep the residency sets alive
-    atomic_bool d_stop;
-    atomic_int  d_loop;
+    atomic_bool           d_stop;
+    atomic_int            d_loop;
+    atomic_uint_least64_t last_active_ns;
 
     dispatch_group_t d_group;
 };
+
+static bool ggml_metal_vm_under_pressure(void) {
+#if TARGET_OS_OSX
+    int lvl = 0;
+    size_t len = sizeof(lvl);
+    return sysctlbyname("kern.memorystatus_vm_pressure_level", &lvl, &len, NULL, 0) == 0 && lvl > 1;
+#else
+    return false;
+#endif
+}
+
+static uint64_t ggml_metal_uptime_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
 
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
 static void ggml_metal_dummy_work(ggml_metal_device_t dev) {
@@ -1018,6 +1040,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
 
     res->lock = [[NSLock alloc] init];
     res->data = [[NSMutableArray alloc] init];
+    res->bufs = [[NSMutableArray alloc] init];
 
     // by default keep the memory wired for 3 minutes
     res->keep_alive_s = 3*60;
@@ -1031,39 +1054,103 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
         res->keep_alive_s = 3*60;
     }
 
+    // useResource GPU residency keep-alive (works on macOS 14 Sonoma & macOS 15+, prevents idle GPU page eviction)
+    res->keepalive_ms = 250;
+    const char * GGML_METAL_KEEPALIVE_MS = getenv("GGML_METAL_KEEPALIVE_MS");
+    if (GGML_METAL_KEEPALIVE_MS) {
+        res->keepalive_ms = atoi(GGML_METAL_KEEPALIVE_MS);
+    }
+
+    if (res->keepalive_ms > 0 && dev->mtl_device != nil && dev->mtl_queue != nil) {
+        @autoreleasepool {
+            NSError * err = nil;
+            id<MTLLibrary> lib = [dev->mtl_device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void ggml_metal_keepalive(device uint * b [[buffer(0)]]) { b[0] += 1u; }\n"
+                                                               options:nil
+                                                                 error:&err];
+            id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ggml_metal_keepalive"] : nil;
+            if (fn) {
+                res->ka_pipeline = [dev->mtl_device newComputePipelineStateWithFunction:fn error:&err];
+                res->ka_buf      = [dev->mtl_device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+            }
+            if (fn)  { [fn  release]; }
+            if (lib) { [lib release]; }
+        }
+    }
+
     res->time_per_loop_ms = 5;
     res->loops_per_s = 1000/res->time_per_loop_ms;
 
-    GGML_LOG_INFO("%s: creating a residency set collection (keep_alive = %d s)\n", __func__, res->keep_alive_s);
+    GGML_LOG_INFO("%s: creating a residency set collection (keep_alive = %d s, useResource_ka = %d ms)\n",
+                  __func__, res->keep_alive_s, res->ka_pipeline ? res->keepalive_ms : 0);
 
     atomic_store_explicit(&res->d_stop, false, memory_order_relaxed);
     atomic_store_explicit(&res->d_loop, res->loops_per_s*res->keep_alive_s, memory_order_relaxed);
+    atomic_store_explicit(&res->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
 
     res->d_group = dispatch_group_create();
 
-    // start a background thread that periodically requests residency for all the currently active sets in the collection
-    // the requests stop after a certain amount of time (keep_alive_s) of inactivity
+    id<MTLCommandQueue> mtl_queue = dev->mtl_queue;
+
+    // start a background thread that periodically requests residency and issues lightweight useResource keep-alive
+    // pauses automatically under macOS VM pressure and stops after keep_alive_s of inactivity
     dispatch_queue_t d_queue = dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     dispatch_group_async(res->d_group, d_queue, ^{
+        uint64_t last_ka_ns = ggml_metal_uptime_ns();
+        const uint64_t ka_interval_ns = res->keepalive_ms > 0 ? (uint64_t) res->keepalive_ms * 1000000ULL : 0ULL;
+        const uint64_t ka_window_ns   = (uint64_t) res->keep_alive_s * 1000000000ULL;
+
+        while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
-        if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-              while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
-                  if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
-                      [res->lock lock];
+            if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+                if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
+                    [res->lock lock];
 
-                      for (int i = 0; i < (int) res->data.count; ++i) {
-                          [res->data[i] requestResidency];
-                      }
+                    for (int i = 0; i < (int) res->data.count; ++i) {
+                        [res->data[i] requestResidency];
+                    }
 
-                      atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
+                    atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
-                      [res->lock unlock];
-                  }
-
-                  usleep(res->time_per_loop_ms * 1000);
-              }
-        }
+                    [res->lock unlock];
+                }
+            }
 #endif
+            if (ka_interval_ns > 0 && res->ka_pipeline != nil && res->ka_buf != nil && mtl_queue != nil) {
+                const uint64_t now_ns  = ggml_metal_uptime_ns();
+                const uint64_t last_ns = atomic_load_explicit(&res->last_active_ns, memory_order_relaxed);
+                const uint64_t idle_ns = now_ns > last_ns ? (now_ns - last_ns) : 0ULL;
+
+                if (idle_ns >= ka_interval_ns && idle_ns <= ka_window_ns &&
+                    (now_ns - last_ka_ns) >= ka_interval_ns && !ggml_metal_vm_under_pressure()) {
+                    @autoreleasepool {
+                        NSArray * snapshot = nil;
+                        [res->lock lock];
+                        if (res->bufs.count > 0) {
+                            snapshot = [res->bufs copy];
+                        }
+                        [res->lock unlock];
+
+                        if (snapshot != nil) {
+                            id<MTLCommandBuffer> cb = [mtl_queue commandBuffer];
+                            id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+                            [en setComputePipelineState:res->ka_pipeline];
+                            [en setBuffer:res->ka_buf offset:0 atIndex:0];
+                            for (id<MTLBuffer> b in snapshot) {
+                                [en useResource:b usage:MTLResourceUsageRead];
+                            }
+                            [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                            [en endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                            [snapshot release];
+                            last_ka_ns = ggml_metal_uptime_ns();
+                        }
+                    }
+                }
+            }
+
+            usleep(res->time_per_loop_ms * 1000);
+        }
     });
 
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
@@ -1091,6 +1178,9 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     dispatch_group_wait(rsets->d_group, DISPATCH_TIME_FOREVER);
     dispatch_release(rsets->d_group);
 
+    if (rsets->ka_pipeline) { [rsets->ka_pipeline release]; }
+    if (rsets->ka_buf)      { [rsets->ka_buf      release]; }
+    [rsets->bufs release];
     [rsets->data release];
     [rsets->lock release];
 
@@ -1601,6 +1691,25 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
     }
 
     atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
+    atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
+}
+
+static void ggml_metal_device_rsets_buf_add(ggml_metal_device_t dev, id<MTLBuffer> mbuf) {
+    if (dev->rsets == NULL || mbuf == nil) {
+        return;
+    }
+    [dev->rsets->lock lock];
+    [dev->rsets->bufs addObject:mbuf];
+    [dev->rsets->lock unlock];
+}
+
+static void ggml_metal_device_rsets_buf_rm(ggml_metal_device_t dev, id<MTLBuffer> mbuf) {
+    if (dev->rsets == NULL || mbuf == nil) {
+        return;
+    }
+    [dev->rsets->lock lock];
+    [dev->rsets->bufs removeObjectIdenticalTo:mbuf];
+    [dev->rsets->lock unlock];
 }
 
 struct ggml_metal_event {
@@ -2457,6 +2566,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
     }
 
     ggml_metal_device_rsets_add(dev, res->rset);
+    for (int i = 0; i < res->n_buffers; i++) {
+        ggml_metal_device_rsets_buf_add(dev, res->buffers[i].metal);
+    }
 
     //ggml_metal_log_allocated_size(device, size_aligned);
 
@@ -2554,6 +2666,9 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
     }
 
     ggml_metal_device_rsets_add(dev, res->rset);
+    for (int i = 0; i < res->n_buffers; i++) {
+        ggml_metal_device_rsets_buf_add(dev, res->buffers[i].metal);
+    }
 
     return res;
 }
@@ -2563,6 +2678,7 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
         for (int i = 0; i < buf->n_buffers; i++) {
+            ggml_metal_device_rsets_buf_rm(buf->dev, buf->buffers[i].metal);
             ggml_metal_device_bp_q8_0_invalidate(buf->dev, buf->buffers[i].metal);
             [buf->buffers[i].metal release];
         }

@@ -12,6 +12,26 @@
 
 #import <Metal/Metal.h>
 
+#include <time.h>
+
+static inline void ggml_metal_wait_cmd_buf(id<MTLCommandBuffer> cb, uint64_t spin_wait_ns) {
+    if (spin_wait_ns > 0) {
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while ([cb status] < MTLCommandBufferStatusCompleted) {
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 >= spin_wait_ns) {
+                break;
+            }
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+        if ([cb status] >= MTLCommandBufferStatusCompleted) {
+            return;
+        }
+    }
+    [cb waitUntilCompleted];
+}
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -40,6 +60,8 @@ struct ggml_metal {
 
     bool use_concurrency;
     bool use_graph_optimize;
+
+    uint64_t spin_wait_ns;
 
     int debug_graph;
 
@@ -152,6 +174,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
             res->use_graph_optimize = false;
         }
 
+        {
+            const char * val = getenv("GGML_METAL_SPIN_MS");
+            const int spin_ms = val ? atoi(val) : 20;
+            res->spin_wait_ns = spin_ms > 0 ? (uint64_t) spin_ms * 1000000ULL : 0ULL;
+        }
+
         res->finfo = ggml_metal_device_get_fusion_info(dev);
         if (ggml_metal_fusion_info_stats(res->finfo)) {
             ggml_metal_fusion_info_labels_init(res->finfo);
@@ -161,6 +189,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         GGML_LOG_INFO("%s: use fusion         = %s\n", __func__, ggml_metal_fusion_info_enabled(res->finfo) ? "true" : "false");
         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+        GGML_LOG_INFO("%s: spin wait          = %llu ms\n", __func__, (unsigned long long) (res->spin_wait_ns / 1000000ULL));
 
         res->capture_compute = 0;
         res->capture_started = false;
@@ -254,7 +283,7 @@ const char * ggml_metal_get_name(ggml_metal_t ctx) {
 void ggml_metal_synchronize(ggml_metal_t ctx) {
     // wait for any backend operations to finish
     if (ctx->cmd_buf_last) {
-        [ctx->cmd_buf_last waitUntilCompleted];
+        ggml_metal_wait_cmd_buf(ctx->cmd_buf_last, ctx->spin_wait_ns);
         ctx->cmd_buf_last = nil;
     }
 

@@ -870,12 +870,13 @@ static constexpr int     GGML_METAL_MMA_TILE          = 8;
 static constexpr int     GGML_METAL_MMA_NT_MAX        = 4;
 static constexpr int     GGML_METAL_MMA_SMEM_MAX      = 16384;
 
-// simdgroups per threadgroup for at most FEW_ROWS, at most MANY_ROWS, and more src0 rows
+// simdgroups per threadgroup tuned for Apple M3 Pro (18-core GPU):
+// avoids 512-thread / 16KB-smem occupancy cliffs that hurt <=6144-row layers on mid-core Apple GPUs.
 static constexpr int64_t GGML_METAL_MMA_FEW_ROWS      = 64;
-static constexpr int64_t GGML_METAL_MMA_MANY_ROWS     = 6144;
-static constexpr int     GGML_METAL_MMA_NSG_FEW_ROWS  = 32;
-static constexpr int     GGML_METAL_MMA_NSG_MID_ROWS  = 16;
-static constexpr int     GGML_METAL_MMA_NSG_MANY_ROWS = 8;
+static constexpr int64_t GGML_METAL_MMA_MANY_ROWS     = 4096;
+static constexpr int     GGML_METAL_MMA_NSG_FEW_ROWS  = 16;
+static constexpr int     GGML_METAL_MMA_NSG_MID_ROWS  = 8;
+static constexpr int     GGML_METAL_MMA_NSG_MANY_ROWS = 4;
 
 struct ggml_metal_mma_tiling {
     int nsg; // simdgroups per threadgroup, each over a slice of K

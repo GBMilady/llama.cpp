@@ -1662,8 +1662,82 @@ void kernel_mul_mv_q4_K_f32_impl(
     const uint64_t offset0 = first_row*args.nb01 + (i12/FC_mul_mv_r2)*args.nb02 + (i13/FC_mul_mv_r3)*args.nb03;
     const uint64_t offset1 =        r1*args.nb11 + (i12        )*args.nb12 + (i13        )*args.nb13;
 
+    device const float * y = (device const float *) (src1 + offset1);
+
+    // Compile-time specialized fast path via FC_mul_mv_split for nb == 2 (ne00 == 512, e.g. Qwen4 MoE ffn_down_exps):
+    // standard ix = tiisg/8 leaves lanes 16..31 completely idle. Split the SIMDgroup into two
+    // 16-lane half-warps so half 0 computes row 0 and half 1 computes row 1 in parallel (100% active lanes, zero extra registers on nb != 2).
+    if (FC_mul_mv_split) {
+        const short half_id = tiisg >> 4;        // 0 or 1 -> row within nr0
+        const short h_ix    = (tiisg & 15) >> 3; // 0 or 1 -> block ib
+        const short h_it    = tiisg & 7;         // 0..7
+        const short h_iq    = h_it >> 2;         // 0 or 1
+        const short h_ir    = h_it & 3;          // 0..3
+
+        const int row_idx = first_row + half_id;
+        float sumf_h = 0.f;
+
+        if (row_idx < args.ne0) {
+            device const float * y4 = y + h_ix * QK_K + 64 * h_iq + 8 * h_ir;
+            float yl[16];
+            float yh[16];
+            float4 sumy = {0.f, 0.f, 0.f, 0.f};
+
+            FOR_UNROLL (short i = 0; i < 8; ++i) {
+                yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
+                yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
+                yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
+                yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
+            }
+
+            device const block_q4_K * x_row = (device const block_q4_K *) (src0 + offset0 + (uint64_t) half_id * args.nb01);
+            device const uint16_t * sc = (device const uint16_t *) x_row[h_ix].scales + h_iq;
+            device const uint16_t * q1 = (device const uint16_t *) x_row[h_ix].qs + 16 * h_iq + 4 * h_ir;
+            device const uint16_t * q2 = q1 + 32;
+            device const half     * dh = &x_row[h_ix].d;
+
+            uint16_t sc16[4];
+            thread const uint8_t * sc8 = (thread const uint8_t *) sc16;
+            sc16[0] = sc[0] & kmask1;
+            sc16[1] = sc[2] & kmask1;
+            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+
+            float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+            float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+
+            FOR_UNROLL (short i = 0; i < 4; ++i) {
+                acc1[0] += yl[2*i + 0] * (q1[i] & 0x000F);
+                acc1[1] += yl[2*i + 1] * (q1[i] & 0x0F00);
+                acc1[2] += yl[2*i + 8] * (q1[i] & 0x00F0);
+                acc1[3] += yl[2*i + 9] * (q1[i] & 0xF000);
+                acc2[0] += yh[2*i + 0] * (q2[i] & 0x000F);
+                acc2[1] += yh[2*i + 1] * (q2[i] & 0x0F00);
+                acc2[2] += yh[2*i + 8] * (q2[i] & 0x00F0);
+                acc2[3] += yh[2*i + 9] * (q2[i] & 0xF000);
+            }
+
+            sumf_h = dh[0] * ((acc1[0] + 1.f/256.f * acc1[1]) * sc8[0] +
+                              (acc1[2] + 1.f/256.f * acc1[3]) * sc8[1] * 1.f/16.f +
+                              (acc2[0] + 1.f/256.f * acc2[1]) * sc8[4] +
+                              (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
+                     dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+        }
+
+        // 16-lane half-warp butterfly sum
+        sumf_h += simd_shuffle_xor(sumf_h, 8);
+        sumf_h += simd_shuffle_xor(sumf_h, 4);
+        sumf_h += simd_shuffle_xor(sumf_h, 2);
+        sumf_h += simd_shuffle_xor(sumf_h, 1);
+
+        if ((tiisg & 15) == 0 && row_idx < args.ne0) {
+            device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
+            dst_f32[row_idx] = sumf_h;
+        }
+        return;
+    }
+
     device const block_q4_K * x = (device const block_q4_K *) (src0 + offset0);
-    device const float      * y = (device const float      *) (src1 + offset1);
 
     float yl[16];
     float yh[16];

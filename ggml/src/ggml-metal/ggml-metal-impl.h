@@ -136,6 +136,7 @@
 #define FC_MUL_MV_MMA                  2300
 #define FC_TOP_K_MASK                  2400
 #define FC_GROUP_NORM                  2500
+#define FC_BP_Q8_0                     2600
 
 // op-specific constants
 #define OP_FLASH_ATTN_EXT_NQPSG 8
@@ -1488,5 +1489,14 @@ typedef struct {
 typedef struct {
     int64_t ne;
 } ggml_metal_kargs_silu_back;
+
+typedef struct {
+    uint32_t V;
+    uint32_t K;
+    uint32_t T;
+    float    margin;
+    uint64_t nb11;
+    uint64_t nb_dst1;
+} ggml_metal_kargs_bp_q8_0;
 
 #endif // GGML_METAL_IMPL

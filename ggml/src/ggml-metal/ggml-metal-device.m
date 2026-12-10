@@ -905,6 +905,43 @@ void ggml_metal_encoder_end_encoding(ggml_metal_encoder_t encoder) {
     [encoder->obj endEncoding];
 }
 
+struct ggml_metal_bp_q8_0_cache {
+    NSLock * lock;
+
+    const void * key_metal;
+    size_t       key_offs;
+    uint32_t     V;
+    uint32_t     K;
+
+    id<MTLBuffer> hi4;
+    id<MTLBuffer> d;
+    id<MTLBuffer> rho;
+    id<MTLBuffer> xnorm;
+    id<MTLBuffer> xsum;
+    id<MTLBuffer> hi_bounds;
+    id<MTLBuffer> best_bits;
+    id<MTLBuffer> thresh;
+    id<MTLBuffer> n_surv;
+    id<MTLBuffer> surv_ids;
+};
+
+static void ggml_metal_bp_q8_0_cache_release_buffers(struct ggml_metal_bp_q8_0_cache * c) {
+    if (c->hi4)       { [c->hi4       release]; c->hi4       = nil; }
+    if (c->d)         { [c->d         release]; c->d         = nil; }
+    if (c->rho)       { [c->rho       release]; c->rho       = nil; }
+    if (c->xnorm)     { [c->xnorm     release]; c->xnorm     = nil; }
+    if (c->xsum)      { [c->xsum      release]; c->xsum      = nil; }
+    if (c->hi_bounds) { [c->hi_bounds release]; c->hi_bounds = nil; }
+    if (c->best_bits) { [c->best_bits release]; c->best_bits = nil; }
+    if (c->thresh)    { [c->thresh    release]; c->thresh    = nil; }
+    if (c->n_surv)    { [c->n_surv    release]; c->n_surv    = nil; }
+    if (c->surv_ids)  { [c->surv_ids  release]; c->surv_ids  = nil; }
+    c->key_metal = NULL;
+    c->key_offs  = 0;
+    c->V         = 0;
+    c->K         = 0;
+}
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -921,6 +958,9 @@ struct ggml_metal_device {
 
     // shared fusion debugging context
     struct ggml_metal_fusion_info * finfo;
+
+    // cached sidecar + scratch buffers for exact 2-stage bit-plane Q8_0 LM head
+    struct ggml_metal_bp_q8_0_cache * bp_cache;
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -1324,6 +1364,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                     snprintf(dev->props.desc, sizeof(dev->props.desc), "%s", gpu_name);
                 }
 
+                dev->bp_cache = calloc(1, sizeof(struct ggml_metal_bp_q8_0_cache));
+                dev->bp_cache->lock = [[NSLock alloc] init];
+
                 dev->library = ggml_metal_library_init(dev);
                 if (!dev->library) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
@@ -1391,6 +1434,15 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
     assert(dev != NULL);
 
     @autoreleasepool {
+        if (dev->bp_cache) {
+            [dev->bp_cache->lock lock];
+            ggml_metal_bp_q8_0_cache_release_buffers(dev->bp_cache);
+            [dev->bp_cache->lock unlock];
+            [dev->bp_cache->lock release];
+            free(dev->bp_cache);
+            dev->bp_cache = NULL;
+        }
+
         ggml_metal_fusion_info_free(dev->finfo);
 
         ggml_metal_rsets_free(dev->rsets);
@@ -1422,6 +1474,97 @@ void * ggml_metal_device_get_queue(ggml_metal_device_t dev) {
 
 ggml_metal_library_t ggml_metal_device_get_library(ggml_metal_device_t dev) {
     return dev->library;
+}
+
+static void ggml_metal_device_bp_q8_0_invalidate(ggml_metal_device_t dev, const void * metal_buf) {
+    if (!dev || !dev->bp_cache || !metal_buf) {
+        return;
+    }
+    struct ggml_metal_bp_q8_0_cache * c = dev->bp_cache;
+    [c->lock lock];
+    if (c->key_metal == metal_buf) {
+        ggml_metal_bp_q8_0_cache_release_buffers(c);
+    }
+    [c->lock unlock];
+}
+
+bool ggml_metal_device_bp_q8_0_acquire(
+        ggml_metal_device_t dev,
+        struct ggml_metal_buffer_id src0,
+        uint32_t V,
+        uint32_t K,
+        struct ggml_metal_bp_q8_0_buffers * out) {
+    if (!dev || !dev->bp_cache || !src0.metal || V == 0 || K == 0) {
+        return false;
+    }
+
+    struct ggml_metal_bp_q8_0_cache * c = dev->bp_cache;
+    [c->lock lock];
+
+    bool needs_repack = false;
+    if (c->key_metal != src0.metal || c->key_offs != src0.offs || c->V != V || c->K != K || c->hi4 == nil) {
+        ggml_metal_bp_q8_0_cache_release_buffers(c);
+
+        const size_t max_t  = 8;
+        const size_t nblk   = K >> 5;
+        const size_t ngrp   = K >> 8;
+        const MTLResourceOptions opts = MTLResourceStorageModePrivate;
+
+        const size_t sz_hi4       = (size_t) V * (K >> 1);
+        const size_t sz_d         = (size_t) V * nblk * 2;
+        const size_t sz_rho       = (size_t) V * ngrp * 2;
+        const size_t sz_xnorm     = max_t * ngrp * sizeof(float);
+        const size_t sz_xsum      = max_t * nblk * sizeof(float);
+        const size_t sz_hi_bounds = max_t * (size_t) V * sizeof(float);
+        const size_t sz_best_bits = max_t * sizeof(uint32_t);
+        const size_t sz_thresh    = max_t * sizeof(float);
+        const size_t sz_n_surv    = max_t * sizeof(uint32_t);
+        const size_t sz_surv_ids  = max_t * (size_t) V * sizeof(uint32_t);
+
+        c->hi4       = [dev->mtl_device newBufferWithLength:sz_hi4       options:opts];
+        c->d         = [dev->mtl_device newBufferWithLength:sz_d         options:opts];
+        c->rho       = [dev->mtl_device newBufferWithLength:sz_rho       options:opts];
+        c->xnorm     = [dev->mtl_device newBufferWithLength:sz_xnorm     options:opts];
+        c->xsum      = [dev->mtl_device newBufferWithLength:sz_xsum      options:opts];
+        c->hi_bounds = [dev->mtl_device newBufferWithLength:sz_hi_bounds options:opts];
+        c->best_bits = [dev->mtl_device newBufferWithLength:sz_best_bits options:opts];
+        c->thresh    = [dev->mtl_device newBufferWithLength:sz_thresh    options:opts];
+        c->n_surv    = [dev->mtl_device newBufferWithLength:sz_n_surv    options:opts];
+        c->surv_ids  = [dev->mtl_device newBufferWithLength:sz_surv_ids  options:opts];
+
+        if (!c->hi4 || !c->d || !c->rho || !c->xnorm || !c->xsum ||
+            !c->hi_bounds || !c->best_bits || !c->thresh || !c->n_surv || !c->surv_ids) {
+            GGML_LOG_WARN("%s: failed to allocate bit-plane Q8_0 sidecar (V=%u, K=%u), falling back to standard Q8_0\n", __func__, V, K);
+            ggml_metal_bp_q8_0_cache_release_buffers(c);
+            [c->lock unlock];
+            return false;
+        }
+
+        c->key_metal = src0.metal;
+        c->key_offs  = src0.offs;
+        c->V         = V;
+        c->K         = K;
+        needs_repack = true;
+
+        const double total_mib = (double)(sz_hi4 + sz_d + sz_rho + sz_hi_bounds + sz_surv_ids) / (1024.0 * 1024.0);
+        GGML_LOG_INFO("%s: exact bit-plane Q8_0 LM head active (V=%u, K=%u, sidecar+scratch=%.1f MiB)\n",
+                      __func__, V, K, total_mib);
+    }
+
+    out->hi4          = (struct ggml_metal_buffer_id) { c->hi4,       0 };
+    out->d            = (struct ggml_metal_buffer_id) { c->d,         0 };
+    out->rho          = (struct ggml_metal_buffer_id) { c->rho,       0 };
+    out->xnorm        = (struct ggml_metal_buffer_id) { c->xnorm,     0 };
+    out->xsum         = (struct ggml_metal_buffer_id) { c->xsum,      0 };
+    out->hi_bounds    = (struct ggml_metal_buffer_id) { c->hi_bounds, 0 };
+    out->best_bits    = (struct ggml_metal_buffer_id) { c->best_bits, 0 };
+    out->thresh       = (struct ggml_metal_buffer_id) { c->thresh,    0 };
+    out->n_surv       = (struct ggml_metal_buffer_id) { c->n_surv,    0 };
+    out->surv_ids     = (struct ggml_metal_buffer_id) { c->surv_ids,  0 };
+    out->needs_repack = needs_repack;
+
+    [c->lock unlock];
+    return true;
 }
 
 void ggml_metal_device_rsets_add(ggml_metal_device_t dev, ggml_metal_rset_t rset) {
@@ -2420,6 +2563,7 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
         ggml_metal_device_rsets_rm(buf->dev, buf->rset);
 
         for (int i = 0; i < buf->n_buffers; i++) {
+            ggml_metal_device_bp_q8_0_invalidate(buf->dev, buf->buffers[i].metal);
             [buf->buffers[i].metal release];
         }
 

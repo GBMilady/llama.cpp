@@ -625,6 +625,58 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_sig
     return res;
 }
 
+static ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_simple(ggml_metal_library_t lib, const char * name) {
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_repack_q8_0(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_repack_q8_0");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_xprep(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_xprep");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage1_q8_0(ggml_metal_library_t lib, int ntok) {
+    GGML_ASSERT(ntok >= 1 && ntok <= 8);
+
+    const char * base = "kernel_bp_stage1_q8_0";
+    char name[128];
+    snprintf(name, sizeof(name), "%s_ntok=%d", base, ntok);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_int32(cv, ntok, FC_BP_Q8_0 + 0);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage1_mma_q8_0(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_stage1_mma_q8_0");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_seed_exact(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_seed_exact");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_filter(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_filter");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage2_exact(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_stage2_exact");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);

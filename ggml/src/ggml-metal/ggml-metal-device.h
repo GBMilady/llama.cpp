@@ -130,6 +130,13 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc           (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_sig2 (ggml_metal_library_t lib, const struct ggml_tensor * op);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_repack_q8_0    (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_xprep          (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage1_q8_0    (ggml_metal_library_t lib, int ntok);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage1_mma_q8_0(ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_seed_exact     (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_filter         (ggml_metal_library_t lib);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage2_exact   (ggml_metal_library_t lib);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv          (ggml_metal_library_t lib, const struct ggml_tensor * op, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv_batched  (ggml_metal_library_t lib, const struct ggml_tensor * op, int ssm_conv_bs, int32_t nc, bool use_silu);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_scan          (ggml_metal_library_t lib, const struct ggml_tensor * op, bool tail);
@@ -358,6 +365,28 @@ struct ggml_metal_fusion_info;
 
 // the device-owned fusion debugging context (NULL unless fusion debugging is enabled)
 struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev);
+
+// exact 2-stage bit-plane Q8_0 LM head sidecar + scratch buffers (device-owned)
+struct ggml_metal_bp_q8_0_buffers {
+    struct ggml_metal_buffer_id hi4;
+    struct ggml_metal_buffer_id d;
+    struct ggml_metal_buffer_id rho;
+    struct ggml_metal_buffer_id xnorm;
+    struct ggml_metal_buffer_id xsum;
+    struct ggml_metal_buffer_id hi_bounds;
+    struct ggml_metal_buffer_id best_bits;
+    struct ggml_metal_buffer_id thresh;
+    struct ggml_metal_buffer_id n_surv;
+    struct ggml_metal_buffer_id surv_ids;
+    bool needs_repack;
+};
+
+bool ggml_metal_device_bp_q8_0_acquire(
+        ggml_metal_device_t dev,
+        struct ggml_metal_buffer_id src0,
+        uint32_t V,
+        uint32_t K,
+        struct ggml_metal_bp_q8_0_buffers * out);
 
 //
 // device buffers

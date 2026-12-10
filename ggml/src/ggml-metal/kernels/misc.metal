@@ -1012,3 +1012,441 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
+
+// ---- Exact 2-Stage Bit-Plane Q8_0 LM Head (100% lossless greedy / exact within margin) ----
+
+constant int FC_bp_ntok [[function_constant(FC_BP_Q8_0 + 0)]];
+
+struct bp_block_q8_0 {
+    half   d;
+    int8_t qs[32];
+};
+
+inline uint bp_float_to_ordered_uint(float f) {
+    uint u = as_type<uint>(f);
+    uint mask = -int(u >> 31) | 0x80000000u;
+    return u ^ mask;
+}
+
+inline half bp_f32_to_f16_round_up(float v) {
+    if (!(v > 0.0f)) return half(0.0h);
+    if (v >= 65504.0f) return half(65504.0h);
+    half h = half(v);
+    if (float(h) < v) {
+        ushort bits = as_type<ushort>(h);
+        if (bits < 0x7BFFu) {
+            h = as_type<half>(ushort(bits + 1u));
+        }
+    }
+    return h;
+}
+
+// One-time GPU lossless repack: Q8_0 [V, K] -> SoA hi4 [V, K/2] + d [V, K/32] + rounded-up rho [V, K/256]
+kernel void kernel_bp_repack_q8_0(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const bp_block_q8_0 * src0,
+        device       uchar         * hi4_buf,
+        device       half          * d_buf,
+        device       half          * rho_buf,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgpig * 4u + (uint) sgitg;
+    if (row >= args.V) return;
+
+    const uint K    = args.K;
+    const uint nblk = K >> 5;
+    const uint ngrp = K >> 8;
+
+    device const bp_block_q8_0 * brow = src0 + (uint64_t) row * nblk;
+    device       uchar      * hrow = hi4_buf + (uint64_t) row * (K >> 1);
+    device       half       * drow = d_buf   + (uint64_t) row * nblk;
+    device       half       * rrow = rho_buf + (uint64_t) row * ngrp;
+
+    // 32 lanes handle 8 blocks per 256-dim group -> 4 groups per pass across 32 lanes (group g uses 8 consecutive lanes)
+    for (uint g0 = 0; g0 < ngrp; g0 += 4u) {
+        const uint g_local = tiisg >> 3;  // 0..3
+        const uint b_in_g  = tiisg & 7u;  // 0..7
+        const uint g       = g0 + g_local;
+
+        float res_sq = 0.0f;
+        if (g < ngrp) {
+            const uint ib = g * 8u + b_in_g;
+            const half dh = brow[ib].d;
+            const float df = (float) dh;
+            drow[ib] = dh;
+
+            device uchar * hp = hrow + ib * 16u;
+            for (uint i = 0; i < 32u; i += 2u) {
+                const int q0 = (int) brow[ib].qs[i + 0u];
+                const int q1 = (int) brow[ib].qs[i + 1u];
+                const int h0 = clamp((q0 + 8) >> 4, -8, 7);
+                const int h1 = clamp((q1 + 8) >> 4, -8, 7);
+                hp[i >> 1] = (uchar) (((h0 + 8) & 0xF) | (((h1 + 8) & 0xF) << 4));
+
+                const float r0 = df * (float) (q0 - 16 * h0);
+                const float r1 = df * (float) (q1 - 16 * h1);
+                res_sq = fma(r0, r0, fma(r1, r1, res_sq));
+            }
+        }
+
+        // Reduce res_sq across the 8 lanes belonging to group g
+        res_sq += simd_shuffle_xor(res_sq, 4);
+        res_sq += simd_shuffle_xor(res_sq, 2);
+        res_sq += simd_shuffle_xor(res_sq, 1);
+
+        if (b_in_g == 0u && g < ngrp) {
+            rrow[g] = bp_f32_to_f16_round_up(sqrt(res_sq));
+        }
+    }
+}
+
+// Stage 0: Per-token group L2 norms (xnorm) + per-block sums (xsum) + atomic state reset
+kernel void kernel_bp_xprep(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const char       * src1,
+        device       float      * xnorm,       // [T, K/256]
+        device       float      * xsum,        // [T, K/32]
+        device       atomic_uint * best_bits,  // [T]
+        device       atomic_uint * n_surv,     // [T]
+        uint  tgpig [[threadgroup_position_in_grid]],
+        uint  tpitg [[thread_position_in_threadgroup]]) {
+    const uint tok  = tgpig;
+    if (tok >= args.T) return;
+
+    const uint nblk = args.K >> 5;
+    const uint ngrp = args.K >> 8;
+    device const float * x = (device const float *) (src1 + (uint64_t) tok * args.nb11);
+
+    for (uint ib = tpitg; ib < nblk; ib += 64u) {
+        float s = 0.0f;
+        device const float4 * xb = (device const float4 *) (x + ib * 32u);
+        FOR_UNROLL (uint i = 0; i < 8u; ++i) {
+            const float4 v = xb[i];
+            s += v.x + v.y + v.z + v.w;
+        }
+        xsum[tok * nblk + ib] = s;
+    }
+
+    if (tpitg < ngrp) {
+        float ss = 0.0f;
+        device const float4 * xg = (device const float4 *) (x + tpitg * 256u);
+        for (uint i = 0; i < 64u; ++i) {
+            const float4 v = xg[i];
+            ss += dot(v, v);
+        }
+        xnorm[tok * ngrp + tpitg] = sqrt(ss);
+    }
+
+    if (tpitg == 0u) {
+        atomic_store_explicit(&best_bits[tok], 0u, memory_order_relaxed);
+        atomic_store_explicit(&n_surv[tok],    0u, memory_order_relaxed);
+    }
+}
+
+// Stage 1: Coalesced SoA 4-bit screening across T in [1..8] tokens in ONE pass over hi4 + d + rho
+kernel void kernel_bp_stage1_q8_0(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const uchar       * hi4_buf,
+        device const half        * d_buf,
+        device const half        * rho_buf,
+        device const char        * src1,
+        device const float       * xnorm,
+        device const float       * xsum,
+        device       char        * dst,
+        device       float       * hi_bounds,  // [T, V]
+        device       atomic_uint * best_bits,  // [T]
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint row = tgpig * 4u + (uint) sgitg;
+    if (row >= args.V) return;
+
+    const int  NT   = FC_bp_ntok;
+    const uint K    = args.K;
+    const uint nblk = K >> 5;
+    const uint ngrp = K >> 8;
+
+    device const uint4 * row_hi4 = (device const uint4 *) (hi4_buf + (uint64_t) row * (K >> 1));
+    device const half  * row_d   = d_buf + (uint64_t) row * nblk;
+
+    float sum_hat[8];
+    FOR_UNROLL (int t = 0; t < NT; ++t) {
+        sum_hat[t] = 0.0f;
+    }
+
+    for (uint ib = tiisg; ib < nblk; ib += 32u) {
+        const uint4 packed = row_hi4[ib];
+        const float d16    = 16.0f * (float) row_d[ib];
+        const float d16_n8 = -8.0f * d16;
+
+        FOR_UNROLL (int t = 0; t < NT; ++t) {
+            sum_hat[t] = fma(d16_n8, xsum[(uint) t * nblk + ib], sum_hat[t]);
+        }
+
+        // Unpack 1 uint word (8 nibbles = 2 float4s) at a time to avoid register spills for NT up to 8
+        const uint words[4] = { packed.x, packed.y, packed.z, packed.w };
+        FOR_UNROLL (int wi = 0; wi < 4; ++wi) {
+            const uint w = words[wi];
+            const float4 qa = d16 * float4(float(w & 0xFu), float((w >> 4) & 0xFu), float((w >> 8) & 0xFu), float((w >> 12) & 0xFu));
+            const float4 qb = d16 * float4(float((w >> 16) & 0xFu), float((w >> 20) & 0xFu), float((w >> 24) & 0xFu), float((w >> 28) & 0xFu));
+            FOR_UNROLL (int t = 0; t < NT; ++t) {
+                device const float4 * xb = (device const float4 *) ((device const float *) (src1 + (uint64_t) t * args.nb11) + ib * 32u + wi * 8u);
+                sum_hat[t] += dot(qa, xb[0]) + dot(qb, xb[1]);
+            }
+        }
+    }
+
+    const float rho_v = (tiisg < ngrp) ? (float) rho_buf[(uint64_t) row * ngrp + tiisg] : 0.0f;
+
+    FOR_UNROLL (int t = 0; t < NT; ++t) {
+        const float y_hat = simd_sum(sum_hat[t]);
+        const float err_l = (tiisg < ngrp) ? (rho_v * xnorm[(uint) t * ngrp + tiisg]) : 0.0f;
+        const float err   = simd_sum(err_l);
+
+        if (tiisg == 0) {
+            device float * dst_t = (device float *) (dst + (uint64_t) t * args.nb_dst1);
+            dst_t[row] = y_hat;
+            hi_bounds[(uint64_t) t * args.V + row] = y_hat + err + 1e-3f;
+
+            const uint ord14 = bp_float_to_ordered_uint(y_hat) >> 18;
+            const uint key   = (ord14 << 18) | (row & 0x3FFFFu);
+            if (key > atomic_load_explicit(&best_bits[t], memory_order_relaxed)) {
+                atomic_fetch_max_explicit(&best_bits[t], key, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+// Stage 1 (Batched T in [2..8]): Direct register simdgroup_half8x8 x simdgroup_float8x8 MMA
+// Processes 32 rows (NT=4) x 8 tokens per threadgroup with ZERO shared memory & ZERO barriers in the K-loop!
+// Exact FP32 x inputs and exact integer hi4 nibbles (via 1024+q half trick).
+inline short bp_mma_lane_fm(ushort l) { return ((l / 4) & 4) + ((l / 2) % 4); }
+inline short bp_mma_lane_fn(ushort l) { return ((l / 4) & 2) * 2 + (l % 2) * 2; }
+inline half2 bp_mma_1024_plus(ushort2 q) { return as_type<half2>(q | ushort(0x6400)); }
+
+kernel void kernel_bp_stage1_mma_q8_0(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const uchar       * hi4_buf,
+        device const half        * d_buf,
+        device const half        * rho_buf,
+        device const char        * src1,
+        device const float       * xnorm,
+        device       char        * dst,
+        device       float       * hi_bounds,  // [T, V]
+        device       atomic_uint * best_bits,  // [T]
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NT  = 4;  // 4 * 8 = 32 rows per threadgroup
+    constexpr short NSG = 4;
+
+    const uint row_base = tgpig * 32u;
+    if (row_base >= args.V) return;
+
+    const uint K    = args.K;
+    const uint nblk = K >> 5;
+    const uint ngrp = K >> 8;
+
+    const short fm = bp_mma_lane_fm(tiisg); // 0..7
+    const short fn = bp_mma_lane_fn(tiisg); // 0, 2, 4, 6
+
+    device const ushort * hi4_r[NT];
+    device const half   * d_r[NT];
+    FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+        const uint r = min(row_base + (uint) (8 * ti + fm), args.V - 1u);
+        hi4_r[ti] = (device const ushort *) (hi4_buf + (uint64_t) r * (K >> 1)) + fn;
+        d_r[ti]   = d_buf + (uint64_t) r * nblk;
+    }
+
+    device const float4 * y[2];
+    FOR_UNROLL (short e = 0; e < 2; ++e) {
+        const uint tok = min((uint) (fn + e), args.T - 1u);
+        y[e] = (device const float4 *) ((device const float *) (src1 + (uint64_t) tok * args.nb11) + 4 * fm);
+    }
+
+    float acc[NT][2] = {};
+
+    constexpr ushort lo_mask = 0x000F;
+    constexpr ushort hi_mask = 0x00F0;
+    constexpr half   lo_bias = 1024.0h + 8.0h;
+    constexpr half   hi_bias = 1024.0h + 128.0h;
+
+    for (uint ib = sgitg; ib < nblk; ib += NSG) {
+        ushort2 q[NT];
+        float   dc[NT];
+        FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+            device const ushort * qp = hi4_r[ti] + ib * 8u;
+            q[ti]  = ushort2(qp[0], qp[1]);
+            dc[ti] = 16.0f * (float) d_r[ti][ib];
+        }
+
+        float2 b0[2], b1[2];
+        FOR_UNROLL (short e = 0; e < 2; ++e) {
+            const float4 v = y[e][ib * 8u];
+            b0[e] = float2(v.x, v.y * (1.0f / 16.0f));
+            b1[e] = float2(v.z, v.w * (1.0f / 16.0f));
+        }
+
+        simdgroup_float8x8 mp[NT];
+        FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+            mp[ti] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+        }
+
+        FOR_UNROLL (short s = 0; s < 4; ++s) {
+            simdgroup_float8x8 mb;
+            const float2 v0 = (s >= 2) ? b1[0] : b0[0];
+            const float2 v1 = (s >= 2) ? b1[1] : b0[1];
+            mb.thread_elements()[0] = (s & 1) ? v0.y : v0.x;
+            mb.thread_elements()[1] = (s & 1) ? v1.y : v1.x;
+
+            FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+                const ushort2 qq = (s < 2) ? q[ti] : (q[ti] >> 8);
+                const half2 h = (s & 1) == 0
+                    ? (bp_mma_1024_plus(qq & lo_mask) - lo_bias)
+                    : (bp_mma_1024_plus(qq & hi_mask) - hi_bias);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+                simdgroup_multiply_accumulate(mp[ti], ma, mb, mp[ti]);
+            }
+        }
+
+        FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+            acc[ti][0] = fma(dc[ti], mp[ti].thread_elements()[0], acc[ti][0]);
+            acc[ti][1] = fma(dc[ti], mp[ti].thread_elements()[1], acc[ti][1]);
+        }
+    }
+
+    threadgroup float red[NSG * NT * 64];
+    FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+        red[(sgitg * NT + ti) * 64 + 2 * tiisg + 0] = acc[ti][0];
+        red[(sgitg * NT + ti) * 64 + 2 * tiisg + 1] = acc[ti][1];
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (short idx = sgitg * 32 + tiisg; idx < NT * 64; idx += NSG * 32) {
+        const short ti  = idx / 64;
+        const short l   = (idx % 64) / 2;
+        const short e   = idx % 2;
+        const uint  row = row_base + (uint) (8 * ti + bp_mma_lane_fm(l));
+        const uint  tok = (uint) (bp_mma_lane_fn(l) + e);
+
+        if (row < args.V && tok < args.T) {
+            const float y_hat = red[0 * (NT * 64) + idx] + red[1 * (NT * 64) + idx] +
+                                red[2 * (NT * 64) + idx] + red[3 * (NT * 64) + idx];
+
+            float err = 0.0f;
+            device const half  * rr = rho_buf + (uint64_t) row * ngrp;
+            device const float * xn = xnorm   + (uint64_t) tok * ngrp;
+            for (uint g = 0; g < ngrp; ++g) {
+                err = fma((float) rr[g], xn[g], err);
+            }
+
+            device float * dst_t = (device float *) (dst + (uint64_t) tok * args.nb_dst1);
+            dst_t[row] = y_hat;
+            hi_bounds[(uint64_t) tok * args.V + row] = y_hat + err + 1e-3f;
+
+            const uint ord14 = bp_float_to_ordered_uint(y_hat) >> 18;
+            const uint key   = (ord14 << 18) | (row & 0x3FFFFu);
+            if (key > atomic_load_explicit(&best_bits[tok], memory_order_relaxed)) {
+                atomic_fetch_max_explicit(&best_bits[tok], key, memory_order_relaxed);
+            }
+        }
+    }
+}
+
+// Seed exact evaluation: 1 SIMDgroup per token computes exact Q8_0 dot of top approximate candidate
+kernel void kernel_bp_seed_exact(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const bp_block_q8_0 * src0,
+        device const char          * src1,
+        device const uint          * best_bits,
+        device       float         * thresh_out,
+        device       char          * dst,
+        uint   tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint tok = tgpig;
+    if (tok >= args.T) return;
+
+    const uint row  = best_bits[tok] & 0x3FFFFu;
+    const uint nblk = args.K >> 5;
+    device const bp_block_q8_0 * brow = src0 + (uint64_t) row * nblk;
+    device const float      * x    = (device const float *) (src1 + (uint64_t) tok * args.nb11);
+
+    float sumf = 0.0f;
+    for (uint ib = tiisg; ib < nblk; ib += 32u) {
+        device const float * xb = x + ib * 32u;
+        float sq = 0.0f;
+        FOR_UNROLL (uint i = 0; i < 32u; ++i) {
+            sq += (float) brow[ib].qs[i] * xb[i];
+        }
+        sumf += sq * (float) brow[ib].d;
+    }
+    const float exact = simd_sum(sumf);
+    if (tiisg == 0) {
+        device float * dst_t = (device float *) (dst + (uint64_t) tok * args.nb_dst1);
+        dst_t[row]      = exact;
+        thresh_out[tok] = exact - args.margin;
+    }
+}
+
+// Compact surviving rows per token into surv_ids[tok * V + ...]
+kernel void kernel_bp_filter(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const float       * hi_bounds,
+        device const float       * thresh_buf,
+        device       atomic_uint * n_surv,
+        device       uint        * surv_ids,
+        uint3 gid [[thread_position_in_grid]]) {
+    const uint row = gid.x;
+    const uint tok = gid.y;
+    if (row >= args.V || tok >= args.T) return;
+
+    if (hi_bounds[(uint64_t) tok * args.V + row] >= thresh_buf[tok]) {
+        const uint idx = atomic_fetch_add_explicit(&n_surv[tok], 1u, memory_order_relaxed);
+        surv_ids[(uint64_t) tok * args.V + idx] = row;
+    }
+}
+
+// Stage 2: Exact Q8_0 evaluation ONLY on surviving rows per token
+kernel void kernel_bp_stage2_exact(
+        constant ggml_metal_kargs_bp_q8_0 & args,
+        device const bp_block_q8_0 * src0,
+        device const char          * src1,
+        device const uint          * n_surv_buf,
+        device const uint          * surv_ids,
+        device       char          * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        uint3  ntg_g [[threadgroups_per_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint tok = tgpig.y;
+    if (tok >= args.T) return;
+
+    const uint total  = n_surv_buf[tok];
+    const uint nblk   = args.K >> 5;
+    const uint stride = ntg_g.x * 4u;
+    device const float * x     = (device const float *) (src1 + (uint64_t) tok * args.nb11);
+    device       float * dst_t = (device       float *) (dst  + (uint64_t) tok * args.nb_dst1);
+
+    for (uint s = tgpig.x * 4u + (uint) sgitg; s < total; s += stride) {
+        const uint row = surv_ids[(uint64_t) tok * args.V + s];
+        device const bp_block_q8_0 * brow = src0 + (uint64_t) row * nblk;
+
+        float sumf = 0.0f;
+        for (uint ib = tiisg; ib < nblk; ib += 32u) {
+            device const float * xb = x + ib * 32u;
+            float sq = 0.0f;
+            FOR_UNROLL (uint i = 0; i < 32u; ++i) {
+                sq += (float) brow[ib].qs[i] * xb[i];
+            }
+            sumf += sq * (float) brow[ib].d;
+        }
+        const float exact = simd_sum(sumf);
+        if (tiisg == 0) {
+            dst_t[row] = exact;
+        }
+    }
+}

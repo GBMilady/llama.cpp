@@ -826,13 +826,61 @@ int ggml_metal_op_acc(ggml_metal_op_t ctx, int idx) {
 int ggml_metal_op_unary(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
-    // the sigmoid and sqrt(softplus) TOPK_MOE fusions anchor at the gating unary node
+    // the sigmoid and sqrt(softplus) TOPK_MOE fusions and HC_POST_SIGMOID anchor at the gating unary node
     if (op->op == GGML_OP_UNARY && ctx->use_fusion() &&
         (ggml_get_unary_op(op) == GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(op) == GGML_UNARY_OP_SIGMOID)) {
         int n = 1;
         const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n);
         if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_TOPK_MOE) {
             return ggml_metal_op_topk_moe(ctx, idx);
+        }
+        if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_HC_POST_SIGMOID) {
+            ctx->count_fusions(fusion);
+
+            const ggml_tensor * sig_op  = ctx->node(idx);
+            const ggml_tensor * post_op = ctx->node(idx + 2);
+
+            const ggml_tensor * x        = post_op->src[0];
+            const ggml_tensor * residual = post_op->src[1];
+            const ggml_tensor * inject   = sig_op->src[0];
+
+            auto pipeline = ggml_metal_library_get_pipeline_dsv4_hc_post_sig2(ctx->lib, post_op);
+            ggml_metal_encoder_set_pipeline(ctx->enc, pipeline);
+
+            ggml_metal_kargs_dsv4_hc_post args = {
+                /*.n_embd   =*/ (int32_t) x->ne[0],
+                /*.n_tokens =*/ (int32_t) x->ne[1],
+                /*.nb_x0    =*/ x->nb[0],
+                /*.nb_x1    =*/ x->nb[1],
+                /*.nb_r0    =*/ residual->nb[0],
+                /*.nb_r1    =*/ residual->nb[1],
+                /*.nb_r2    =*/ residual->nb[2],
+                /*.nb_p0    =*/ inject->nb[0],
+                /*.nb_p1    =*/ inject->nb[1],
+                /*.nb_c0    =*/ 0,
+                /*.nb_c1    =*/ 0,
+                /*.nb_c2    =*/ 0,
+                /*.nb_d0    =*/ post_op->nb[0],
+                /*.nb_d1    =*/ post_op->nb[1],
+                /*.nb_d2    =*/ post_op->nb[2],
+            };
+
+            ggml_metal_encoder_set_bytes (ctx->enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(x),        1);
+            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(residual), 2);
+            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(inject),   3);
+            ggml_metal_encoder_set_buffer(ctx->enc, ggml_metal_get_buffer_id(post_op),  4);
+
+            const int n_tiles = (args.n_embd + 31)/32;
+            const int nsg = std::min(4, n_tiles);
+            ggml_metal_encoder_dispatch_threadgroups(
+                    ctx->enc, (n_tiles + nsg - 1)/nsg, args.n_tokens, 1, 32, nsg, 1);
+
+            if (ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+                GGML_LOG_DEBUG("%s: fuse: SIGMOID + SCALE(2) + DSV4_HC_POST\n", __func__);
+            }
+
+            return 3;
         }
     }
 

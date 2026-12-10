@@ -578,7 +578,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
             break;
         case GGML_OP_DSV4_HC_POST:
             base = op->src[3] ? "kernel_dsv4_hc_post_f32" : "kernel_dsv4_hc_post_nocomb_f32";
-            snprintf(name, 256, "%s", base);
+            snprintf(name, 256, "%s_sig2=0", base);
             break;
         default:
             GGML_ABORT("fatal error");
@@ -591,6 +591,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
         if (op->op == GGML_OP_DSV4_HC_PRE) {
             cv = ggml_metal_cv_init();
             ggml_metal_cv_set_int32(cv, (int32_t) op->src[0]->ne[1], FC_DSV4_HC + 0);
+        } else if (op->op == GGML_OP_DSV4_HC_POST && !op->src[3]) {
+            cv = ggml_metal_cv_init();
+            ggml_metal_cv_set_bool(cv, false, FC_DSV4_HC + 1);
         }
 
         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
@@ -598,6 +601,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc(ggml_met
         if (cv) {
             ggml_metal_cv_free(cv);
         }
+    }
+
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_post_sig2(ggml_metal_library_t lib, const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_DSV4_HC_POST && op->src[3] == nullptr);
+
+    const char * base = "kernel_dsv4_hc_post_nocomb_f32";
+    const char * name = "kernel_dsv4_hc_post_nocomb_f32_sig2=1";
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        ggml_metal_cv_t cv = ggml_metal_cv_init();
+        ggml_metal_cv_set_bool(cv, true, FC_DSV4_HC + 1);
+
+        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+
+        ggml_metal_cv_free(cv);
     }
 
     return res;

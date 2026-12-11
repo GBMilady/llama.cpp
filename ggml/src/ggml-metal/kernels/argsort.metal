@@ -592,3 +592,143 @@ kernel void kernel_moe_reduce_f32(
     }
     dst[token * args.ne00 + col] = sum;
 }
+
+// Helper: insert candidate (ck, ci) across 32 lanes into distributed-register sorted top-K (K <= 32).
+// Lanes 0..K-1 hold descending (kv, -ki); lanes K..31 hold (0u, 0x7FFFFFFF).
+static inline void ggml_top_k_simd_batch_insert(
+        const uint  K,
+        const uint  lane,
+        const uint  ck,
+        const int   ci,
+        const bool  inb,
+        thread uint & kv,
+        thread int  & ki,
+        thread uint & thresh_k,
+        thread int  & thresh_i) {
+    const bool hit = inb && ((ck > thresh_k) || (ck == thresh_k && ci < thresh_i));
+    uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+    while (mask != 0u) {
+        const uint src_lane = (uint) ctz(mask);
+        mask &= mask - 1u;
+        const uint ins_k = simd_broadcast(ck, src_lane);
+        const int  ins_i = simd_broadcast(ci, src_lane);
+        if ((ins_k > thresh_k) || (ins_k == thresh_k && ins_i < thresh_i)) {
+            const bool beat = (lane < K) && ((ins_k > kv) || (ins_k == kv && ins_i < ki));
+            const uint beat_mask = uint(simd_vote::vote_t(simd_ballot(beat)));
+            const uint pos = (uint) ctz(beat_mask);
+            const uint prev_k = simd_shuffle_up(kv, 1);
+            const int  prev_i = simd_shuffle_up(ki, 1);
+            if (lane == pos) {
+                kv = ins_k;
+                ki = ins_i;
+            } else if (lane > pos && lane < K) {
+                kv = prev_k;
+                ki = prev_i;
+            }
+            thresh_k = simd_broadcast(kv, K - 1);
+            thresh_i = simd_broadcast(ki, K - 1);
+        }
+    }
+}
+
+// 2-stage parallel partial top-K (Stage 1): n_tiles threadgroups per row, 1 single DRAM pass!
+// Each simdgroup (8 per TG = 256 threads) maintains its local top-K in distributed registers,
+// then simdgroup 0 merges the 8 simdgroups and writes tile's top-K indices to tmp.
+kernel void kernel_top_k_part1_f32_i32(
+        constant ggml_metal_kargs_top_k_part & args,
+        device const char * src0,
+        device    int32_t * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]],
+        ushort nsg   [[simdgroups_per_threadgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint K       = (uint) args.top_k;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint tile_id = tgpig.x % n_tiles;
+    const uint i01     = tgpig.x / n_tiles;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+
+    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
+    const uint t_lo     = tile_id * tile_len;
+    const uint t_hi     = min(t_lo + tile_len, ncols);
+
+    const uint sg_len   = ((t_hi > t_lo ? (t_hi - t_lo) : 0u) + nsg - 1u) / nsg;
+    const uint sg_lo    = min(t_lo + (uint) sgitg * sg_len, t_hi);
+    const uint sg_hi    = min(sg_lo + sg_len, t_hi);
+
+    uint kv = 0u;
+    int  ki = 0x7FFFFFFF;
+    uint thresh_k = 0u;
+    int  thresh_i = 0x7FFFFFFF;
+
+    for (uint base = sg_lo; base < sg_hi; base += 32u) {
+        const uint col = base + tiisg;
+        const bool inb = col < sg_hi;
+        const uint ck  = inb ? ggml_top_k_f2ui(src0_row[col]) : 0u;
+        const int  ci  = inb ? (int) col : 0x7FFFFFFF;
+        ggml_top_k_simd_batch_insert(K, tiisg, ck, ci, inb, kv, ki, thresh_k, thresh_i);
+    }
+
+    threadgroup uint sh_k[8 * 32];
+    threadgroup int  sh_i[8 * 32];
+
+    sh_k[sgitg * 32 + tiisg] = kv;
+    sh_i[sgitg * 32 + tiisg] = ki;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        for (ushort sg = 1; sg < nsg; ++sg) {
+            const uint ck  = sh_k[sg * 32 + tiisg];
+            const int  ci  = sh_i[sg * 32 + tiisg];
+            const bool inb = (tiisg < K) && (ci != 0x7FFFFFFF);
+            ggml_top_k_simd_batch_insert(K, tiisg, ck, ci, inb, kv, ki, thresh_k, thresh_i);
+        }
+        if (tiisg < K) {
+            const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+            tmp[(row_idx * n_tiles + tile_id) * K + tiisg] = ki;
+        }
+    }
+}
+
+// 2-stage parallel partial top-K (Stage 2): 1 simdgroup per row merges n_tiles * K candidates.
+kernel void kernel_top_k_part2_f32_i32(
+        constant ggml_metal_kargs_top_k_part & args,
+        device const char    * src0,
+        device const int32_t * tmp,
+        device       int32_t * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint K       = (uint) args.top_k;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint i01     = tgpig.x;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+    device const int32_t * tmp_row = tmp + row_idx * n_tiles * K;
+    device       int32_t * dst_row = dst + row_idx * K;
+
+    const uint total = n_tiles * K;
+    uint kv = 0u;
+    int  ki = 0x7FFFFFFF;
+    uint thresh_k = 0u;
+    int  thresh_i = 0x7FFFFFFF;
+
+    for (uint base = 0; base < total; base += 32u) {
+        const uint p   = base + tiisg;
+        const int  ci  = (p < total) ? tmp_row[p] : 0x7FFFFFFF;
+        const bool inb = (ci >= 0 && (uint) ci < ncols);
+        const uint ck  = inb ? ggml_top_k_f2ui(src0_row[ci]) : 0u;
+        ggml_top_k_simd_batch_insert(K, tiisg, ck, ci, inb, kv, ki, thresh_k, thresh_i);
+    }
+
+    if (tiisg < K) {
+        dst_row[tiisg] = ki;
+    }
+}

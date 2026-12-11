@@ -1672,74 +1672,86 @@ void kernel_mul_mv_q4_K_f32_impl(
     device const float * y = (device const float *) (src1 + offset1);
 
     // Compile-time specialized fast path via FC_mul_mv_split for nb == 2 (ne00 == 512, e.g. Qwen4 MoE ffn_down_exps):
-    // standard ix = tiisg/8 leaves lanes 16..31 completely idle. Split the SIMDgroup into two
-    // 16-lane half-warps so half 0 computes row 0 and half 1 computes row 1 in parallel (100% active lanes, zero extra registers on nb != 2).
+    // standard ix = tiisg/8 leaves lanes 16..31 idle. Split the SIMDgroup into two 16-lane half-warps;
+    // each half-warp caches y (512 f32 = 2 KB total, 32 f32/lane) ONCE in registers and streams rows_per_half (=4) rows
+    // with 4x fewer TGs and 4x less y traffic!
     if (FC_mul_mv_split) {
-        const short half_id = tiisg >> 4;        // 0 or 1 -> row within nr0
+        constexpr short rows_per_half = nr0 / 2;
+        const short half_id = tiisg >> 4;        // 0 or 1
         const short h_ix    = (tiisg & 15) >> 3; // 0 or 1 -> block ib
         const short h_it    = tiisg & 7;         // 0..7
         const short h_iq    = h_it >> 2;         // 0 or 1
         const short h_ir    = h_it & 3;          // 0..3
 
-        const int row_idx = first_row + half_id;
-        float sumf_h = 0.f;
-
-        if (row_idx < args.ne0) {
-            device const float * y4 = y + h_ix * QK_K + 64 * h_iq + 8 * h_ir;
-            float yl[16];
-            float yh[16];
-            float4 sumy = {0.f, 0.f, 0.f, 0.f};
-
-            FOR_UNROLL (short i = 0; i < 8; ++i) {
-                yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
-                yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
-                yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
-                yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
-            }
-
-            device const block_q4_K * x_row = (device const block_q4_K *) (src0 + offset0 + (uint64_t) half_id * args.nb01);
-            device const uint16_t * sc = (device const uint16_t *) x_row[h_ix].scales + h_iq;
-            device const uint16_t * q1 = (device const uint16_t *) x_row[h_ix].qs + 16 * h_iq + 4 * h_ir;
-            device const uint16_t * q2 = q1 + 32;
-            device const half     * dh = &x_row[h_ix].d;
-
-            uint16_t sc16[4];
-            thread const uint8_t * sc8 = (thread const uint8_t *) sc16;
-            sc16[0] = sc[0] & kmask1;
-            sc16[1] = sc[2] & kmask1;
-            sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
-            sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
-
-            float4 acc1 = {0.f, 0.f, 0.f, 0.f};
-            float4 acc2 = {0.f, 0.f, 0.f, 0.f};
-
-            FOR_UNROLL (short i = 0; i < 4; ++i) {
-                acc1[0] += yl[2*i + 0] * (q1[i] & 0x000F);
-                acc1[1] += yl[2*i + 1] * (q1[i] & 0x0F00);
-                acc1[2] += yl[2*i + 8] * (q1[i] & 0x00F0);
-                acc1[3] += yl[2*i + 9] * (q1[i] & 0xF000);
-                acc2[0] += yh[2*i + 0] * (q2[i] & 0x000F);
-                acc2[1] += yh[2*i + 1] * (q2[i] & 0x0F00);
-                acc2[2] += yh[2*i + 8] * (q2[i] & 0x00F0);
-                acc2[3] += yh[2*i + 9] * (q2[i] & 0xF000);
-            }
-
-            sumf_h = dh[0] * ((acc1[0] + 1.f/256.f * acc1[1]) * sc8[0] +
-                              (acc1[2] + 1.f/256.f * acc1[3]) * sc8[1] * 1.f/16.f +
-                              (acc2[0] + 1.f/256.f * acc2[1]) * sc8[4] +
-                              (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
-                     dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+        const int row_base = first_row + half_id * rows_per_half;
+        if (first_row >= args.ne0) {
+            return;
         }
 
-        // 16-lane half-warp butterfly sum
-        sumf_h += simd_shuffle_xor(sumf_h, 8);
-        sumf_h += simd_shuffle_xor(sumf_h, 4);
-        sumf_h += simd_shuffle_xor(sumf_h, 2);
-        sumf_h += simd_shuffle_xor(sumf_h, 1);
+        device const float * y4 = y + h_ix * QK_K + 64 * h_iq + 8 * h_ir;
+        float yl[16];
+        float yh[16];
+        float4 sumy = {0.f, 0.f, 0.f, 0.f};
 
-        if ((tiisg & 15) == 0 && row_idx < args.ne0) {
-            device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
-            dst_f32[row_idx] = sumf_h;
+        FOR_UNROLL (short i = 0; i < 8; ++i) {
+            yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
+            yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
+            yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
+            yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
+        }
+
+        device const char * row_ptr = src0 + offset0 + (uint64_t)(half_id * rows_per_half) * args.nb01;
+        device float * dst_f32 = (device float *) dst + (int64_t)im*args.ne0*args.ne1 + (int64_t)r1*args.ne0;
+
+        FOR_UNROLL (short r = 0; r < rows_per_half; ++r) {
+            const int row_idx = row_base + r;
+            float sumf_h = 0.f;
+            if (row_idx < args.ne0) {
+                device const block_q4_K * x_row = (device const block_q4_K *) (row_ptr + (uint64_t) r * args.nb01);
+                device const uint16_t * sc = (device const uint16_t *) x_row[h_ix].scales + h_iq;
+                device const uint16_t * q1 = (device const uint16_t *) x_row[h_ix].qs + 16 * h_iq + 4 * h_ir;
+                device const uint16_t * q2 = q1 + 32;
+                device const half     * dh = &x_row[h_ix].d;
+
+                uint16_t sc16[4];
+                thread const uint8_t * sc8 = (thread const uint8_t *) sc16;
+                sc16[0] = sc[0] & kmask1;
+                sc16[1] = sc[2] & kmask1;
+                sc16[2] = ((sc[4] >> 0) & kmask2) | ((sc[0] & kmask3) >> 2);
+                sc16[3] = ((sc[4] >> 4) & kmask2) | ((sc[2] & kmask3) >> 2);
+
+                float4 acc1 = {0.f, 0.f, 0.f, 0.f};
+                float4 acc2 = {0.f, 0.f, 0.f, 0.f};
+
+                FOR_UNROLL (short i = 0; i < 4; ++i) {
+                    const uint16_t v1 = q1[i];
+                    const uint16_t v2 = q2[i];
+                    acc1[0] += yl[2*i + 0] * (v1 & 0x000F);
+                    acc1[1] += yl[2*i + 1] * (v1 & 0x0F00);
+                    acc1[2] += yl[2*i + 8] * (v1 & 0x00F0);
+                    acc1[3] += yl[2*i + 9] * (v1 & 0xF000);
+                    acc2[0] += yh[2*i + 0] * (v2 & 0x000F);
+                    acc2[1] += yh[2*i + 1] * (v2 & 0x0F00);
+                    acc2[2] += yh[2*i + 8] * (v2 & 0x00F0);
+                    acc2[3] += yh[2*i + 9] * (v2 & 0xF000);
+                }
+
+                sumf_h = dh[0] * ((acc1[0] + 1.f/256.f * acc1[1]) * sc8[0] +
+                                  (acc1[2] + 1.f/256.f * acc1[3]) * sc8[1] * 1.f/16.f +
+                                  (acc2[0] + 1.f/256.f * acc2[1]) * sc8[4] +
+                                  (acc2[2] + 1.f/256.f * acc2[3]) * sc8[5] * 1.f/16.f) -
+                         dh[1] * (sumy[0] * sc8[2] + sumy[1] * sc8[3] + sumy[2] * sc8[6] + sumy[3] * sc8[7]);
+            }
+
+            // 16-lane half-warp butterfly sum
+            sumf_h += simd_shuffle_xor(sumf_h, 8);
+            sumf_h += simd_shuffle_xor(sumf_h, 4);
+            sumf_h += simd_shuffle_xor(sumf_h, 2);
+            sumf_h += simd_shuffle_xor(sumf_h, 1);
+
+            if ((tiisg & 15) == 0 && row_idx < args.ne0) {
+                dst_f32[row_idx] = sumf_h;
+            }
         }
         return;
     }
@@ -1816,6 +1828,23 @@ void kernel_mul_mv_q4_K_f32_impl(
     }
 }
 
+template<typename args_t>
+void kernel_mul_mv_q4_K_f32_disp(
+        args_t args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        threadgroup  char * shmem,
+        uint3  tgpig,
+        ushort tiisg,
+        ushort sgitg) {
+    if (FC_mul_mv_split) {
+        kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K_SPLIT, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    } else {
+        kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, args_t>(args, src0, src1, dst, shmem, tgpig, tiisg, sgitg);
+    }
+}
+
 [[host_name("kernel_mul_mv_q4_K_f32")]]
 kernel void kernel_mul_mv_q4_K_f32(
         constant ggml_metal_kargs_mul_mv & args,
@@ -1826,7 +1855,7 @@ kernel void kernel_mul_mv_q4_K_f32(
         ushort tiisg[[thread_index_in_simdgroup]],
         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
 
-    kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+    kernel_mul_mv_q4_K_f32_disp<constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
 }
 
 template<int nr0, typename args_t>
@@ -3733,7 +3762,7 @@ template [[host_name("kernel_mul_mv_id_nvfp4_f32")]]   kernel kernel_mul_mv_id_t
 
 template [[host_name("kernel_mul_mv_id_q2_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q2_K_f32_impl   <N_R0_Q2_K>>>;
 template [[host_name("kernel_mul_mv_id_q3_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q3_K_f32_impl   <N_R0_Q3_K>>>;
-template [[host_name("kernel_mul_mv_id_q4_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_impl   <N_R0_Q4_K>>>;
+template [[host_name("kernel_mul_mv_id_q4_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q4_K_f32_disp<ggml_metal_kargs_mul_mv>>>;
 template [[host_name("kernel_mul_mv_id_q5_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q5_K_f32_impl   <N_R0_Q5_K>>>;
 template [[host_name("kernel_mul_mv_id_q6_K_f32")]]    kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_q6_K_f32_impl   <N_R0_Q6_K>>>;
 template [[host_name("kernel_mul_mv_id_iq1_s_f32")]]   kernel kernel_mul_mv_id_t kernel_mul_mv_id<mmv_fn<kernel_mul_mv_iq1_s_f32_disp<ggml_metal_kargs_mul_mv>>>;

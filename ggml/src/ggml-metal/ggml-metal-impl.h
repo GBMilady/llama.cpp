@@ -65,6 +65,7 @@
 
 #define N_R0_Q4_K 2
 #define N_SG_Q4_K 2
+#define N_R0_Q4_K_SPLIT 8
 
 #define N_R0_Q5_K 1
 #define N_SG_Q5_K 2

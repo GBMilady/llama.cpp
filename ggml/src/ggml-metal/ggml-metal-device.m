@@ -992,6 +992,7 @@ struct ggml_metal_rsets {
     // background heartbeat thread to keep the residency sets alive
     atomic_bool           d_stop;
     atomic_int            d_loop;
+    atomic_int            in_flight;
     atomic_uint_least64_t last_active_ns;
 
     dispatch_group_t d_group;
@@ -1088,6 +1089,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
 
     atomic_store_explicit(&res->d_stop, false, memory_order_relaxed);
     atomic_store_explicit(&res->d_loop, res->loops_per_s*res->keep_alive_s, memory_order_relaxed);
+    atomic_store_explicit(&res->in_flight, 0, memory_order_relaxed);
     atomic_store_explicit(&res->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
 
     res->d_group = dispatch_group_create();
@@ -1124,7 +1126,8 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                 const uint64_t last_ns = atomic_load_explicit(&res->last_active_ns, memory_order_relaxed);
                 const uint64_t idle_ns = now_ns > last_ns ? (now_ns - last_ns) : 0ULL;
 
-                if (idle_ns >= ka_idle_min_ns && idle_ns <= ka_window_ns &&
+                if (atomic_load_explicit(&res->in_flight, memory_order_acquire) == 0 &&
+                    idle_ns >= ka_idle_min_ns && idle_ns <= ka_window_ns &&
                     (now_ns - last_ka_ns) >= ka_interval_ns && !ggml_metal_vm_under_pressure()) {
                     @autoreleasepool {
                         NSArray * snapshot = nil;
@@ -1697,6 +1700,24 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
 
     atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
     atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
+}
+
+void ggml_metal_device_rsets_busy_inc(ggml_metal_device_t dev) {
+    if (dev->rsets == NULL) {
+        return;
+    }
+
+    atomic_fetch_add_explicit(&dev->rsets->in_flight, 1, memory_order_acq_rel);
+    atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
+}
+
+void ggml_metal_device_rsets_busy_dec(ggml_metal_device_t dev) {
+    if (dev->rsets == NULL) {
+        return;
+    }
+
+    atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
+    atomic_fetch_sub_explicit(&dev->rsets->in_flight, 1, memory_order_acq_rel);
 }
 
 static void ggml_metal_device_rsets_buf_add(ggml_metal_device_t dev, id<MTLBuffer> mbuf) {

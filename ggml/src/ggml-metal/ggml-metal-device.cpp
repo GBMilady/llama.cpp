@@ -702,6 +702,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_scale_silu(gg
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_hc_scale_silu_f32");
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_sigmoid_mul(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_sigmoid_mul_f32");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
@@ -1271,7 +1275,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv(ggml_meta
         case GGML_TYPE_Q8_0:
             {
                 const int nb_sg = std::max(1, (int) (ne00 / 256));
-                nsg  = std::min(N_SG_Q8_0, nb_sg);
+                nsg  = (ne00 >= 4096 && ne01 <= 2048) ? 2 : std::min(N_SG_Q8_0, nb_sg);
                 nr0  = N_R0_Q8_0;
                 smem = nsg > 1 ? 32*sizeof(float)*N_R0_Q8_0 : 0;
             } break;
@@ -1594,7 +1598,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
         case GGML_TYPE_Q8_0:
             {
                 const int nb_sg = std::max(1, (int) (ne00 / 256));
-                nsg  = std::min(N_SG_Q8_0, nb_sg);
+                nsg  = (ne00 >= 4096 && ne01 <= 2048) ? 2 : std::min(N_SG_Q8_0, nb_sg);
                 nr0  = N_R0_Q8_0;
                 smem = nsg > 1 ? 32*sizeof(float)*N_R0_Q8_0 : 0;
             } break;
@@ -2594,9 +2598,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_norm(ggml_metal_
             } break;
         case GGML_OP_RMS_NORM:
             switch (n_fuse) {
-                case 1: snprintf(base, 256, "kernel_rms_norm_f32%s", suffix);         break;
-                case 2: snprintf(base, 256, "kernel_rms_norm_mul_f32%s", suffix);     break;
-                case 3: snprintf(base, 256, "kernel_rms_norm_mul_add_f32%s", suffix); break;
+                case 1: snprintf(base, 256, "kernel_rms_norm_f32%s", suffix);                 break;
+                case 2: snprintf(base, 256, "kernel_rms_norm_mul_f32%s", suffix);             break;
+                case 3: snprintf(base, 256, "kernel_rms_norm_mul_add_f32%s", suffix);         break;
+                case 4: snprintf(base, 256, "kernel_rms_norm_mul_sigmoid_mul_f32%s", suffix); break;
                 default: GGML_ABORT("fatal error");
             } break;
         default: GGML_ABORT("fatal error");

@@ -1543,4 +1543,8 @@ typedef struct {
     float   scale;
 } ggml_metal_kargs_hc_scale_silu;
 
+typedef struct {
+    int64_t ne_total;
+} ggml_metal_kargs_sigmoid_mul;
+
 #endif // GGML_METAL_IMPL

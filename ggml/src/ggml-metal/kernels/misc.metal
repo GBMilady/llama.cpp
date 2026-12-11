@@ -1396,14 +1396,15 @@ kernel void kernel_bp_seed_exact(
     device const bp_block_q8_0 * brow = src0 + (uint64_t) row * nblk;
     device const float      * x    = (device const float *) (src1 + (uint64_t) tok * args.nb11);
 
+    const uint iq = tiisg >> 2; // 0..7 (8 blocks/iter across 32 lanes)
+    const uint il = tiisg & 3u; // 0..3 (8 contiguous weights = 2x float4 per lane)
     float sumf = 0.0f;
-    for (uint ib = tiisg; ib < nblk; ib += 32u) {
-        device const float * xb = x + ib * 32u;
-        float sq = 0.0f;
-        FOR_UNROLL (uint i = 0; i < 32u; ++i) {
-            sq += (float) brow[ib].qs[i] * xb[i];
-        }
-        sumf += sq * (float) brow[ib].d;
+    for (uint ib = iq; ib < nblk; ib += 8u) {
+        device const int8_t * qs = brow[ib].qs + il * 8u;
+        device const float4 * xb = (device const float4 *) (x + ib * 32u + il * 8u);
+        const float4 q0 = float4((float) qs[0], (float) qs[1], (float) qs[2], (float) qs[3]);
+        const float4 q1 = float4((float) qs[4], (float) qs[5], (float) qs[6], (float) qs[7]);
+        sumf = fma((float) brow[ib].d, dot(q0, xb[0]) + dot(q1, xb[1]), sumf);
     }
     const float exact = simd_sum(sumf);
     if (tiisg == 0) {
@@ -1413,25 +1414,37 @@ kernel void kernel_bp_seed_exact(
     }
 }
 
-// Compact surviving rows per token into surv_ids[tok * V + ...]
+// Compact surviving rows per token into surv_ids[tok * V + ...] using 1 atomic per SIMDgroup
 kernel void kernel_bp_filter(
         constant ggml_metal_kargs_bp_q8_0 & args,
         device const half        * hi_bounds,
         device const float       * thresh_buf,
         device       atomic_uint * n_surv,
         device       uint        * surv_ids,
-        uint3 gid [[thread_position_in_grid]]) {
+        uint3  gid   [[thread_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
     const uint row = gid.x;
     const uint tok = gid.y;
-    if (row >= args.V || tok >= args.T) return;
+    if (tok >= args.T) return;
 
-    if ((float) hi_bounds[(uint64_t) tok * args.V + row] >= thresh_buf[tok]) {
-        const uint idx = atomic_fetch_add_explicit(&n_surv[tok], 1u, memory_order_relaxed);
-        surv_ids[(uint64_t) tok * args.V + idx] = row;
+    const bool surv = (row < args.V) && ((float) hi_bounds[(uint64_t) tok * args.V + row] >= thresh_buf[tok]);
+    const uint mask = (uint) simd_vote::vote_t(simd_ballot(surv));
+    if (mask == 0u) return;
+
+    const uint cnt = popcount(mask);
+    uint base = 0u;
+    if (tiisg == 0) {
+        base = atomic_fetch_add_explicit(&n_surv[tok], cnt, memory_order_relaxed);
+    }
+    base = simd_broadcast_first(base);
+    if (surv) {
+        const uint lane_mask = (tiisg == 0u) ? 0u : ((1u << tiisg) - 1u);
+        const uint off = popcount(mask & lane_mask);
+        surv_ids[(uint64_t) tok * args.V + base + off] = row;
     }
 }
 
-// Stage 2: Exact Q8_0 evaluation ONLY on surviving rows per token
+// Stage 2: Exact Q8_0 evaluation ONLY on surviving rows per token (coalesced 4-lanes/block float4)
 kernel void kernel_bp_stage2_exact(
         constant ggml_metal_kargs_bp_q8_0 & args,
         device const bp_block_q8_0 * src0,
@@ -1449,6 +1462,8 @@ kernel void kernel_bp_stage2_exact(
     const uint total  = n_surv_buf[tok];
     const uint nblk   = args.K >> 5;
     const uint stride = ntg_g.x * 4u;
+    const uint iq     = tiisg >> 2;
+    const uint il     = tiisg & 3u;
     device const float * x     = (device const float *) (src1 + (uint64_t) tok * args.nb11);
     device       float * dst_t = (device       float *) (dst  + (uint64_t) tok * args.nb_dst1);
 
@@ -1457,13 +1472,12 @@ kernel void kernel_bp_stage2_exact(
         device const bp_block_q8_0 * brow = src0 + (uint64_t) row * nblk;
 
         float sumf = 0.0f;
-        for (uint ib = tiisg; ib < nblk; ib += 32u) {
-            device const float * xb = x + ib * 32u;
-            float sq = 0.0f;
-            FOR_UNROLL (uint i = 0; i < 32u; ++i) {
-                sq += (float) brow[ib].qs[i] * xb[i];
-            }
-            sumf += sq * (float) brow[ib].d;
+        for (uint ib = iq; ib < nblk; ib += 8u) {
+            device const int8_t * qs = brow[ib].qs + il * 8u;
+            device const float4 * xb = (device const float4 *) (x + ib * 32u + il * 8u);
+            const float4 q0 = float4((float) qs[0], (float) qs[1], (float) qs[2], (float) qs[3]);
+            const float4 q1 = float4((float) qs[4], (float) qs[5], (float) qs[6], (float) qs[7]);
+            sumf = fma((float) brow[ib].d, dot(q0, xb[0]) + dot(q1, xb[1]), sumf);
         }
         const float exact = simd_sum(sumf);
         if (tiisg == 0) {
@@ -1582,4 +1596,18 @@ kernel void kernel_hc_scale_silu_f32(
     if (col < args.ne0_silu) {
         dst_silu[row * args.ne0_silu + col] = v / (1.0f + exp(-v));
     }
+}
+
+// Fused sigmoid gate multiply: dst[i] = x[i] * sigmoid(g[i]) (QSA attn_pregate * sigmoid(gate))
+kernel void kernel_sigmoid_mul_f32(
+        constant ggml_metal_kargs_sigmoid_mul & args,
+        device const float * g,
+        device const float * x,
+        device       float * dst,
+        uint gid [[thread_position_in_grid]]) {
+    const int64_t i = (int64_t) gid;
+    if (i >= args.ne_total) {
+        return;
+    }
+    dst[i] = x[i] * (1.0f / (1.0f + exp(-g[i])));
 }

@@ -60,6 +60,7 @@ struct ggml_metal {
 
     bool use_concurrency;
     bool use_graph_optimize;
+    bool rsets_busy;
 
     uint64_t spin_wait_ns;
 
@@ -268,6 +269,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     //[ctx->queue release]; // [TAG_QUEUE_PER_BACKEND]
 
+    if (ctx->rsets_busy) {
+        ctx->rsets_busy = false;
+        ggml_metal_device_rsets_busy_dec(ctx->dev);
+    }
+
     dispatch_release(ctx->d_queue);
 
     ggml_metal_device_event_free(ctx->dev, ctx->ev_cpy);
@@ -339,6 +345,11 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
 
     @autoreleasepool {
         [ctx->buf_refs removeAllObjects];
+    }
+
+    if (ctx->rsets_busy) {
+        ctx->rsets_busy = false;
+        ggml_metal_device_rsets_busy_dec(ctx->dev);
     }
 }
 
@@ -516,8 +527,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
     // number of threads in addition to the main thread
     const int n_cb = ctx->n_cb;
 
-    // keep the memory wired
+    // keep the memory wired and guard against concurrent keep-alive IOGPU submissions
     ggml_metal_device_rsets_keep_alive(ctx->dev);
+    if (!ctx->rsets_busy) {
+        ctx->rsets_busy = true;
+        ggml_metal_device_rsets_busy_inc(ctx->dev);
+    }
 
     // submit the ggml compute graph to the GPU by creating command buffers and encoding the ops in them
     // the first n_main nodes are encoded and submitted for processing directly by the calling thread

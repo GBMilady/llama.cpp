@@ -592,6 +592,120 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
+        // Opt-in hardware per-op GPU profiler (GGML_METAL_PROFILE=1): zero overhead when unset
+        static int metal_profile_env = -1;
+        if (metal_profile_env < 0) {
+            const char * ev = getenv("GGML_METAL_PROFILE");
+            metal_profile_env = (ev && atoi(ev) > 0) ? atoi(ev) : 0;
+        }
+        if (metal_profile_env > 0 && gf->n_nodes >= 32) {
+            static int prof_call = 0;
+            prof_call++;
+            typedef struct {
+                char   key[128];
+                int    count;
+                double us;
+            } prof_bucket_t;
+            static prof_bucket_t buckets[2048];
+            int n_buckets = 0;
+
+            id<MTLCommandBuffer> batch_cbs[32];
+            char batch_keys[32][128];
+            int n_batch = 0;
+            double total_gpu_us = 0.0;
+
+            for (int i0 = 0; i0 < gf->n_nodes; ) {
+                struct ggml_tensor * node = gf->nodes[i0];
+                if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) {
+                    i0++;
+                    continue;
+                }
+                id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                [cb retain];
+                [cb enqueue];
+
+                const int i1 = MIN(i0 + 16, gf->n_nodes);
+                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cb, gf, ctx->finfo, i0, i1, false, false, 0);
+                const int res = ggml_metal_op_encode(ctx_op, 0);
+                ggml_metal_op_free(ctx_op);
+                [cb commit];
+
+                const char * op_name = ggml_op_name(node->op);
+                const char * s0_type = node->src[0] ? ggml_type_name(node->src[0]->type) : "-";
+                const char * w_name  = node->src[0] ? node->src[0]->name : "";
+                // Strip "blk.NN." prefix for clean cross-layer aggregation
+                if (strncmp(w_name, "blk.", 4) == 0) {
+                    const char * dot = strchr(w_name + 4, '.');
+                    if (dot) w_name = dot + 1;
+                }
+                if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+                    snprintf(batch_keys[n_batch], sizeof(batch_keys[n_batch]), "%-10s %-4s %-22.22s [%lld,%lld,%lld]x%lld",
+                             op_name, s0_type, w_name,
+                             (long long)node->src[0]->ne[0], (long long)node->src[0]->ne[1], (long long)node->src[0]->ne[2],
+                             (long long)node->ne[1]);
+                } else {
+                    const char * n_name = node->name;
+                    char base[32];
+                    strncpy(base, n_name, 31); base[31] = 0;
+                    char * dash = strrchr(base, '-');
+                    if (dash && dash[1] >= '0' && dash[1] <= '9') *dash = 0;
+                    if (strncmp(base, "node_", 5) == 0) strcpy(base, "node");
+                    snprintf(batch_keys[n_batch], sizeof(batch_keys[n_batch]), "%-14s (f=%d) %-18.18s [%lld,%lld]",
+                             op_name, res, base, (long long)node->ne[0], (long long)node->ne[1]);
+                }
+                batch_cbs[n_batch] = cb;
+                n_batch++;
+
+                i0 += (res > 0 ? res : 1);
+
+                if (n_batch == 32 || i0 >= gf->n_nodes) {
+                    [batch_cbs[n_batch - 1] waitUntilCompleted];
+                    for (int b = 0; b < n_batch; ++b) {
+                        double dt_us = ([batch_cbs[b] GPUEndTime] - [batch_cbs[b] GPUStartTime]) * 1e6;
+                        if (dt_us > 0.0 && dt_us < 1e7) {
+                            total_gpu_us += dt_us;
+                            int found = -1;
+                            for (int k = 0; k < n_buckets; ++k) {
+                                if (strcmp(buckets[k].key, batch_keys[b]) == 0) { found = k; break; }
+                            }
+                            if (found < 0 && n_buckets < 2048) {
+                                found = n_buckets++;
+                                strncpy(buckets[found].key, batch_keys[b], 127);
+                                buckets[found].key[127] = 0;
+                                buckets[found].count = 0;
+                                buckets[found].us = 0.0;
+                            }
+                            if (found >= 0) {
+                                buckets[found].count++;
+                                buckets[found].us += dt_us;
+                            }
+                        }
+                        [batch_cbs[b] release];
+                    }
+                    n_batch = 0;
+                }
+            }
+
+            // Sort buckets descending by total us
+            for (int a = 0; a < n_buckets; ++a) {
+                for (int b = a + 1; b < n_buckets; ++b) {
+                    if (buckets[b].us > buckets[a].us) {
+                        prof_bucket_t tmp = buckets[a]; buckets[a] = buckets[b]; buckets[b] = tmp;
+                    }
+                }
+            }
+            fprintf(stderr, "\n=== GGML_METAL_PROFILE call=%d nodes=%d total_gpu=%.2f ms ===\n",
+                    prof_call, gf->n_nodes, total_gpu_us / 1000.0);
+            const int lim = MIN(n_buckets, 45);
+            for (int k = 0; k < lim; ++k) {
+                fprintf(stderr, "  %6.2f ms (%5.1f%%) x%-4d (%6.1f us)  %s\n",
+                        buckets[k].us / 1000.0, 100.0 * buckets[k].us / (total_gpu_us > 0 ? total_gpu_us : 1.0),
+                        buckets[k].count, buckets[k].us / buckets[k].count, buckets[k].key);
+            }
+            ctx->cmd_buf_last = nil;
+            return GGML_STATUS_SUCCESS;
+        }
+
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below

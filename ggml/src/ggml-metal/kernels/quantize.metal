@@ -38,6 +38,49 @@ kernel void kernel_cpy_t_t(
 typedef decltype(kernel_cpy_t_t<float, float>) kernel_cpy_t;
 
 template [[host_name("kernel_cpy_f32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   float>;
+
+// Fast 2D F32->F32 CPY/CONT for transposed (nb01 == 4) and strided-row (nb00 == 4) tensors:
+// eliminates 3x 64-bit integer divisions per element and uses a 32x16 bank-conflict-free
+// threadgroup tile when src0 is transposed (e.g. Qwen4 GDN conv_input [9, 8192]).
+kernel void kernel_cpy_f32_f32_2d_trans(
+        constant ggml_metal_kargs_cpy & args,
+        device const char * src0,
+        device       char * dst,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort2 tpitg [[thread_position_in_threadgroup]]) {
+    // Tile covers 16 cols (i00) x 32 rows (i01) of src0.
+    // Read coalesced along i01 (tpitg.x in 0..31, nb01 == 4), store to tile[i00][i01],
+    // write coalesced along i00 (nb0 == 4).
+    threadgroup float tile[16][33];
+
+    const int32_t c0 = (int32_t) tgpig.x * 16;
+    const int32_t r0 = (int32_t) tgpig.y * 32;
+
+    // Load phase: tpitg.x = row offset (0..31), tpitg.y = col offset (0..7), stride 8
+    const int32_t r = r0 + (int32_t) tpitg.x;
+    if (r < args.ne01) {
+        for (int32_t dc = (int32_t) tpitg.y; dc < 16; dc += 8) {
+            const int32_t c = c0 + dc;
+            if (c < args.ne00) {
+                tile[dc][tpitg.x] = *(device const float *)(src0 + (uint64_t) c * args.nb00 + (uint64_t) r * args.nb01);
+            }
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Store phase: linearize 256 threads to write 32 rows x 16 cols coalesced along c (i00)
+    const int32_t lid = (int32_t) tpitg.y * 32 + (int32_t) tpitg.x; // 0..255
+    for (int32_t idx = lid; idx < 16 * 32; idx += 256) {
+        const int32_t dc = idx & 15;
+        const int32_t dr = idx >> 4;
+        const int32_t c  = c0 + dc;
+        const int32_t rw = r0 + dr;
+        if (c < args.ne00 && rw < args.ne01) {
+            *(device float *)(dst + (uint64_t) rw * args.nb1 + (uint64_t) c * args.nb0) = tile[dc][dr];
+        }
+    }
+}
 template [[host_name("kernel_cpy_f32_f16")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   half>;
 template [[host_name("kernel_cpy_f32_i32")]]   kernel kernel_cpy_t kernel_cpy_t_t<float,   int32_t>;
 template [[host_name("kernel_cpy_i32_f32")]]   kernel kernel_cpy_t kernel_cpy_t_t<int32_t, float>;

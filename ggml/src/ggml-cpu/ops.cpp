@@ -12429,14 +12429,56 @@ static void ggml_compute_forward_internal_saxpy(
     }
 }
 
+static void ggml_compute_forward_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int64_t H           = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t block_size  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t kernel_size = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int64_t group_size  = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t side        = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 3);
+    const int64_t n_groups    = H / group_size;
+    const int64_t n_taps      = std::min(kernel_size, block_size);
+
+    const float * h_d = (const float *) hidden->data;
+    const float * d_d = (const float *) dynamic->data;
+    const float * b_d = (const float *) base->data;
+    float       * o_d = (float *) dst->data;
+
+    const int64_t total = n_tokens * H;
+    const int64_t i0 = total * params->ith / params->nth;
+    const int64_t i1 = total * (params->ith + 1) / params->nth;
+
+    for (int64_t idx = i0; idx < i1; ++idx) {
+        const int64_t t   = idx / H;
+        const int64_t h   = idx % H;
+        const int64_t pos = t % block_size;
+        const int64_t grp = h / group_size;
+        const int64_t max_tap = std::min(n_taps, pos + 1);
+        float acc = 0.0f;
+        for (int64_t tap = 0; tap < max_tap; ++tap) {
+            const float w = b_d[(side * kernel_size + tap) * H + h] +
+                            d_d[((t * 2 + side) * kernel_size + tap) * n_groups + grp];
+            acc += w * h_d[(t - tap) * H + h];
+        }
+        o_d[idx] = acc;
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
     const char         * id;
     ggml_internal_op_fun fun;
 } ggml_internal_ops[] = {
-    { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
-    { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_saxpy",        ggml_compute_forward_internal_saxpy },
+    { "ggml_internal_top_k_rows",   ggml_compute_forward_top_k_rows     },
+    { "ggml_internal_dflash2_conv", ggml_compute_forward_dflash2_conv   },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

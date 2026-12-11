@@ -2358,6 +2358,18 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
         case GGML_OP_OPT_STEP_ADAMW:
         case GGML_OP_OPT_STEP_SGD:
             return has_simdgroup_reduction;
+        case GGML_OP_CUSTOM:
+            {
+                const char * id = ggml_internal_op_id(op);
+                if (id != NULL && strcmp(id, "ggml_internal_dflash2_conv") == 0) {
+                    return op->type == GGML_TYPE_F32 &&
+                        op->src[0] && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                        op->src[1] && op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) &&
+                        op->src[2] && op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]) &&
+                        ggml_is_contiguous(op);
+                }
+                return false;
+            }
         default:
             return false;
     }

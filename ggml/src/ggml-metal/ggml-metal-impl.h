@@ -1499,4 +1499,15 @@ typedef struct {
     uint64_t nb_dst1;
 } ggml_metal_kargs_bp_q8_0;
 
+typedef struct {
+    int32_t  H;
+    int32_t  n_tokens;
+    int32_t  block_size;
+    int32_t  kernel_size;
+    int32_t  group_size;
+    int32_t  n_groups;
+    int32_t  n_taps;
+    int32_t  side;
+} ggml_metal_kargs_dflash2_conv;
+
 #endif // GGML_METAL_IMPL

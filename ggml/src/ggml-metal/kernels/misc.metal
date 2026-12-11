@@ -1450,3 +1450,36 @@ kernel void kernel_bp_stage2_exact(
         }
     }
 }
+
+// Fused DFlash2 dynamic depthwise causal convolution: collapses ~18 ggml ops/call (360/step) into 1 dispatch
+kernel void kernel_dflash2_conv_f32(
+        constant ggml_metal_kargs_dflash2_conv & args,
+        device const float * hidden,   // [H, n_tokens]
+        device const float * dynamic,  // [n_groups, kernel_size, 2, n_tokens]
+        device const float * base,     // [H, kernel_size, 2]
+        device       float * dst,      // [H, n_tokens]
+        uint2 gid [[thread_position_in_grid]]) {
+    const int h = (int) gid.x;
+    const int t = (int) gid.y;
+    if (h >= args.H || t >= args.n_tokens) {
+        return;
+    }
+
+    const int pos = t % args.block_size;
+    const int grp = h / args.group_size;
+    const int K   = args.kernel_size;
+    const int H   = args.H;
+    const int G   = args.n_groups;
+    const int s   = args.side;
+
+    const int dyn_base = (t * 2 + s) * K * G + grp;
+    const int b_base   = s * K * H + h;
+
+    float acc = 0.0f;
+    const int max_tap = min(args.n_taps, pos + 1);
+    for (int tap = 0; tap < max_tap; ++tap) {
+        const float w = base[b_base + tap * H] + dynamic[dyn_base + tap * G];
+        acc = fma(w, hidden[(t - tap) * H + h], acc);
+    }
+    dst[t * H + h] = acc;
+}

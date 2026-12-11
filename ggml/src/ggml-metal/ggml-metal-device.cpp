@@ -677,6 +677,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage2_exact(
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_stage2_exact");
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_dflash2_conv_f32");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);

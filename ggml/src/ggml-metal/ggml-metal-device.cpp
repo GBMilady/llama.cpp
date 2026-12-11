@@ -1000,6 +1000,23 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
     res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
 
+    // Apple9 (M3 Pro, 18-core GPU) register-pressure & occupancy tuning for Q8_0 (rt==1) and BF16:
+    // kernel_mul_mv_mma_blk<4, 1, mul_mv_mma_q8_0> spills registers (102 GB/s) and nt=2,nsg=8 hits an
+    // occupancy cliff (96 GB/s). For Q8_0 rt==1:
+    //   - ne00 >= 1024: nt=1, nsg=8 hits 126-151 GB/s (1.24x-1.57x faster on attn_qkv_gate, ssm_out, attn_output!)
+    //   - ne00 <  1024: nt=2, nsg=min(4, n_steps/2) avoids tiny-K barrier overhead (175 GB/s on hc_attn_up!)
+    if (type == GGML_TYPE_Q8_0 && res.rt == 1) {
+        if (ne00 >= 1024) {
+            res.nt  = 1;
+            res.nsg = ggml_metal_halve_to_limit(8, n_steps);
+        } else {
+            res.nt  = ne01 >= 16 ? 2 : 1;
+            res.nsg = ggml_metal_halve_to_limit(4, std::max<int64_t>(1, n_steps / 2));
+        }
+    } else if (type == GGML_TYPE_BF16 && res.rt == 1 && res.nt > 2) {
+        res.nt = 2;
+    }
+
     return res;
 }
 

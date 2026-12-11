@@ -1145,6 +1145,25 @@ kernel void kernel_bp_xprep(
 }
 
 // Stage 1: Coalesced SoA 4-bit screening across T in [1..8] tokens in ONE pass over hi4 + d + rho
+inline half bp_float_to_half_up(float v) {
+    // IEEE-754 guaranteed round-toward-+infinity conversion to FP16 so upper bounds remain 100% exact.
+    if (v >= 65504.0f) return half(INFINITY);
+    if (v <= -65504.0f) return half(-65504.0h);
+    half h = half(v);
+    if ((float) h < v) {
+        ushort bits = as_type<ushort>(h);
+        if (bits == 0x8000u) {
+            bits = 0x0001u; // -0.0 -> smallest positive subnormal
+        } else if ((bits & 0x8000u) == 0u) {
+            bits += 1u;     // positive -> next larger magnitude
+        } else {
+            bits -= 1u;     // negative -> next closer to zero
+        }
+        h = as_type<half>(bits);
+    }
+    return h;
+}
+
 kernel void kernel_bp_stage1_q8_0(
         constant ggml_metal_kargs_bp_q8_0 & args,
         device const uchar       * hi4_buf,
@@ -1154,7 +1173,7 @@ kernel void kernel_bp_stage1_q8_0(
         device const float       * xnorm,
         device const float       * xsum,
         device       char        * dst,
-        device       float       * hi_bounds,  // [T, V]
+        device       half        * hi_bounds,  // [T, V] exact FP16 upper bound (round-up)
         device       atomic_uint * best_bits,  // [T]
         uint   tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
@@ -1207,7 +1226,7 @@ kernel void kernel_bp_stage1_q8_0(
         if (tiisg == 0) {
             device float * dst_t = (device float *) (dst + (uint64_t) t * args.nb_dst1);
             dst_t[row] = y_hat;
-            hi_bounds[(uint64_t) t * args.V + row] = y_hat + err + 1e-3f;
+            hi_bounds[(uint64_t) t * args.V + row] = bp_float_to_half_up(y_hat + err + 1e-3f);
 
             const uint ord14 = bp_float_to_ordered_uint(y_hat) >> 18;
             const uint key   = (ord14 << 18) | (row & 0x3FFFFu);
@@ -1233,15 +1252,15 @@ kernel void kernel_bp_stage1_mma_q8_0(
         device const char        * src1,
         device const float       * xnorm,
         device       char        * dst,
-        device       float       * hi_bounds,  // [T, V]
+        device       half        * hi_bounds,  // [T, V] exact FP16 upper bound (round-up)
         device       atomic_uint * best_bits,  // [T]
         uint   tgpig [[threadgroup_position_in_grid]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    constexpr short NT  = 4;  // 4 * 8 = 32 rows per threadgroup
-    constexpr short NSG = 4;
+    constexpr short NT  = 2;  // 2 * 8 = 16 rows per threadgroup
+    constexpr short NSG = 8;
 
-    const uint row_base = tgpig * 32u;
+    const uint row_base = tgpig * 16u;
     if (row_base >= args.V) return;
 
     const uint K    = args.K;
@@ -1334,8 +1353,10 @@ kernel void kernel_bp_stage1_mma_q8_0(
         const uint  tok = (uint) (bp_mma_lane_fn(l) + e);
 
         if (row < args.V && tok < args.T) {
-            const float y_hat = red[0 * (NT * 64) + idx] + red[1 * (NT * 64) + idx] +
-                                red[2 * (NT * 64) + idx] + red[3 * (NT * 64) + idx];
+            float y_hat = 0.0f;
+            FOR_UNROLL (short s = 0; s < NSG; ++s) {
+                y_hat += red[s * (NT * 64) + idx];
+            }
 
             float err = 0.0f;
             device const half  * rr = rho_buf + (uint64_t) row * ngrp;
@@ -1346,7 +1367,7 @@ kernel void kernel_bp_stage1_mma_q8_0(
 
             device float * dst_t = (device float *) (dst + (uint64_t) tok * args.nb_dst1);
             dst_t[row] = y_hat;
-            hi_bounds[(uint64_t) tok * args.V + row] = y_hat + err + 1e-3f;
+            hi_bounds[(uint64_t) tok * args.V + row] = bp_float_to_half_up(y_hat + err + 1e-3f);
 
             const uint ord14 = bp_float_to_ordered_uint(y_hat) >> 18;
             const uint key   = (ord14 << 18) | (row & 0x3FFFFu);
@@ -1395,7 +1416,7 @@ kernel void kernel_bp_seed_exact(
 // Compact surviving rows per token into surv_ids[tok * V + ...]
 kernel void kernel_bp_filter(
         constant ggml_metal_kargs_bp_q8_0 & args,
-        device const float       * hi_bounds,
+        device const half        * hi_bounds,
         device const float       * thresh_buf,
         device       atomic_uint * n_surv,
         device       uint        * surv_ids,
@@ -1404,7 +1425,7 @@ kernel void kernel_bp_filter(
     const uint tok = gid.y;
     if (row >= args.V || tok >= args.T) return;
 
-    if (hi_bounds[(uint64_t) tok * args.V + row] >= thresh_buf[tok]) {
+    if ((float) hi_bounds[(uint64_t) tok * args.V + row] >= thresh_buf[tok]) {
         const uint idx = atomic_fetch_add_explicit(&n_surv[tok], 1u, memory_order_relaxed);
         surv_ids[(uint64_t) tok * args.V + idx] = row;
     }
@@ -1482,4 +1503,83 @@ kernel void kernel_dflash2_conv_f32(
         acc = fma(w, hidden[(t - tap) * H + h], acc);
     }
     dst[t * H + h] = acc;
+}
+
+// Fused Shared Expert gate + residual add: dst = moe + shexp * sigmoid(gate_in[row])
+kernel void kernel_shexp_gate_add_f32(
+        constant ggml_metal_kargs_shexp_gate_add & args,
+        device const float * gate_in,
+        device const float * shexp,
+        device const float * moe,
+        device       float * dst,
+        uint2 gid [[thread_position_in_grid]]) {
+    const int col = (int) gid.x;
+    const int row = (int) gid.y;
+    if (col >= args.ne0 || row >= args.ne1) {
+        return;
+    }
+    const float g = 1.0f / (1.0f + exp(-gate_in[row]));
+    const int idx = row * args.ne0 + col;
+    dst[idx] = moe[idx] + (shexp[idx] * g);
+}
+
+// Exact same log1p polynomial as unary.metal for bit-exact GDN softplus
+inline float misc_log1p(float x) {
+    const float y = x / (2.0f + x);
+    const float y2 = y * y;
+    float p = 1.0f / 13.0f;
+    p = p * y2 + 1.0f / 11.0f;
+    p = p * y2 + 1.0f / 9.0f;
+    p = p * y2 + 1.0f / 7.0f;
+    p = p * y2 + 1.0f / 5.0f;
+    p = p * y2 + 1.0f / 3.0f;
+    p = p * y2 + 1.0f;
+    const float s = 2.0f * y * p;
+    const float l = precise::log(1.0f + x);
+    const bool in_series = (x >= -0.5f) & (x <= 1.0f);
+    const bool tiny = fabs(x) < 2.5e-38f;
+    const float r = select(l, s, in_series);
+    return select(r, x, tiny);
+}
+
+// Fused Gated Delta Net decay gate: dst = softplus(alpha + dt) * a
+kernel void kernel_gdn_gate_f32(
+        constant ggml_metal_kargs_gdn_gate & args,
+        device const char  * alpha,
+        device const float * dt,
+        device const float * a,
+        device       float * dst,
+        uint gid [[thread_position_in_grid]]) {
+    const int tid = (int) gid;
+    const int total = args.ne00 * args.ne01 * args.ne02;
+    if (tid >= total) {
+        return;
+    }
+    const int i0  = tid % args.ne00;
+    const int tmp = tid / args.ne00;
+    const int i1  = tmp % args.ne01;
+    const int i2  = tmp / args.ne01;
+    const float x = ((device const float *) (alpha + (uint64_t) i2 * args.nb02 + (uint64_t) i1 * args.nb01))[i0] + dt[i0];
+    const float sp = select(misc_log1p(precise::exp(x)), x, x > 20.0f);
+    dst[tid] = sp * a[i0];
+}
+
+// Fused HC down-inject scale + low-rank silu split: writes scaled buffer + silu(scaled[0..ne0_silu-1]) in 1 dispatch
+kernel void kernel_hc_scale_silu_f32(
+        constant ggml_metal_kargs_hc_scale_silu & args,
+        device const float * src,
+        device       float * dst_scale,
+        device       float * dst_silu,
+        uint2 gid [[thread_position_in_grid]]) {
+    const int col = (int) gid.x;
+    const int row = (int) gid.y;
+    if (col >= args.ne0_scale || row >= args.ne1) {
+        return;
+    }
+    const int idx_s = row * args.ne0_scale + col;
+    const float v = src[idx_s] * args.scale;
+    dst_scale[idx_s] = v;
+    if (col < args.ne0_silu) {
+        dst_silu[row * args.ne0_silu + col] = v / (1.0f + exp(-v));
+    }
 }

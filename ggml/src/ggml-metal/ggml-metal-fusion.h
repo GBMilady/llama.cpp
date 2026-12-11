@@ -44,6 +44,9 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_SSM_CONV_SILU, // SSM_CONV + UNARY (silu)
     GGML_METAL_FUSION_MUL_MAT_ADD,  // MUL_MAT + ADD (residual added in the few-row MMA store)
     GGML_METAL_FUSION_HC_POST_SIGMOID, // UNARY (sigmoid) + SCALE(2.0) + DSV4_HC_POST (nocomb)
+    GGML_METAL_FUSION_SHEXP_GATE_ADD,  // UNARY (sigmoid) + MUL + ADD (shared expert gated residual)
+    GGML_METAL_FUSION_GDN_GATE,        // ADD + UNARY (softplus) + MUL (Gated Delta Net decay gate)
+    GGML_METAL_FUSION_HC_SCALE_SILU,   // SCALE (+ optional VIEW) + UNARY (silu) (HC low-rank split)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

@@ -985,6 +985,7 @@ struct ggml_metal_rsets {
     int loops_per_s;
     int time_per_loop_ms;
 
+    id<MTLCommandQueue>         ka_queue;
     id<MTLComputePipelineState> ka_pipeline;
     id<MTLBuffer>               ka_buf;
 
@@ -1055,13 +1056,14 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     }
 
     // useResource GPU residency keep-alive (works on macOS 14 Sonoma & macOS 15+, prevents idle GPU page eviction)
-    res->keepalive_ms = 250;
+    // Uses its own dedicated MTLCommandQueue (never shares dev->mtl_queue with N_CB=1 chunked graph_compute!)
+    res->keepalive_ms = 500;
     const char * GGML_METAL_KEEPALIVE_MS = getenv("GGML_METAL_KEEPALIVE_MS");
     if (GGML_METAL_KEEPALIVE_MS) {
         res->keepalive_ms = atoi(GGML_METAL_KEEPALIVE_MS);
     }
 
-    if (res->keepalive_ms > 0 && dev->mtl_device != nil && dev->mtl_queue != nil) {
+    if (res->keepalive_ms > 0 && dev->mtl_device != nil) {
         @autoreleasepool {
             NSError * err = nil;
             id<MTLLibrary> lib = [dev->mtl_device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void ggml_metal_keepalive(device uint * b [[buffer(0)]]) { b[0] += 1u; }\n"
@@ -1069,6 +1071,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                                                                  error:&err];
             id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ggml_metal_keepalive"] : nil;
             if (fn) {
+                res->ka_queue    = [dev->mtl_device newCommandQueue];
                 res->ka_pipeline = [dev->mtl_device newComputePipelineStateWithFunction:fn error:&err];
                 res->ka_buf      = [dev->mtl_device newBufferWithLength:256 options:MTLResourceStorageModeShared];
             }
@@ -1089,7 +1092,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
 
     res->d_group = dispatch_group_create();
 
-    id<MTLCommandQueue> mtl_queue = dev->mtl_queue;
+    id<MTLCommandQueue> ka_queue = res->ka_queue;
 
     // start a background thread that periodically requests residency and issues lightweight useResource keep-alive
     // pauses automatically under macOS VM pressure and stops after keep_alive_s of inactivity
@@ -1097,6 +1100,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
     dispatch_group_async(res->d_group, d_queue, ^{
         uint64_t last_ka_ns = ggml_metal_uptime_ns();
         const uint64_t ka_interval_ns = res->keepalive_ms > 0 ? (uint64_t) res->keepalive_ms * 1000000ULL : 0ULL;
+        const uint64_t ka_idle_min_ns = MAX(ka_interval_ns, 1000000000ULL);
         const uint64_t ka_window_ns   = (uint64_t) res->keep_alive_s * 1000000000ULL;
 
         while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
@@ -1115,12 +1119,12 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                 }
             }
 #endif
-            if (ka_interval_ns > 0 && res->ka_pipeline != nil && res->ka_buf != nil && mtl_queue != nil) {
+            if (ka_interval_ns > 0 && res->ka_pipeline != nil && res->ka_buf != nil && ka_queue != nil) {
                 const uint64_t now_ns  = ggml_metal_uptime_ns();
                 const uint64_t last_ns = atomic_load_explicit(&res->last_active_ns, memory_order_relaxed);
                 const uint64_t idle_ns = now_ns > last_ns ? (now_ns - last_ns) : 0ULL;
 
-                if (idle_ns >= ka_interval_ns && idle_ns <= ka_window_ns &&
+                if (idle_ns >= ka_idle_min_ns && idle_ns <= ka_window_ns &&
                     (now_ns - last_ka_ns) >= ka_interval_ns && !ggml_metal_vm_under_pressure()) {
                     @autoreleasepool {
                         NSArray * snapshot = nil;
@@ -1131,7 +1135,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                         [res->lock unlock];
 
                         if (snapshot != nil) {
-                            id<MTLCommandBuffer> cb = [mtl_queue commandBuffer];
+                            id<MTLCommandBuffer> cb = [ka_queue commandBuffer];
                             id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
                             [en setComputePipelineState:res->ka_pipeline];
                             [en setBuffer:res->ka_buf offset:0 atIndex:0];
@@ -1178,6 +1182,7 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
     dispatch_group_wait(rsets->d_group, DISPATCH_TIME_FOREVER);
     dispatch_release(rsets->d_group);
 
+    if (rsets->ka_queue)    { [rsets->ka_queue    release]; }
     if (rsets->ka_pipeline) { [rsets->ka_pipeline release]; }
     if (rsets->ka_buf)      { [rsets->ka_buf      release]; }
     [rsets->bufs release];
@@ -1605,7 +1610,7 @@ bool ggml_metal_device_bp_q8_0_acquire(
         const size_t sz_rho       = (size_t) V * ngrp * 2;
         const size_t sz_xnorm     = max_t * ngrp * sizeof(float);
         const size_t sz_xsum      = max_t * nblk * sizeof(float);
-        const size_t sz_hi_bounds = max_t * (size_t) V * sizeof(float);
+        const size_t sz_hi_bounds = max_t * (size_t) V * sizeof(uint16_t);
         const size_t sz_best_bits = max_t * sizeof(uint32_t);
         const size_t sz_thresh    = max_t * sizeof(float);
         const size_t sz_n_surv    = max_t * sizeof(uint32_t);

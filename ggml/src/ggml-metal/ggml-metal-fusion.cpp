@@ -875,6 +875,166 @@ static bool ggml_metal_fusion_check_mul_mat_add(
         (add->data == res->data || !ggml_metal_fusion_overlap(add, res));
 }
 
+static bool ggml_metal_fusion_check_shexp_gate_add(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * sig = nodes[0];
+    const ggml_tensor * mul = nodes[1];
+    const ggml_tensor * add = nodes[2];
+
+    if (ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+
+    const ggml_tensor * gate_in = sig->src[0];
+    if (!gate_in || gate_in->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 ||
+        mul->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (sig->ne[0] != 1 || sig->ne[2] != 1 || sig->ne[3] != 1 ||
+        !ggml_is_contiguous(gate_in) || !ggml_is_contiguous(sig)) {
+        return false;
+    }
+
+    const ggml_tensor * shexp = (mul->src[1] == sig) ? mul->src[0] : (mul->src[0] == sig ? mul->src[1] : nullptr);
+    if (!shexp || shexp->type != GGML_TYPE_F32 || !ggml_is_contiguous(shexp) ||
+        shexp->ne[1] != sig->ne[1] || shexp->ne[2] != 1 || shexp->ne[3] != 1) {
+        return false;
+    }
+
+    const ggml_tensor * moe = (add->src[1] == mul) ? add->src[0] : (add->src[0] == mul ? add->src[1] : nullptr);
+    if (!moe || moe->type != GGML_TYPE_F32 || !ggml_is_contiguous(moe) || !ggml_is_contiguous(add) ||
+        !ggml_are_same_shape(moe, shexp) || !ggml_are_same_shape(add, shexp)) {
+        return false;
+    }
+
+    const int raw0 = node_idxs[idx];
+    if (node_idxs[idx + 1] != raw0 + 1 || node_idxs[idx + 2] != raw0 + 2) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 2] };
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
+}
+
+static bool ggml_metal_fusion_check_gdn_gate(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * add = nodes[0];
+    const ggml_tensor * sp  = nodes[1];
+    const ggml_tensor * mul = nodes[2];
+
+    if (ggml_get_unary_op(sp) != GGML_UNARY_OP_SOFTPLUS) {
+        return false;
+    }
+
+    const ggml_tensor * alpha = add->src[0];
+    const ggml_tensor * dt    = add->src[1];
+    const ggml_tensor * a     = mul->src[1];
+    if (!alpha || !dt || !a || sp->src[0] != add || mul->src[0] != sp) {
+        return false;
+    }
+
+    if (alpha->type != GGML_TYPE_F32 || dt->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 ||
+        add->type != GGML_TYPE_F32 || sp->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (alpha->ne[3] != 1 || alpha->nb[0] != sizeof(float) ||
+        !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || !ggml_is_contiguous(mul)) {
+        return false;
+    }
+
+    if (dt->ne[0] != alpha->ne[0] || dt->ne[1] != 1 || dt->ne[2] != 1 || dt->ne[3] != 1 ||
+        a->ne[0]  != alpha->ne[0] || a->ne[1]  != 1 || a->ne[2]  != 1 || a->ne[3]  != 1) {
+        return false;
+    }
+
+    const int raw0 = node_idxs[idx];
+    if (node_idxs[idx + 1] != raw0 + 1 || node_idxs[idx + 2] != raw0 + 2) {
+        return false;
+    }
+
+    const int outputs[1] = { node_idxs[idx + 2] };
+    return ggml_can_fuse_subgraph_ext(gf, node_idxs + idx, 3, fusion->ops.data(), outputs, 1);
+}
+
+static bool ggml_metal_fusion_check_hc_scale_silu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(mode);
+
+    const ggml_tensor * scale = nodes[0];
+    const ggml_tensor * silu  = nodes[1];
+
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    if (ggml_get_op_params_f32(scale, 1) != 0.0f) {
+        return false; // bias must be 0
+    }
+
+    const ggml_tensor * src = scale->src[0];
+    if (!src || src->type != GGML_TYPE_F32 || scale->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32) {
+        return false;
+    }
+
+    if (scale->ne[2] != 1 || scale->ne[3] != 1 || silu->ne[2] != 1 || silu->ne[3] != 1 ||
+        !ggml_is_contiguous(src) || !ggml_is_contiguous(scale) || !ggml_is_contiguous(silu)) {
+        return false;
+    }
+
+    const ggml_tensor * s_in = silu->src[0];
+    if (s_in == scale) {
+        if (!ggml_are_same_shape(silu, scale)) {
+            return false;
+        }
+    } else if (s_in && s_in->op == GGML_OP_VIEW && s_in->view_src == scale &&
+               s_in->view_offs == 0 && s_in->ne[0] <= scale->ne[0] &&
+               s_in->ne[1] == scale->ne[1] && s_in->nb[0] == sizeof(float) && s_in->nb[1] == scale->nb[1]) {
+        // prefix slice view of scaled tensor (e.g. lo = lo_inject[0..n_lo-1])
+    } else {
+        return false;
+    }
+
+    const int raw_start = node_idxs[idx];
+    const int raw_end   = node_idxs[idx + 1];
+    const int raw_count = raw_end - raw_start + 1;
+    if (raw_count != (int) fusion->ops_all.size()) {
+        return false;
+    }
+    int raw_idxs[4];
+    for (int i = 0; i < raw_count; ++i) {
+        raw_idxs[i] = raw_start + i;
+        if (gf->nodes[raw_start + i]->op != fusion->ops_all[i]) {
+            return false;
+        }
+    }
+
+    // Both scale and silu outputs remain valid (scale output feeds inject view)
+    const int outputs[2] = { raw_start, raw_end };
+    return ggml_can_fuse_subgraph_ext(gf, raw_idxs, raw_count, fusion->ops_all.data(), outputs, 2);
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -926,6 +1086,10 @@ static const std::vector<ggml_op> ops_moe_reduce_8 = {
 
 static const std::vector<ggml_op> ops_mul_mat_add = { GGML_OP_MUL_MAT, GGML_OP_ADD };
 static const std::vector<ggml_op> ops_hc_post_sigmoid = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static const std::vector<ggml_op> ops_shexp_gate_add  = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+static const std::vector<ggml_op> ops_gdn_gate        = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_hc_scale_silu_view = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+static const std::vector<ggml_op> ops_hc_scale_silu      = { GGML_OP_SCALE, GGML_OP_UNARY };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -977,7 +1141,11 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
 
     { GGML_METAL_FUSION_MUL_MAT_ADD, ops_mul_mat_add, {}, false, ggml_metal_fusion_check_mul_mat_add },
 
-    { GGML_METAL_FUSION_HC_POST_SIGMOID, ops_hc_post_sigmoid, {}, true, ggml_metal_fusion_check_hc_post_sigmoid },
+    { GGML_METAL_FUSION_HC_POST_SIGMOID, ops_hc_post_sigmoid,    {},  true, ggml_metal_fusion_check_hc_post_sigmoid },
+    { GGML_METAL_FUSION_SHEXP_GATE_ADD,  ops_shexp_gate_add,     {},  true, ggml_metal_fusion_check_shexp_gate_add },
+    { GGML_METAL_FUSION_GDN_GATE,        ops_gdn_gate,           {},  true, ggml_metal_fusion_check_gdn_gate },
+    { GGML_METAL_FUSION_HC_SCALE_SILU,   ops_hc_scale_silu_view, {0}, true, ggml_metal_fusion_check_hc_scale_silu },
+    { GGML_METAL_FUSION_HC_SCALE_SILU,   ops_hc_scale_silu,      {0}, true, ggml_metal_fusion_check_hc_scale_silu },
 };
 
 // ---- alloc deps -----------------------------------------------------------

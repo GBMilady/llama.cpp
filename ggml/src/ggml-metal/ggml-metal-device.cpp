@@ -690,6 +690,18 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dflash2_conv(ggm
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_dflash2_conv_f32");
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_shexp_gate_add(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_shexp_gate_add_f32");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gdn_gate(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_gdn_gate_f32");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_hc_scale_silu(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_hc_scale_silu_f32");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ssm_conv(
         ggml_metal_library_t lib, const ggml_tensor * op, int32_t nc, bool use_silu) {
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32);
@@ -1015,15 +1027,30 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     //   - ne00 >= 1024: nt=1, nsg=8 hits 126-151 GB/s (1.24x-1.57x faster on attn_qkv_gate, ssm_out, attn_output!)
     //   - ne00 <  1024: nt=2, nsg=min(4, n_steps/2) avoids tiny-K barrier overhead (175 GB/s on hc_attn_up!)
     if (type == GGML_TYPE_Q8_0 && res.rt == 1) {
-        if (ne00 >= 1024) {
+        if (ne00 >= 2048 && ne01 <= 512) {
+            // Few-row wide-K cold-DRAM (e.g. hc_attn_down_inject [8192,260]):
+            // 33 TGs on 18 cores -> nsg=16 hides LPDDR5 latency (2.62x faster: 56.3 -> 21.5 us!)
+            res.nt  = 1;
+            res.nsg = ggml_metal_halve_to_limit(16, n_steps);
+        } else if (ne00 >= 1024) {
             res.nt  = 1;
             res.nsg = ggml_metal_halve_to_limit(8, n_steps);
         } else {
             res.nt  = ne01 >= 16 ? 2 : 1;
             res.nsg = ggml_metal_halve_to_limit(4, std::max<int64_t>(1, n_steps / 2));
         }
-    } else if (type == GGML_TYPE_BF16 && res.rt == 1 && res.nt > 2) {
-        res.nt = 2;
+    } else if (type == GGML_TYPE_BF16 && res.rt == 1) {
+        if (ne00 >= 2048 && ne01 <= 512) {
+            res.nt  = 1;
+            res.nsg = ggml_metal_halve_to_limit(16, n_steps);
+        } else if (res.nt > 2) {
+            res.nt = 2;
+        }
+    } else if (type == GGML_TYPE_F32 && res.rt == 1) {
+        if (ne00 >= 2048 && ne01 <= 512) {
+            res.nt  = 1;
+            res.nsg = ggml_metal_halve_to_limit(16, n_steps);
+        }
     }
 
     return res;
@@ -1604,6 +1631,13 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id(ggml_m
                 if (ne00 == 512) {
                     nr0 = N_R0_Q4_K_SPLIT;
                     split = true;
+                } else if (op->src[2] && op->src[2]->ne[1] >= 2 && ne00 >= 1024 && ne01 >= 128 && (ne01 % 4) == 0) {
+                    // Multi-token MoE verify (T >= 2, e.g. DFlash2 ffn_gate_exps / ffn_up_exps):
+                    // nr0=4, nsg=4 cuts TG count 4x and halves activation loads (1.50x faster on cold DRAM!)
+                    // Keep T==1 at nr0=2, nsg=2 where small-batch parallelism dominates.
+                    nsg = 4;
+                    nr0 = 4;
+                    suffix = "_nr4";
                 }
             } break;
         case GGML_TYPE_Q5_K:

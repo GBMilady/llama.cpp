@@ -1523,4 +1523,24 @@ typedef struct {
     int32_t  side;
 } ggml_metal_kargs_dflash2_conv;
 
+typedef struct {
+    int32_t ne0;
+    int32_t ne1;
+} ggml_metal_kargs_shexp_gate_add;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb01;
+    uint64_t nb02;
+} ggml_metal_kargs_gdn_gate;
+
+typedef struct {
+    int32_t ne0_scale;
+    int32_t ne0_silu;
+    int32_t ne1;
+    float   scale;
+} ggml_metal_kargs_hc_scale_silu;
+
 #endif // GGML_METAL_IMPL

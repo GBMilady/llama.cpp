@@ -656,7 +656,14 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 batch_cbs[n_batch] = cb;
                 n_batch++;
 
-                i0 += (res > 0 ? res : 1);
+                // Advance past the exact number of non-empty nodes consumed by ggml_metal_op_encode
+                int consumed = (res > 0 ? res : 1);
+                while (i0 < gf->n_nodes && consumed > 0) {
+                    if (!ggml_op_is_empty(gf->nodes[i0]->op) && !ggml_is_empty(gf->nodes[i0])) {
+                        consumed--;
+                    }
+                    i0++;
+                }
 
                 if (n_batch == 32 || i0 >= gf->n_nodes) {
                     [batch_cbs[n_batch - 1] waitUntilCompleted];

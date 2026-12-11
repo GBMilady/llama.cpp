@@ -14,6 +14,9 @@
 #include <cstring>
 #include <random>
 #include <unordered_map>
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <vector>
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
@@ -124,6 +127,9 @@ struct common_sampler {
 
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
+
+    // true when chain reduces to pure argmax(logits) with no grammar, budget, penalties, or biases
+    bool is_pure_greedy = false;
 
     void reset() {
         prev.clear();
@@ -439,6 +445,19 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    bool pure_greedy = false;
+    {
+        int32_t n_suppress = 0;
+        llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+        const bool chain_greedy = params.n_probs == 0 && !params.samplers.empty() &&
+            ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+             (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+        pure_greedy = chain_greedy && !grmr && !rbudget && params.mirostat == 0 &&
+            params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f &&
+            params.dry_multiplier == 0.0f && params.xtc_probability == 0.0f &&
+            params.logit_bias.empty() && n_suppress == 0;
+    }
+
     auto * result = new common_sampler {
         /* .params  = */ params,
         /* .grmr    = */ grmr,
@@ -449,6 +468,7 @@ struct common_sampler * common_sampler_init(
         /* .cur_p   = */ {},
         // mix it, the chain and the draft are seeded from this one too
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .is_pure_greedy = */ pure_greedy,
     };
 
     return result;
@@ -533,6 +553,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .is_pure_greedy = */ gsmpl->is_pure_greedy,
     };
 }
 
@@ -623,6 +644,68 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // Fast path for pure greedy sampling: avoid allocating/filling 248K llama_token_data structs
+    // and partial-sorting 248K entries just to extract argmax(logits). Exact same tie-break order.
+    if (gsmpl->is_pure_greedy) {
+        const llama_token backend_id = llama_get_sampled_token_ith(ctx, idx);
+        if (backend_id != LLAMA_TOKEN_NULL) {
+            return backend_id;
+        }
+        if (llama_get_sampled_probs_ith(ctx, idx) == nullptr &&
+            llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
+            const float * logits = llama_get_logits_ith(ctx, idx);
+            if (logits != nullptr) {
+                const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+                llama_token best_id = 0;
+                float best_val = logits[0];
+#if defined(__ARM_NEON) || defined(__aarch64__)
+                // 2-level NEON block-max argmax: 4-way unrolled vmaxq_f32 skips 99% of blocks
+                // with zero branch mispredictions and preserves exact first-index tie-breaking.
+                int i = 0;
+                for (; i + 256 <= n_vocab; i += 256) {
+                    const float * p = logits + i;
+                    float32x4_t m0 = vld1q_f32(p +  0);
+                    float32x4_t m1 = vld1q_f32(p +  4);
+                    float32x4_t m2 = vld1q_f32(p +  8);
+                    float32x4_t m3 = vld1q_f32(p + 12);
+                    for (int k = 16; k < 256; k += 16) {
+                        m0 = vmaxq_f32(m0, vld1q_f32(p + k +  0));
+                        m1 = vmaxq_f32(m1, vld1q_f32(p + k +  4));
+                        m2 = vmaxq_f32(m2, vld1q_f32(p + k +  8));
+                        m3 = vmaxq_f32(m3, vld1q_f32(p + k + 12));
+                    }
+                    m0 = vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3));
+                    if (vmaxvq_f32(m0) > best_val) {
+                        for (int k = 0; k < 256; ++k) {
+                            const float v = p[k];
+                            if (v > best_val) {
+                                best_val = v;
+                                best_id = (llama_token) (i + k);
+                            }
+                        }
+                    }
+                }
+                for (; i < n_vocab; ++i) {
+                    const float v = logits[i];
+                    if (v > best_val) {
+                        best_val = v;
+                        best_id = (llama_token) i;
+                    }
+                }
+#else
+                for (int i = 1; i < n_vocab; ++i) {
+                    const float v = logits[i];
+                    if (v > best_val) {
+                        best_val = v;
+                        best_id = (llama_token) i;
+                    }
+                }
+#endif
+                return best_id;
+            }
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 

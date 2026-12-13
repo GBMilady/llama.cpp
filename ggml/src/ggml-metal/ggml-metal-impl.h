@@ -1320,6 +1320,19 @@ typedef struct {
     int32_t  n_tiles;
 } ggml_metal_kargs_top_k_part;
 
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  top_k;
+    int32_t  n_tiles;
+    int32_t  pass;
+} ggml_metal_kargs_top_k_pradix;
+
 // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
 // with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup
 #define GGML_METAL_FWHT_TG_MIN_N 512

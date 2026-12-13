@@ -732,3 +732,428 @@ kernel void kernel_top_k_part2_f32_i32(
         dst_row[tiisg] = ki;
     }
 }
+
+// =================================================================================================
+// Multi-TG Parallel 11/11/10-bit Radix-Select TOP_K (Patch 0022: k > 32, ncols >= 8192, nrows <= 64)
+// Eliminates single-TG serialization (17/18 GPU cores idle) for QSA 256K-1M TOP_K(k=512).
+// Per-row scratch layout (STRIDE_U32 = 5248 = 20.5 KiB/row):
+//   [0    .. 2047] : hist0[2048]      (bits 31..21)
+//   [2048 .. 4095] : hist1[2048]      (bits 20..10)
+//   [4096 .. 5119] : hist2[1024]      (bits  9..0 )
+//   [5120 .. 5151] : tile_above[32]
+//   [5152 .. 5183] : tile_tie[32]
+//   [5184 .. 5191] : state[8] = { prefix0, rem0, prefix1, rem1, threshold, above_total, tie_total, 0 }
+// =================================================================================================
+
+constant uint PRADIX_STRIDE_U32  = 5248u;
+constant uint PRADIX_OFF_HIST0   = 0u;
+constant uint PRADIX_OFF_HIST1   = 2048u;
+constant uint PRADIX_OFF_HIST2   = 4096u;
+constant uint PRADIX_OFF_TILE_A  = 5120u;
+constant uint PRADIX_OFF_TILE_T  = 5152u;
+constant uint PRADIX_OFF_STATE   = 5184u;
+
+kernel void kernel_top_k_pradix_zero(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const uint64_t row_idx = (uint64_t) tgpig.x + (uint64_t) args.ne01 * (tgpig.y + (uint64_t) args.ne02 * tgpig.z);
+    device uint * row_tmp = tmp + row_idx * PRADIX_STRIDE_U32;
+    for (uint i = tid; i < PRADIX_OFF_STATE + 8u; i += 256u) {
+        row_tmp[i] = 0u;
+    }
+}
+
+kernel void kernel_top_k_pradix_h0(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device const char * src0,
+        device atomic_uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint tile_id = tgpig.x % n_tiles;
+    const uint i01     = tgpig.x / n_tiles;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+    device atomic_uint * hist0 = tmp + row_idx * PRADIX_STRIDE_U32 + PRADIX_OFF_HIST0;
+
+    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
+    const uint t_lo     = tile_id * tile_len;
+    const uint t_hi     = min(t_lo + tile_len, ncols);
+
+    threadgroup atomic_uint sh[2048];
+    for (uint b = tid; b < 2048u; b += 256u) {
+        atomic_store_explicit(&sh[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = t_lo + tid; i < t_hi; i += 256u) {
+        const uint b = ggml_top_k_f2ui(src0_row[i]) >> 21u;
+        atomic_fetch_add_explicit(&sh[b], 1u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < 2048u; b += 256u) {
+        const uint c = atomic_load_explicit(&sh[b], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&hist0[b], c, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void kernel_top_k_pradix_h1(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device const char * src0,
+        device atomic_uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint tile_id = tgpig.x % n_tiles;
+    const uint i01     = tgpig.x / n_tiles;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+    device atomic_uint * row_tmp = tmp + row_idx * PRADIX_STRIDE_U32;
+    device atomic_uint * hist1   = row_tmp + PRADIX_OFF_HIST1;
+    const uint prefix0 = atomic_load_explicit(&row_tmp[PRADIX_OFF_STATE + 0u], memory_order_relaxed);
+
+    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
+    const uint t_lo     = tile_id * tile_len;
+    const uint t_hi     = min(t_lo + tile_len, ncols);
+
+    threadgroup atomic_uint sh[2048];
+    for (uint b = tid; b < 2048u; b += 256u) {
+        atomic_store_explicit(&sh[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = t_lo + tid; i < t_hi; i += 256u) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        if ((key & 0xFFE00000u) == prefix0) {
+            atomic_fetch_add_explicit(&sh[(key >> 10u) & 0x7FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < 2048u; b += 256u) {
+        const uint c = atomic_load_explicit(&sh[b], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&hist1[b], c, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void kernel_top_k_pradix_h2(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device const char * src0,
+        device atomic_uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint tile_id = tgpig.x % n_tiles;
+    const uint i01     = tgpig.x / n_tiles;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+    device atomic_uint * row_tmp = tmp + row_idx * PRADIX_STRIDE_U32;
+    device atomic_uint * hist2   = row_tmp + PRADIX_OFF_HIST2;
+    const uint prefix1 = atomic_load_explicit(&row_tmp[PRADIX_OFF_STATE + 2u], memory_order_relaxed);
+
+    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
+    const uint t_lo     = tile_id * tile_len;
+    const uint t_hi     = min(t_lo + tile_len, ncols);
+
+    threadgroup atomic_uint sh[1024];
+    for (uint b = tid; b < 1024u; b += 256u) {
+        atomic_store_explicit(&sh[b], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = t_lo + tid; i < t_hi; i += 256u) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        if ((key & 0xFFFFFC00u) == prefix1) {
+            atomic_fetch_add_explicit(&sh[key & 0x3FFu], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint b = tid; b < 1024u; b += 256u) {
+        const uint c = atomic_load_explicit(&sh[b], memory_order_relaxed);
+        if (c != 0u) {
+            atomic_fetch_add_explicit(&hist2[b], c, memory_order_relaxed);
+        }
+    }
+}
+
+kernel void kernel_top_k_pradix_scan(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint64_t row_idx = (uint64_t) tgpig.x + (uint64_t) args.ne01 * (tgpig.y + (uint64_t) args.ne02 * tgpig.z);
+    device uint * row_tmp  = tmp + row_idx * PRADIX_STRIDE_U32;
+    device uint * state    = row_tmp + PRADIX_OFF_STATE;
+
+    const int  pass    = args.pass;
+    const uint nbins   = (pass == 2) ? 1024u : 2048u;
+    const uint M       = (pass == 2) ? 4u : 8u;
+    const uint h_off   = (pass == 0) ? PRADIX_OFF_HIST0 : (pass == 1 ? PRADIX_OFF_HIST1 : PRADIX_OFF_HIST2);
+    const uint desired = (pass == 0) ? (uint) args.top_k : (pass == 1 ? state[1] : state[3]);
+
+    device const uint * hist = row_tmp + h_off;
+    const uint top = (nbins - 1u) - (uint) tid * M;
+
+    uint c[8];
+    uint s = 0u;
+    for (uint j = 0u; j < M; ++j) {
+        c[j] = hist[top - j];
+        s += c[j];
+    }
+
+    const uint sg_tot = simd_sum(s);
+    threadgroup uint sg_sums[8];
+    threadgroup uint sg_excl[8];
+    if (tiisg == 0) {
+        sg_sums[sgitg] = sg_tot;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        const uint v = (tiisg < 8) ? sg_sums[tiisg] : 0u;
+        const uint e = simd_prefix_exclusive_sum(v);
+        if (tiisg < 8) {
+            sg_excl[tiisg] = e;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint acc = sg_excl[sgitg] + simd_prefix_exclusive_sum(s);
+    if (acc < desired && acc + s >= desired) {
+        uint cur = acc;
+        uint b   = top;
+        for (uint j = 0u; j < M; ++j) {
+            if (cur + c[j] >= desired) {
+                b = top - j;
+                break;
+            }
+            cur += c[j];
+        }
+        if (pass == 0) {
+            state[0] = b << 21u;
+            state[1] = desired - cur;
+        } else if (pass == 1) {
+            state[2] = state[0] | (b << 10u);
+            state[3] = desired - cur;
+        } else {
+            state[4] = state[2] | b;
+        }
+    }
+}
+
+kernel void kernel_top_k_pradix_count(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device const char * src0,
+        device uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint tile_id = tgpig.x % n_tiles;
+    const uint i01     = tgpig.x / n_tiles;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+    device uint * row_tmp  = tmp + row_idx * PRADIX_STRIDE_U32;
+    const uint threshold   = row_tmp[PRADIX_OFF_STATE + 4u];
+
+    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
+    const uint t_lo     = tile_id * tile_len;
+    const uint t_hi     = min(t_lo + tile_len, ncols);
+
+    uint ca = 0u;
+    uint ct = 0u;
+    for (uint i = t_lo + tid; i < t_hi; i += 256u) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        ca += (key >  threshold) ? 1u : 0u;
+        ct += (key == threshold) ? 1u : 0u;
+    }
+
+    const uint wca = simd_sum(ca);
+    const uint wct = simd_sum(ct);
+    threadgroup uint sh_a[8];
+    threadgroup uint sh_t[8];
+    if (tiisg == 0) {
+        sh_a[sgitg] = wca;
+        sh_t[sgitg] = wct;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        const uint sa = (tiisg < 8) ? sh_a[tiisg] : 0u;
+        const uint st = (tiisg < 8) ? sh_t[tiisg] : 0u;
+        const uint ta = simd_sum(sa);
+        const uint tt = simd_sum(st);
+        if (tiisg == 0) {
+            row_tmp[PRADIX_OFF_TILE_A + tile_id] = ta;
+            row_tmp[PRADIX_OFF_TILE_T + tile_id] = tt;
+        }
+    }
+}
+
+kernel void kernel_top_k_pradix_tile_scan(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device uint * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]]) {
+    const uint64_t row_idx = (uint64_t) tgpig.x + (uint64_t) args.ne01 * (tgpig.y + (uint64_t) args.ne02 * tgpig.z);
+    device uint * row_tmp  = tmp + row_idx * PRADIX_STRIDE_U32;
+    const uint n_tiles     = (uint) args.n_tiles;
+
+    const bool valid = tid < n_tiles;
+    const uint sa = valid ? row_tmp[PRADIX_OFF_TILE_A + tid] : 0u;
+    const uint st = valid ? row_tmp[PRADIX_OFF_TILE_T + tid] : 0u;
+    const uint ea = simd_prefix_exclusive_sum(sa);
+    const uint et = simd_prefix_exclusive_sum(st);
+    const uint ta = simd_sum(sa);
+    const uint tt = simd_sum(st);
+    if (valid) {
+        row_tmp[PRADIX_OFF_TILE_A + tid] = ea;
+        row_tmp[PRADIX_OFF_TILE_T + tid] = et;
+    }
+    if (tid == 0) {
+        row_tmp[PRADIX_OFF_STATE + 5u] = ta;
+        row_tmp[PRADIX_OFF_STATE + 6u] = tt;
+    }
+}
+
+kernel void kernel_top_k_pradix_write(
+        constant ggml_metal_kargs_top_k_pradix & args,
+        device const char * src0,
+        device const uint * tmp,
+        device    int32_t * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tid   [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint ncols   = (uint) args.ne00;
+    const uint top_k   = (uint) args.top_k;
+    const uint n_tiles = (uint) args.n_tiles;
+    const uint tile_id = tgpig.x % n_tiles;
+    const uint i01     = tgpig.x / n_tiles;
+    const uint i02     = tgpig.y;
+    const uint i03     = tgpig.z;
+
+    device const float * src0_row = (device const float *) (src0 + args.nb01*i01 + args.nb02*i02 + args.nb03*i03);
+    const uint64_t row_idx = (uint64_t) i01 + (uint64_t) args.ne01 * (i02 + (uint64_t) args.ne02 * i03);
+    device const uint * row_tmp = tmp + row_idx * PRADIX_STRIDE_U32;
+    device    int32_t * dst_row = dst + row_idx * top_k;
+
+    const uint threshold   = row_tmp[PRADIX_OFF_STATE + 4u];
+    const uint above_total = row_tmp[PRADIX_OFF_STATE + 5u];
+    const uint tie_total   = row_tmp[PRADIX_OFF_STATE + 6u];
+    const uint base_ta     = row_tmp[PRADIX_OFF_TILE_A + tile_id];
+    const uint base_tt     = above_total + row_tmp[PRADIX_OFF_TILE_T + tile_id];
+
+    const uint tile_len = (ncols + n_tiles - 1u) / n_tiles;
+    const uint t_lo     = tile_id * tile_len;
+    const uint t_hi     = min(t_lo + tile_len, ncols);
+    const uint tlen     = (t_hi > t_lo) ? (t_hi - t_lo) : 0u;
+
+    const uint nw     = 8u;
+    const uint wchunk = (tlen + nw - 1u) / nw;
+    const uint wlo    = min(t_lo + (uint) sgitg * wchunk, t_hi);
+    const uint whi    = min(wlo + wchunk, t_hi);
+    const uint wlen   = (whi > wlo) ? (whi - wlo) : 0u;
+    const uint nstep  = (wlen + 31u) >> 5u;
+
+    uint ca = 0u;
+    uint ct = 0u;
+    for (uint i = wlo + tiisg; i < whi; i += 32u) {
+        const uint key = ggml_top_k_f2ui(src0_row[i]);
+        ca += (key >  threshold) ? 1u : 0u;
+        ct += (key == threshold) ? 1u : 0u;
+    }
+
+    const uint wca = simd_sum(ca);
+    const uint wct = simd_sum(ct);
+    threadgroup uint sh_a[8];
+    threadgroup uint sh_t[8];
+    if (tiisg == 0) {
+        sh_a[sgitg] = wca;
+        sh_t[sgitg] = wct;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        const uint sa = (tiisg < 8) ? sh_a[tiisg] : 0u;
+        const uint st = (tiisg < 8) ? sh_t[tiisg] : 0u;
+        const uint ea = simd_prefix_exclusive_sum(sa);
+        const uint et = simd_prefix_exclusive_sum(st);
+        if (tiisg < 8) {
+            sh_a[tiisg] = ea;
+            sh_t[tiisg] = et;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint base_wa = base_ta + sh_a[sgitg];
+    const uint base_wt = base_tt + sh_t[sgitg];
+    const uint excl_a  = simd_prefix_exclusive_sum(ca);
+    const uint excl_t  = simd_prefix_exclusive_sum(ct);
+
+    if (tie_total <= top_k - above_total) {
+        uint na = 0u;
+        uint nt = 0u;
+        for (uint i = wlo + tiisg; i < whi; i += 32u) {
+            const uint key = ggml_top_k_f2ui(src0_row[i]);
+            if (key > threshold) {
+                dst_row[base_wa + excl_a + na] = (int32_t) i;
+                ++na;
+            } else if (key == threshold) {
+                dst_row[base_wt + excl_t + nt] = (int32_t) i;
+                ++nt;
+            }
+        }
+    } else {
+        uint na = 0u;
+        for (uint i = wlo + tiisg; i < whi; i += 32u) {
+            if (ggml_top_k_f2ui(src0_row[i]) > threshold) {
+                dst_row[base_wa + excl_a + na] = (int32_t) i;
+                ++na;
+            }
+        }
+        if (base_wt < top_k) {
+            uint tt = 0u;
+            for (uint s = 0u; s < nstep; ++s) {
+                const uint i   = wlo + 32u * s + tiisg;
+                const bool ok  = i < whi;
+                const bool t   = ok && ggml_top_k_f2ui(src0_row[i]) == threshold;
+                const uint pos = base_wt + tt + simd_prefix_exclusive_sum((uint) t);
+                if (t && pos < top_k) {
+                    dst_row[pos] = (int32_t) i;
+                }
+                tt += simd_sum((uint) t);
+                if (base_wt + tt >= top_k) {
+                    break;
+                }
+            }
+        }
+    }
+}

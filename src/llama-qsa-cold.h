@@ -66,7 +66,7 @@ public:
 
     uint32_t get_slab_size() const { return slab_size; }
     uint32_t get_kv_size()   const { return kv_size;   }
-    bool     is_nvme_backed() const { return fd >= 0;  }
+    bool     is_nvme_backed() const { return !fds.empty(); }
 
     // Fused per-layer step:
     //   - Writes n_tokens from k_cur/v_cur (F32 [head_dim, n_head_kv, n_tokens]) into k_idxs (I64 [n_tokens])
@@ -159,14 +159,18 @@ private:
     size_t block_v_bytes     = 0;
     size_t block_disk_stride = 0;
 
-    int         fd = -1;
-    std::string nvme_path;
+    // Sharded F_NOCACHE files (each an independent unlinked APFS/ext4 vnode) to eliminate
+    // per-vnode kernel read/write mutex serialization (e.g. macOS apfs_vnop_read lock).
+    uint32_t            n_shards         = 16;
+    uint32_t            blocks_per_shard = 0;
+    std::vector<int>    fds;
+    std::string         nvme_dir;
 
     std::vector<layer_state> layers;
     std::vector<step_userdata> userdatas;
 
-    // Persistent worker pool
-    static constexpr size_t N_WORKERS = 6;
+    // Persistent worker pool (8 threads: 6 P-cores + 2 spillover I/O threads for NVMe queue depth)
+    static constexpr size_t N_WORKERS = 8;
     static constexpr size_t IO_BUF_BYTES = 16384; // >= max 4-tok K+V block (16 KiB covers even F32!)
     std::vector<std::thread> workers;
     std::vector<uint8_t *>   worker_io_bufs; // 4K-aligned per-worker DMA buffers

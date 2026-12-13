@@ -163,30 +163,51 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 
     if (!cold_dir.empty()) {
 #if defined(__APPLE__) || defined(__linux__)
-        char path_buf[1024];
-        snprintf(path_buf, sizeof(path_buf), "%s/qsa_cold_%d_%p.bin",
-                cold_dir.c_str(), (int) getpid(), (const void *) this);
-        nvme_path = path_buf;
-        fd = open(nvme_path.c_str(), O_RDWR | O_CREAT | O_EXCL, 0600);
-        if (fd < 0) {
-            throw std::runtime_error(std::string("llama_qsa_cold_kv: failed to open ") + nvme_path + ": " + strerror(errno));
+        n_shards = 16;
+        if (const char * env_sh = getenv("LLAMA_QSA_COLD_SHARDS")) {
+            const long v = std::strtol(env_sh, nullptr, 10);
+            if (v >= 1 && v <= 64) {
+                n_shards = (uint32_t) v;
+            }
         }
-        // Immediately unlink so OS reclaims disk space even on crash/SIGKILL
-        unlink(nvme_path.c_str());
+        blocks_per_shard = (n_cold_blocks + n_shards - 1u) / n_shards;
+        nvme_dir = cold_dir;
+        fds.assign(n_shards, -1);
+
+        const off_t shard_bytes = (off_t) n_layers * (off_t) blocks_per_shard * (off_t) block_disk_stride;
+        for (uint32_t sh = 0; sh < n_shards; ++sh) {
+            char path_buf[1024];
+            snprintf(path_buf, sizeof(path_buf), "%s/qsa_cold_%d_%p_s%02u.bin",
+                    cold_dir.c_str(), (int) getpid(), (const void *) this, sh);
+            const int sfd = open(path_buf, O_RDWR | O_CREAT | O_EXCL, 0600);
+            if (sfd < 0) {
+                for (int prev_fd : fds) {
+                    if (prev_fd >= 0) close(prev_fd);
+                }
+                fds.clear();
+                throw std::runtime_error(std::string("llama_qsa_cold_kv: failed to open ") + path_buf + ": " + strerror(errno));
+            }
+            // Immediately unlink so OS reclaims disk space even on crash/SIGKILL
+            unlink(path_buf);
 #if defined(__APPLE__)
-        if (fcntl(fd, F_NOCACHE, 1) != 0) {
-            LLAMA_LOG_WARN("%s: fcntl(F_NOCACHE) failed: %s\n", __func__, strerror(errno));
-        }
+            if (fcntl(sfd, F_NOCACHE, 1) != 0) {
+                LLAMA_LOG_WARN("%s: fcntl(F_NOCACHE) failed on shard %u: %s\n", __func__, sh, strerror(errno));
+            }
 #endif
-        const off_t total_bytes = (off_t) n_layers * (off_t) n_cold_blocks * (off_t) block_disk_stride;
-        if (ftruncate(fd, total_bytes) != 0) {
-            close(fd);
-            fd = -1;
-            throw std::runtime_error(std::string("llama_qsa_cold_kv: ftruncate failed: ") + strerror(errno));
+            if (ftruncate(sfd, shard_bytes) != 0) {
+                close(sfd);
+                for (int prev_fd : fds) {
+                    if (prev_fd >= 0) close(prev_fd);
+                }
+                fds.clear();
+                throw std::runtime_error(std::string("llama_qsa_cold_kv: ftruncate failed: ") + strerror(errno));
+            }
+            fds[sh] = sfd;
         }
-        LLAMA_LOG_INFO("%s: Tier C F_NOCACHE NVMe cold store initialized: %u layers, %u cold cells (%u blocks x %zu B = %.2f GiB), GPU slab = %u cells (%.2f MiB)\n",
+        const double total_gib = ((double) n_shards * (double) shard_bytes) / (1024.0 * 1024.0 * 1024.0);
+        LLAMA_LOG_INFO("%s: Tier C F_NOCACHE NVMe cold store initialized: %u layers, %u cold cells (%u blocks x %zu B = %.2f GiB across %u vnode shards), GPU slab = %u cells (%.2f MiB)\n",
                 __func__, n_layers, kv_size, n_cold_blocks, block_disk_stride,
-                (double) total_bytes / (1024.0 * 1024.0 * 1024.0),
+                total_gib, n_shards,
                 slab_size,
                 (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
 #else
@@ -261,10 +282,12 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
         free(p);
     }
 
-    if (fd >= 0) {
-        close(fd);
-        fd = -1;
+    for (int sfd : fds) {
+        if (sfd >= 0) {
+            close(sfd);
+        }
     }
+    fds.clear();
     for (auto & ls : layers) {
 #if defined(__APPLE__) || defined(__linux__)
         if (ls.ram_k) {
@@ -343,26 +366,47 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
     auto & ls = layers[ikv];
     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
 
-    // Fast path for Tier C F_NOCACHE NVMe: read contiguous cold block range in one bulk pread!
+    // Fast path for Tier C sharded F_NOCACHE NVMe: read contiguous slice per shard in parallel!
     const uint32_t b0 = cell_from / BLOCK_CELLS;
     const uint32_t b1 = (cell_to + BLOCK_CELLS - 1) / BLOCK_CELLS;
-    const size_t nb = b1 - b0;
-    uint8_t * bulk_buf = nullptr;
-    if (fd >= 0 && nb > 0) {
-        bool any_cold = false;
-        for (uint32_t b = b0; b < b1; ++b) {
-            if (ls.block_to_slot[b] < 0 && ls.cold_valid[b]) {
-                any_cold = true;
-                break;
+    std::vector<uint8_t *> shard_bufs;
+    std::vector<uint32_t>  shard_lo;
+    std::vector<uint32_t>  shard_cnt;
+    if (!fds.empty() && b0 < b1) {
+        shard_bufs.assign(n_shards, nullptr);
+        shard_lo.assign(n_shards, 0);
+        shard_cnt.assign(n_shards, 0);
+        std::vector<uint32_t> active_shards;
+        active_shards.reserve(n_shards);
+        for (uint32_t sh = 0; sh < n_shards; ++sh) {
+            // Find first and last block in [b0, b1) belonging to shard sh
+            const uint32_t rem = b0 % n_shards;
+            const uint32_t first_b = b0 + ((sh + n_shards - rem) % n_shards);
+            if (first_b >= b1) continue;
+            const uint32_t cnt = (b1 - 1u - first_b) / n_shards + 1u;
+            bool any_cold = false;
+            for (uint32_t k = 0; k < cnt; ++k) {
+                const uint32_t b = first_b + k * n_shards;
+                if (ls.block_to_slot[b] < 0 && ls.cold_valid[b]) {
+                    any_cold = true;
+                    break;
+                }
             }
+            if (!any_cold) continue;
+            shard_lo[sh]  = first_b / n_shards;
+            shard_cnt[sh] = cnt;
+            const size_t bytes = (size_t) cnt * block_disk_stride;
+            const int rc = posix_memalign((void **) &shard_bufs[sh], 4096, bytes);
+            GGML_ASSERT(rc == 0 && shard_bufs[sh] != nullptr);
+            active_shards.push_back(sh);
         }
-        if (any_cold) {
-            const size_t bulk_bytes = nb * block_disk_stride;
-            if (posix_memalign((void **) &bulk_buf, 4096, bulk_bytes) == 0) {
-                const off_t disk_off = ((off_t) ikv * (off_t) n_cold_blocks + (off_t) b0) * (off_t) block_disk_stride;
-                const bool ok = pread_all(fd, bulk_buf, bulk_bytes, disk_off);
+        if (!active_shards.empty()) {
+            run_parallel(active_shards.size(), [&](size_t /*tid*/, size_t idx, uint8_t * /*io_buf*/) {
+                const uint32_t sh = active_shards[idx];
+                const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) shard_lo[sh]) * (off_t) block_disk_stride;
+                const bool ok = pread_all(fds[sh], shard_bufs[sh], (size_t) shard_cnt[sh] * block_disk_stride, disk_off);
                 GGML_ASSERT(ok);
-            }
+            });
         }
     }
 
@@ -381,8 +425,10 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
                 else ggml_backend_tensor_get(ls.v_slab, out, off, row_bytes);
             }
         } else if (ls.cold_valid[b]) {
-            if (fd >= 0) {
-                const uint8_t * blk = bulk_buf + (size_t) (b - (int32_t) b0) * block_disk_stride;
+            if (!fds.empty()) {
+                const uint32_t sh = (uint32_t) b % n_shards;
+                const uint32_t local_idx = ((uint32_t) b / n_shards) - shard_lo[sh];
+                const uint8_t * blk = shard_bufs[sh] + (size_t) local_idx * block_disk_stride;
                 const uint8_t * src = blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes;
                 memcpy(out, src, row_bytes);
             } else {
@@ -394,8 +440,8 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
         }
     }
 
-    if (bulk_buf) {
-        free(bulk_buf);
+    for (uint8_t * p : shard_bufs) {
+        if (p) free(p);
     }
 }
 
@@ -407,7 +453,7 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
     auto & ls = layers[ikv];
     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
 
-    if (fd < 0) {
+    if (fds.empty()) {
         // Tier B Host RAM: direct contiguous write + keep resident slab coherent
         uint8_t * base = is_v ? ls.ram_v : ls.ram_k;
         memcpy(base + (size_t) cell_from * row_bytes, src, (size_t) (cell_to - cell_from) * row_bytes);
@@ -431,52 +477,67 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
         return;
     }
 
-    // Tier C F_NOCACHE NVMe: single contiguous 4K-aligned bulk pread (if needed) + bulk pwrite!
-    // Cuts 1M state-load syscalls from ~7.8M 8 KiB IOPS -> ~7,680 sequential 8 MiB I/Os (~18x faster).
+    // Tier C sharded F_NOCACHE NVMe: parallel contiguous 4K-aligned bulk pread/pwrite across all active shards!
     const uint32_t b0 = cell_from / BLOCK_CELLS;
     const uint32_t b1 = (cell_to + BLOCK_CELLS - 1) / BLOCK_CELLS;
-    const size_t nb = b1 - b0;
-    const size_t bulk_bytes = nb * block_disk_stride;
-    const off_t disk_off = ((off_t) ikv * (off_t) n_cold_blocks + (off_t) b0) * (off_t) block_disk_stride;
-
-    uint8_t * bulk_buf = nullptr;
-    const int rc = posix_memalign((void **) &bulk_buf, 4096, bulk_bytes);
-    GGML_ASSERT(rc == 0 && bulk_buf != nullptr);
-
-    bool any_valid = false;
-    for (uint32_t b = b0; b < b1; ++b) {
-        if (ls.cold_valid[b]) {
-            any_valid = true;
-            break;
+    std::vector<uint32_t> active_shards;
+    active_shards.reserve(n_shards);
+    for (uint32_t sh = 0; sh < n_shards; ++sh) {
+        const uint32_t rem = b0 % n_shards;
+        const uint32_t first_b = b0 + ((sh + n_shards - rem) % n_shards);
+        if (first_b < b1) {
+            active_shards.push_back(sh);
         }
     }
-    if (any_valid) {
-        const bool ok = pread_all(fd, bulk_buf, bulk_bytes, disk_off);
+
+    run_parallel(active_shards.size(), [&](size_t /*tid*/, size_t idx, uint8_t * /*io_buf*/) {
+        const uint32_t sh = active_shards[idx];
+        const uint32_t rem = b0 % n_shards;
+        const uint32_t first_b = b0 + ((sh + n_shards - rem) % n_shards);
+        const uint32_t cnt = (b1 - 1u - first_b) / n_shards + 1u;
+        const uint32_t local_lo = first_b / n_shards;
+        const size_t bulk_bytes = (size_t) cnt * block_disk_stride;
+        const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_lo) * (off_t) block_disk_stride;
+
+        uint8_t * bulk_buf = nullptr;
+        const int rc = posix_memalign((void **) &bulk_buf, 4096, bulk_bytes);
+        GGML_ASSERT(rc == 0 && bulk_buf != nullptr);
+
+        bool any_valid = false;
+        for (uint32_t k = 0; k < cnt; ++k) {
+            if (ls.cold_valid[first_b + k * n_shards]) {
+                any_valid = true;
+                break;
+            }
+        }
+        if (any_valid) {
+            const bool ok = pread_all(fds[sh], bulk_buf, bulk_bytes, disk_off);
+            GGML_ASSERT(ok);
+            for (uint32_t k = 0; k < cnt; ++k) {
+                if (!ls.cold_valid[first_b + k * n_shards]) {
+                    memset(bulk_buf + (size_t) k * block_disk_stride, 0, block_disk_stride);
+                }
+            }
+        } else {
+            memset(bulk_buf, 0, bulk_bytes);
+        }
+
+        for (uint32_t k = 0; k < cnt; ++k) {
+            const uint32_t b = first_b + k * n_shards;
+            uint8_t * blk = bulk_buf + (size_t) k * block_disk_stride;
+            for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
+                const uint32_t c = b * BLOCK_CELLS + r;
+                if (c >= cell_from && c < cell_to) {
+                    memcpy(blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes,
+                           src + (size_t) (c - cell_from) * row_bytes, row_bytes);
+                }
+            }
+        }
+
+        const bool ok = pwrite_all(fds[sh], bulk_buf, bulk_bytes, disk_off);
         GGML_ASSERT(ok);
-        // Zero any newly-initialized blocks in a mixed range
-        for (uint32_t b = b0; b < b1; ++b) {
-            if (!ls.cold_valid[b]) {
-                memset(bulk_buf + (size_t) (b - b0) * block_disk_stride, 0, block_disk_stride);
-            }
-        }
-    } else {
-        memset(bulk_buf, 0, bulk_bytes);
-    }
-
-    for (uint32_t b = b0; b < b1; ++b) {
-        uint8_t * blk = bulk_buf + (size_t) (b - b0) * block_disk_stride;
-        for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
-            const uint32_t c = b * BLOCK_CELLS + r;
-            if (c >= cell_from && c < cell_to) {
-                memcpy(blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes,
-                       src + (size_t) (c - cell_from) * row_bytes, row_bytes);
-            }
-        }
-    }
-
-    const bool ok = pwrite_all(fd, bulk_buf, bulk_bytes, disk_off);
-    GGML_ASSERT(ok);
-    free(bulk_buf);
+        free(bulk_buf);
+    });
 
     for (uint32_t b = b0; b < b1; ++b) {
         ls.cold_valid[b] = 1;
@@ -495,8 +556,8 @@ void llama_qsa_cold_kv::run_parallel(
     if (count == 0) {
         return;
     }
-    if (count < 16) {
-        // Inline for small miss counts (avoids condvar wakeup latency at high LRU hit rates)
+    if (count < 8) {
+        // Inline for very small miss counts (avoids condvar wakeup latency at high LRU hit rates)
         uint8_t * io_buf = worker_io_bufs[0];
         for (size_t i = 0; i < count; ++i) {
             fn(0, i, io_buf);
@@ -523,7 +584,7 @@ void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slo
     const size_t k_off = (size_t) slot * block_k_bytes;
     const size_t v_off = (size_t) slot * block_v_bytes;
 
-    if (fd >= 0) {
+    if (!fds.empty()) {
         if (ls.k_base && ls.v_base) {
             memcpy(io_buf,                 ls.k_base + k_off, block_k_bytes);
             memcpy(io_buf + block_k_bytes, ls.v_base + v_off, block_v_bytes);
@@ -531,8 +592,10 @@ void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slo
             ggml_backend_tensor_get(ls.k_slab, io_buf,                 k_off, block_k_bytes);
             ggml_backend_tensor_get(ls.v_slab, io_buf + block_k_bytes, v_off, block_v_bytes);
         }
-        const off_t disk_off = ((off_t) ikv * (off_t) n_cold_blocks + (off_t) block_id) * (off_t) block_disk_stride;
-        const ssize_t nw = pwrite(fd, io_buf, block_disk_stride, disk_off);
+        const uint32_t sh = (uint32_t) block_id % n_shards;
+        const uint32_t local_b = (uint32_t) block_id / n_shards;
+        const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
+        const ssize_t nw = pwrite(fds[sh], io_buf, block_disk_stride, disk_off);
         GGML_ASSERT(nw == (ssize_t) block_disk_stride);
     } else {
         uint8_t * dst_k = ls.ram_k + (size_t) block_id * block_k_bytes;
@@ -552,9 +615,11 @@ void llama_qsa_cold_kv::io_fetch_one(uint32_t ikv, int32_t block_id, int32_t slo
     const size_t k_off = (size_t) slot * block_k_bytes;
     const size_t v_off = (size_t) slot * block_v_bytes;
 
-    if (fd >= 0) {
-        const off_t disk_off = ((off_t) ikv * (off_t) n_cold_blocks + (off_t) block_id) * (off_t) block_disk_stride;
-        const ssize_t nr = pread(fd, io_buf, block_disk_stride, disk_off);
+    if (!fds.empty()) {
+        const uint32_t sh = (uint32_t) block_id % n_shards;
+        const uint32_t local_b = (uint32_t) block_id / n_shards;
+        const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
+        const ssize_t nr = pread(fds[sh], io_buf, block_disk_stride, disk_off);
         GGML_ASSERT(nr == (ssize_t) block_disk_stride);
         if (ls.k_base && ls.v_base) {
             memcpy(ls.k_base + k_off, io_buf,                 block_k_bytes);
@@ -812,7 +877,7 @@ void llama_qsa_cold_kv::log_stats() const {
     const uint64_t total_lookups = stat_hits + stat_misses;
     const double hit_pct = total_lookups > 0 ? 100.0 * (double) stat_hits / (double) total_lookups : 100.0;
     LLAMA_LOG_INFO("llama_qsa_cold_kv stats (%s, slab=%u cells): steps=%llu, block_hits=%llu, block_misses=%llu (%.2f%% hit), flushes=%llu, avg=%.1f us/layer (%.2f ms/10L)\n",
-            fd >= 0 ? "F_NOCACHE NVMe" : "Host RAM",
+            !fds.empty() ? "F_NOCACHE NVMe sharded" : "Host RAM",
             slab_size,
             (unsigned long long) stat_steps,
             (unsigned long long) stat_hits,

@@ -6971,6 +6971,155 @@ static void ggml_metal_op_top_k_part(ggml_metal_op_t ctx, int idx) {
     }
 }
 
+static constexpr int GGML_METAL_TOP_K_PRADIX_TILES      = 32;
+static constexpr int GGML_METAL_TOP_K_PRADIX_STRIDE_U32 = 5248; // hist0(2048)+hist1(2048)+hist2(1024)+tile_a(32)+tile_t(32)+state(8)+pad
+
+static bool ggml_metal_op_top_k_use_pradix(const ggml_tensor * op) {
+    GGML_ASSERT(op->op == GGML_OP_TOP_K);
+    const int64_t ncols = op->src[0]->ne[0];
+    const int64_t nrows = ggml_nrows(op->src[0]);
+    const int64_t top_k = op->ne[0];
+    return op->src[0]->type == GGML_TYPE_F32 &&
+           op->type == GGML_TYPE_I32 &&
+           ggml_is_contiguous_rows(op->src[0]) &&
+           top_k > 32 && top_k < ncols &&
+           ncols >= 8192 &&
+           nrows <= 64;
+}
+
+static void ggml_metal_op_top_k_pradix(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
+    GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
+
+    const int n_tiles = GGML_METAL_TOP_K_PRADIX_TILES;
+
+    ggml_metal_kargs_top_k_pradix args = {
+        /*.ne00    =*/ ne00,
+        /*.ne01    =*/ ne01,
+        /*.ne02    =*/ ne02,
+        /*.ne03    =*/ ne03,
+        /*.nb01    =*/ nb01,
+        /*.nb02    =*/ nb02,
+        /*.nb03    =*/ nb03,
+        /*.top_k   =*/ (int32_t) op->ne[0],
+        /*.n_tiles =*/ n_tiles,
+        /*.pass    =*/ 0,
+    };
+
+    ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+    ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+    ggml_metal_buffer_id bid_tmp  = bid_dst;
+    bid_tmp.offs += ggml_nbytes(op);
+
+    // Stage 0: zero per-row histogram + state scratch (20.5 KiB/row)
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_zero");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    // Pass 1 (top 11 bits: 31..21) — 32 TGs/row across all GPU cores
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_h0");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_tiles * ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        args.pass = 0;
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_scan");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    // Pass 2 (mid 11 bits: 20..10) — reads src0 hot from SLC
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_h1");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_tiles * ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        args.pass = 1;
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_scan");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    // Pass 3 (low 10 bits: 9..0) -> exact 32-bit threshold
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_h2");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_tiles * ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        args.pass = 2;
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_scan");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    // Stage 4: deterministic multi-TG count -> tile exclusive scan -> compact write
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_count");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_tiles * ne01, ne02, ne03, 256, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_tile_scan");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp, 1);
+        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 32, 1, 1);
+    }
+    ggml_metal_op_concurrency_reset(ctx);
+
+    {
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_pradix_write");
+        ggml_metal_encoder_set_pipeline(enc, p);
+        ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+        ggml_metal_encoder_set_buffer  (enc, bid_tmp,  2);
+        ggml_metal_encoder_set_buffer  (enc, bid_dst,  3);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_tiles * ne01, ne02, ne03, 256, 1, 1);
+    }
+}
+
 bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
     GGML_ASSERT(op->op == GGML_OP_TOP_K);
 
@@ -6990,6 +7139,10 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
         const size_t part_total = tensor_bytes + (size_t) GGML_METAL_TOP_K_PART_TILES * tensor_bytes;
         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
         total = part_total > bitonic ? part_total : bitonic;
+    } else if (ggml_metal_op_top_k_use_pradix(op)) {
+        const size_t pradix_total = tensor_bytes + (size_t) GGML_METAL_TOP_K_PRADIX_STRIDE_U32 * sizeof(uint32_t) * nrows;
+        const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
+        total = pradix_total > bitonic ? pradix_total : bitonic;
     } else if (ggml_metal_op_top_k_use_radix(op)) {
         const size_t bitonic = 2*sizeof(int32_t)*ggml_metal_op_top_k_bitonic_ncols_thold()*nrows;
         total = tensor_bytes > bitonic ? tensor_bytes : bitonic;
@@ -7005,6 +7158,8 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_top_k_use_part(op)) {
         ggml_metal_op_top_k_part(ctx, idx);
+    } else if (ggml_metal_op_top_k_use_pradix(op)) {
+        ggml_metal_op_top_k_pradix(ctx, idx);
     } else if (ggml_metal_op_top_k_use_radix(op)) {
         ggml_metal_op_top_k_radix(ctx, idx);
     } else {

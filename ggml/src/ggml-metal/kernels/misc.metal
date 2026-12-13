@@ -1013,6 +1013,234 @@ typedef decltype(kernel_top_k_mask<float>) kernel_top_k_mask_f_t;
 template [[host_name("kernel_top_k_mask_f16")]] kernel kernel_top_k_mask_h_t kernel_top_k_mask<half>;
 template [[host_name("kernel_top_k_mask_f32")]] kernel kernel_top_k_mask_f_t kernel_top_k_mask<float>;
 
+constant bool FC_top_k_rows_has_score  [[function_constant(FC_TOP_K_ROWS + 0)]];
+constant bool FC_top_k_rows_has_blocks [[function_constant(FC_TOP_K_ROWS + 1)]];
+constant bool FC_top_k_rows_has_extra  [[function_constant(FC_TOP_K_ROWS + 2)]];
+
+template <typename T>
+inline T top_k_rows_val(int32_t c, bool keep);
+
+template <>
+inline int32_t top_k_rows_val<int32_t>(int32_t c, bool keep) {
+    (void) keep;
+    return c;
+}
+
+template <>
+inline half top_k_rows_val<half>(int32_t c, bool keep) {
+    (void) c;
+    return keep ? half(0.0h) : half(-INFINITY);
+}
+
+template <>
+inline float top_k_rows_val<float>(int32_t c, bool keep) {
+    (void) c;
+    return keep ? 0.0f : -INFINITY;
+}
+
+// n_group == 1: rank-sort picks in threadgroup memory so output order matches CPU std::sort(picks)
+template <typename T>
+kernel void kernel_top_k_rows(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst,
+        threadgroup int32_t * picks [[threadgroup(0)]],
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        uint3   tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg_v[[threads_per_threadgroup]]) {
+    const int ir = (int) tgpig.x;
+    const int i1 = ir % args.ne1;
+    const int i2 = (ir / args.ne1) % args.ne2;
+    const int i3 = ir / (args.ne1 * args.ne2);
+
+    const int tiitg = (int) tpitg.x;
+    const int ntg   = (int) ntg_v.x;
+
+    device const char * top_k_row = top_k + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
+    device       T    * dst_row   = (device T *) (dst + i1*args.nb1 + i2*args.nb2 + i3*args.nb3);
+
+    for (int j = tiitg; j < args.n_top; j += ntg) {
+        picks[j] = *(device const int32_t *) (top_k_row + j*args.nbk0);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int e = (int) tgpig.y * ntg + tiitg;
+    if (e < args.n_res) {
+        int32_t c = -1;
+        int d = e;
+        if (e < args.n_top * args.n_blk) {
+            const int k = e / args.n_blk;
+            const int32_t p = picks[k];
+            int r = 0;
+            for (int j = 0; j < args.n_top; ++j) {
+                const int32_t pj = picks[j];
+                r += (pj < p) || (pj == p && j < k);
+            }
+            d = r * args.n_blk + (e % args.n_blk);
+            bool live = p >= 0 && p < args.n_pick;
+            if (live && FC_top_k_rows_has_score) {
+                live = *(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY;
+            }
+            if (live) {
+                c = FC_top_k_rows_has_blocks
+                    ? *(device const int32_t *) (blocks + (e % args.n_blk)*args.nbb0 + p*args.nbb1)
+                    : p;
+            }
+        } else if (FC_top_k_rows_has_extra && e < args.n_top * args.n_blk + args.n_extra) {
+            c = *(device const int32_t *) (extra + (e - args.n_top * args.n_blk)*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
+        }
+        if (c < 0 || c >= args.n_kv) {
+            c = -1;
+        }
+
+        dst_row[d] = top_k_rows_val<T>(c, c >= 0);
+    }
+}
+
+typedef decltype(kernel_top_k_rows<int32_t>) kernel_top_k_rows_i32_t;
+typedef decltype(kernel_top_k_rows<half>)    kernel_top_k_rows_f16_t;
+typedef decltype(kernel_top_k_rows<float>)   kernel_top_k_rows_f32_t;
+
+template [[host_name("kernel_top_k_rows_i32")]] kernel kernel_top_k_rows_i32_t kernel_top_k_rows<int32_t>;
+template [[host_name("kernel_top_k_rows_f16")]] kernel kernel_top_k_rows_f16_t kernel_top_k_rows<half>;
+template [[host_name("kernel_top_k_rows_f32")]] kernel kernel_top_k_rows_f32_t kernel_top_k_rows<float>;
+
+// n_group > 1 (2..32): one threadgroup of 256 threads (8 simdgroups) per group of n_group rows
+template <typename T, bool is_list>
+kernel void kernel_top_k_rows_grouped(
+        constant ggml_metal_kargs_top_k_rows & args,
+        device const char     * top_k,
+        device const char     * score,
+        device const char     * blocks,
+        device const char     * extra,
+        device       char     * dst,
+        device       uint32_t * rows_of_all,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int N_WARPS    = 8;
+
+    const int64_t ig = (int64_t) tgpig.x;
+    const int64_t g  = ig % args.n_grp1;
+    const int64_t i2 = (ig / args.n_grp1) % args.ne2;
+    const int64_t i3 = ig / ((int64_t) args.n_grp1 * args.ne2);
+
+    device uint32_t * rows_of = rows_of_all + ig * (int64_t) args.n_pick;
+
+    for (int p = (int) tiitg; p < args.n_pick; p += BLOCK_SIZE) {
+        rows_of[p] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    const int n_group_top = args.n_group * args.n_top;
+    for (int k = (int) tiitg; k < n_group_top; k += BLOCK_SIZE) {
+        const int j  = k / args.n_top;
+        const int i1 = (int) g * args.n_group + j;
+        if (i1 >= args.ne1) {
+            break;
+        }
+        const int32_t p = *(device const int32_t *) (top_k + (k % args.n_top)*args.nbk0 + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3);
+        if (p < 0 || p >= args.n_pick) {
+            continue;
+        }
+        if (FC_top_k_rows_has_score && !(*(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY)) {
+            continue;
+        }
+        atomic_fetch_or_explicit((device atomic_uint *) (rows_of + p), 1u << (uint) j, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_device);
+
+    threadgroup int warp_count[N_WARPS];
+    const uint lane_mask = (1u << (uint) tiisg) - 1u;
+
+    int n_listed = 0;
+    for (int p0 = 0; p0 < args.n_pick; p0 += BLOCK_SIZE) {
+        const int p = p0 + (int) tiitg;
+        const uint32_t rows = p < args.n_pick ? rows_of[p] : 0u;
+
+        const uint ballot = (uint) simd_vote::vote_t(simd_ballot(rows != 0u));
+        if (tiisg == 0) {
+            warp_count[sgitg] = (int) popcount(ballot);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int before = 0;
+        int total  = 0;
+        FOR_UNROLL (int w = 0; w < N_WARPS; ++w) {
+            before += w < (int) sgitg ? warp_count[w] : 0;
+            total  += warp_count[w];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (rows != 0u) {
+            const int e0 = (n_listed + before + (int) popcount(ballot & lane_mask)) * args.n_blk;
+            for (int i = 0; i < args.n_blk; ++i) {
+                int32_t c = FC_top_k_rows_has_blocks
+                    ? *(device const int32_t *) (blocks + i*args.nbb0 + p*args.nbb1)
+                    : (int32_t) p;
+                c = (c >= 0 && c < args.n_kv) ? c : -1;
+                const int e = e0 + i;
+                if (is_list) {
+                    ((device T *) (dst + g*args.nb1 + i2*args.nb2 + i3*args.nb3))[e] = top_k_rows_val<T>(c, false);
+                } else {
+                    for (int j = 0; j < args.n_group; ++j) {
+                        ((device T *) (dst + (g*args.n_group + j)*args.nb1 + i2*args.nb2 + i3*args.nb3))[e] =
+                            top_k_rows_val<T>(c, c >= 0 && ((rows >> (uint) j) & 1u));
+                    }
+                }
+            }
+        }
+        n_listed += total;
+    }
+
+    const int e_extra = n_listed * args.n_blk;
+    if (FC_top_k_rows_has_extra) {
+        const int n_group_extra = args.n_group * args.n_extra;
+        for (int k = (int) tiitg; k < n_group_extra; k += BLOCK_SIZE) {
+            const int j  = k / args.n_extra;
+            const int i1 = (int) g * args.n_group + j;
+            int32_t c = i1 < args.ne1
+                ? *(device const int32_t *) (extra + (k % args.n_extra)*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3)
+                : -1;
+            c = (c >= 0 && c < args.n_kv) ? c : -1;
+            const int e = e_extra + k;
+            const uint32_t rows = 1u << (uint) j;
+            if (is_list) {
+                ((device T *) (dst + g*args.nb1 + i2*args.nb2 + i3*args.nb3))[e] = top_k_rows_val<T>(c, false);
+            } else {
+                for (int rj = 0; rj < args.n_group; ++rj) {
+                    ((device T *) (dst + (g*args.n_group + rj)*args.nb1 + i2*args.nb2 + i3*args.nb3))[e] =
+                        top_k_rows_val<T>(c, c >= 0 && ((rows >> (uint) rj) & 1u));
+                }
+            }
+        }
+    }
+
+    const int e_pad0 = e_extra + (FC_top_k_rows_has_extra ? args.n_group * args.n_extra : 0);
+    for (int e = e_pad0 + (int) tiitg; e < args.n_res; e += BLOCK_SIZE) {
+        if (is_list) {
+            ((device T *) (dst + g*args.nb1 + i2*args.nb2 + i3*args.nb3))[e] = top_k_rows_val<T>(-1, false);
+        } else {
+            for (int rj = 0; rj < args.n_group; ++rj) {
+                ((device T *) (dst + (g*args.n_group + rj)*args.nb1 + i2*args.nb2 + i3*args.nb3))[e] = top_k_rows_val<T>(-1, false);
+            }
+        }
+    }
+}
+
+typedef decltype(kernel_top_k_rows_grouped<int32_t, true>)  kernel_top_k_rows_grouped_i32_t;
+typedef decltype(kernel_top_k_rows_grouped<half,    false>) kernel_top_k_rows_grouped_f16_t;
+typedef decltype(kernel_top_k_rows_grouped<float,   false>) kernel_top_k_rows_grouped_f32_t;
+
+template [[host_name("kernel_top_k_rows_grouped_i32")]] kernel kernel_top_k_rows_grouped_i32_t kernel_top_k_rows_grouped<int32_t, true>;
+template [[host_name("kernel_top_k_rows_grouped_f16")]] kernel kernel_top_k_rows_grouped_f16_t kernel_top_k_rows_grouped<half,    false>;
+template [[host_name("kernel_top_k_rows_grouped_f32")]] kernel kernel_top_k_rows_grouped_f32_t kernel_top_k_rows_grouped<float,   false>;
+
 // ---- Exact 2-Stage Bit-Plane Q8_0 LM Head (100% lossless greedy / exact within margin) ----
 
 constant int FC_bp_ntok [[function_constant(FC_BP_Q8_0 + 0)]];

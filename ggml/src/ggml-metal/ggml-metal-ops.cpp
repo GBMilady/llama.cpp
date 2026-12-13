@@ -1571,6 +1571,26 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
 
+    const bool use_vec = (q->ne[1] <= 8) && (q->ne[2] <= 8);
+    if (use_vec) {
+        constexpr int nsg       = 4;
+        constexpr int nk_per_sg = 8;
+        constexpr int nkptg     = nsg * nk_per_sg;
+
+        auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_vec(ctx->lib, op);
+        const size_t smem = q->ne[2] == 1 ? 16 : (size_t) q->ne[2] * (size_t) q->ne[1] * 128 * sizeof(ggml_fp16_t);
+
+        ggml_metal_encoder_set_pipeline(enc, pipeline);
+        ggml_metal_encoder_set_bytes(enc, &args, sizeof(args), 0);
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc,
+                (k->ne[2] + nkptg - 1) / nkptg,
+                1,
+                q->ne[3], 32, nsg, 1);
+
+        return 1;
+    }
+
     const int nsg   = OP_LIGHTNING_INDEXER_NSG;
     const int nkptg = OP_LIGHTNING_INDEXER_NKPSG*nsg;
     const int nbptg = OP_LIGHTNING_INDEXER_NBPTG;
@@ -3951,8 +3971,9 @@ size_t ggml_metal_op_flash_attn_ext_extra_pad(const ggml_tensor * op) {
                 (has_mask ? ggml_type_size(GGML_TYPE_F16)*ne31*ne32*ne33 : 0));
         }
     } else {
-        //const bool has_kvpad = ne11 % OP_FLASH_ATTN_EXT_NCPSG != 0;
-        const bool has_kvpad = true;
+        // with kv_rows whose length is already padded to NCPSG (e.g. QSA n_sel_rows padded to 256),
+        // the pad kernel is never invoked; skipping the reservation saves ~128 MiB at ubatch=512
+        const bool has_kvpad = has_rows ? (op->src[5]->ne[0] % OP_FLASH_ATTN_EXT_NCPSG != 0) : true;
 
         if (has_kvpad) {
             res += OP_FLASH_ATTN_EXT_NCPSG*(
@@ -4022,11 +4043,14 @@ size_t ggml_metal_op_flash_attn_ext_extra_tmp(const ggml_tensor * op) {
     if (true) {
         const int64_t nwg = 32;
         const int64_t ne01_max = std::min(ne01, 32);
+        const bool has_rows = op->src[5] != nullptr;
+        // multi-slice kv_rows prefill runs with nwg=1 (no tmp reduction), while single-slice decode needs ne03=1
+        const int64_t ne03_tmp = (has_rows && (int64_t) ne01 * ne02 * ne03 >= 256) ? 1 : ne03;
 
         // temp buffer for writing the results from each workgroup
         // - ne20: the size of the Value head
         // -  + 2: the S and M values for each intermediate result
-        res += ggml_type_size(GGML_TYPE_F32)*(ne01_max*ne02*ne03*nwg*(ne20 + 2));
+        res += ggml_type_size(GGML_TYPE_F32)*(ne01_max*ne02*ne03_tmp*nwg*(ne20 + 2));
     }
 
     return res;
@@ -4792,6 +4816,13 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
                 while (2*nwg*nsg*ncpsg < n_kv_max_padded && nsg < 4) {
                     nsg *= 2;
                 }
+            }
+        } else if (has_rows && (int64_t) ne01 * ne02 * ne03 >= 256) {
+            // multi-slice kv_rows (e.g. QSA prefill) already fills the GPU across ne01*ne02*ne03
+            nwg = 1;
+            nsg = 1;
+            while (2*nwg*nsg*ncpsg < ne11_attn && nsg < 4) {
+                nsg *= 2;
             }
         } else {
             nwg = 32;
@@ -7165,9 +7196,134 @@ int ggml_metal_op_count_equal(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+size_t ggml_metal_op_custom_extra(const ggml_tensor * op) {
+    const char * id = ggml_internal_op_id(op);
+    if (id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0) {
+        const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+        if (n_group <= 1) {
+            return 0;
+        }
+        const ggml_tensor * top_k  = op->src[0];
+        const ggml_tensor * score  = op->src[1];
+        const ggml_tensor * blocks = op->src[2];
+
+        const int32_t n_kv     = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+        const int64_t n_pick   = blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv;
+        const int64_t n_grp1   = (top_k->ne[1] + n_group - 1) / n_group;
+        const int64_t n_groups = n_grp1 * top_k->ne[2] * top_k->ne[3];
+
+        const size_t nbytes = ggml_nbytes(op);
+        const size_t pad    = GGML_PAD(nbytes, 16) - nbytes;
+        return pad + (size_t) n_groups * (size_t) n_pick * sizeof(uint32_t);
+    }
+    return 0;
+}
+
+static int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    const ggml_tensor * top_k  = op->src[0];
+    const ggml_tensor * score  = op->src[1];
+    const ggml_tensor * blocks = op->src[2];
+    const ggml_tensor * extra  = op->src[3];
+
+    GGML_ASSERT(op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
+    GGML_ASSERT(op->nb[0] == ggml_type_size(op->type));
+    GGML_ASSERT(top_k && top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(!score  || score->type  == GGML_TYPE_F32);
+    GGML_ASSERT(!blocks || blocks->type == GGML_TYPE_I32);
+    GGML_ASSERT(!extra  || extra->type  == GGML_TYPE_I32);
+
+    const int32_t n_kv    = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 0);
+    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+    const int32_t n_res   = (int32_t) op->ne[0];
+    const int32_t ne1     = (int32_t) top_k->ne[1];
+    const int32_t ne2     = (int32_t) top_k->ne[2];
+    const int32_t n_grp1  = (ne1 + n_group - 1) / n_group;
+    const int32_t n_top   = (int32_t) top_k->ne[0];
+    const int32_t n_pick  = (int32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv);
+    const int32_t n_blk   = (int32_t) (blocks ? blocks->ne[0] : 1);
+    const int32_t n_extra = (int32_t) (extra  ? extra->ne[0]  : 0);
+
+    const bool has_score  = score  != nullptr;
+    const bool has_blocks = blocks != nullptr;
+    const bool has_extra  = extra  != nullptr;
+    const bool grouped    = n_group > 1;
+
+    ggml_metal_kargs_top_k_rows args = {
+        /*.n_res   =*/ n_res,
+        /*.ne1     =*/ ne1,
+        /*.n_grp1  =*/ n_grp1,
+        /*.ne2     =*/ ne2,
+        /*.n_kv    =*/ n_kv,
+        /*.n_group =*/ n_group,
+        /*.n_top   =*/ n_top,
+        /*.n_pick  =*/ n_pick,
+        /*.n_blk   =*/ n_blk,
+        /*.n_extra =*/ n_extra,
+        /*.nb1     =*/ op->nb[1],
+        /*.nb2     =*/ op->nb[2],
+        /*.nb3     =*/ op->nb[3],
+        /*.nbk0    =*/ top_k->nb[0],
+        /*.nbk1    =*/ top_k->nb[1],
+        /*.nbk2    =*/ top_k->nb[2],
+        /*.nbk3    =*/ top_k->nb[3],
+        /*.nbs0    =*/ score  ? score->nb[0]  : 0,
+        /*.nbs1    =*/ score  ? score->nb[1]  : 0,
+        /*.nbs2    =*/ score  ? score->nb[2]  : 0,
+        /*.nbs3    =*/ score  ? score->nb[3]  : 0,
+        /*.nbb0    =*/ blocks ? blocks->nb[0] : 0,
+        /*.nbb1    =*/ blocks ? blocks->nb[1] : 0,
+        /*.nbe0    =*/ extra  ? extra->nb[0]  : 0,
+        /*.nbe1    =*/ extra  ? extra->nb[1]  : 0,
+        /*.nbe2    =*/ extra  ? extra->nb[2]  : 0,
+        /*.nbe3    =*/ extra  ? extra->nb[3]  : 0,
+    };
+
+    ggml_metal_buffer_id bid_top_k  = ggml_metal_get_buffer_id(top_k);
+    ggml_metal_buffer_id bid_score  = has_score  ? ggml_metal_get_buffer_id(score)  : bid_top_k;
+    ggml_metal_buffer_id bid_blocks = has_blocks ? ggml_metal_get_buffer_id(blocks) : bid_top_k;
+    ggml_metal_buffer_id bid_extra  = has_extra  ? ggml_metal_get_buffer_id(extra)  : bid_top_k;
+    ggml_metal_buffer_id bid_dst    = ggml_metal_get_buffer_id(op);
+
+    auto pipeline = ggml_metal_library_get_pipeline_top_k_rows(lib, op, grouped, has_score, has_blocks, has_extra);
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, bid_top_k,  1);
+    ggml_metal_encoder_set_buffer  (enc, bid_score,  2);
+    ggml_metal_encoder_set_buffer  (enc, bid_blocks, 3);
+    ggml_metal_encoder_set_buffer  (enc, bid_extra,  4);
+    ggml_metal_encoder_set_buffer  (enc, bid_dst,    5);
+
+    if (!grouped) {
+        const int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline), 256);
+        const int64_t n_rows = ggml_nrows(op);
+        const int64_t n_chunks = (n_res + nth - 1) / nth;
+        const size_t smem = std::max<size_t>(16, (size_t) n_top * sizeof(int32_t));
+
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_rows, n_chunks, 1, nth, 1, 1);
+    } else {
+        ggml_metal_buffer_id bid_rows_of = bid_dst;
+        bid_rows_of.offs += GGML_PAD(ggml_nbytes(op), 16);
+
+        const int64_t n_groups = (int64_t) n_grp1 * top_k->ne[2] * top_k->ne[3];
+        ggml_metal_encoder_set_buffer(enc, bid_rows_of, 6);
+        ggml_metal_encoder_dispatch_threadgroups(enc, n_groups, 1, 1, 256, 1, 1);
+    }
+
+    return 1;
+}
+
 int ggml_metal_op_custom(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
     const char * id = ggml_internal_op_id(op);
+    if (id != nullptr && strcmp(id, "ggml_internal_top_k_rows") == 0) {
+        return ggml_metal_op_top_k_rows(ctx, idx);
+    }
     GGML_ASSERT(id != nullptr && strcmp(id, "ggml_internal_dflash2_conv") == 0);
 
     const ggml_tensor * hidden  = op->src[0];

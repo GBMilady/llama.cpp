@@ -2394,6 +2394,34 @@ bool ggml_metal_device_supports_op(ggml_metal_device_t dev, const struct ggml_te
                         op->src[2] && op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]) &&
                         ggml_is_contiguous(op);
                 }
+                if (id != NULL && strcmp(id, "ggml_internal_top_k_rows") == 0) {
+                    const int32_t n_group = ggml_get_op_params_i32(op, GGML_INTERNAL_OP_PARAMS + 1);
+                    if (op->type != GGML_TYPE_I32 && op->type != GGML_TYPE_F16 && op->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                    if (op->nb[0] != ggml_type_size(op->type)) {
+                        return false;
+                    }
+                    if (!op->src[0] || op->src[0]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
+                    if (op->src[1] && op->src[1]->type != GGML_TYPE_F32) {
+                        return false;
+                    }
+                    if (op->src[2] && op->src[2]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
+                    if (op->src[3] && op->src[3]->type != GGML_TYPE_I32) {
+                        return false;
+                    }
+                    if (n_group < 1 || n_group > 32) {
+                        return false;
+                    }
+                    if (n_group == 1) {
+                        return (size_t) op->src[0]->ne[0] * sizeof(int32_t) <= dev->props.max_theadgroup_memory_size;
+                    }
+                    return has_simdgroup_reduction;
+                }
                 return false;
             }
         default:

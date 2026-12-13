@@ -768,6 +768,12 @@ public:
         res &= n_new             == mctx->get_n_kpool_new();
         res &= n_group           == sel_group(params.cparams, params.ubatch);
 
+        int64_t cur_c0 = -1;
+        int64_t cur_step = 0;
+        mctx->get_kpool_strided(cur_c0, cur_step);
+        res &= pool_c0   == cur_c0;
+        res &= pool_step == cur_step;
+
         return res;
     }
 
@@ -788,7 +794,12 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        // On Metal fa_vec (which handles ne01 < 20 without 8-query MMA K/V sharing), n_group=8 inflates
+        // each query's row list 8x (18,432 vs 2,304) without sharing K/V loads. Using n_group=1 gives
+        // every token its own exact 2,304-row list: 8x smaller mask, 0 grouped-atomic scratch, and
+        // 8x faster sparse prefill on Apple Silicon.
+        GGML_UNUSED(ubatch);
+        return 1;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -807,6 +818,8 @@ public:
     uint32_t n_sel = 0;
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
+    int64_t  pool_c0   = -1;
+    int64_t  pool_step = 0;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -839,6 +852,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
     inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    mctx_hyb->get_kpool_strided(inp->pool_c0, inp->pool_step);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
@@ -947,11 +961,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     pooled_new = ggml_reshape_2d(ctx0, pooled_new, idx_dim, n_new);
     cb(pooled_new, "indexer_pool_k_new", il);
 
-    // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-    // the older pools come from the rows earlier ubatches wrote
+    // scatter the fresh pooled keys into their rep rows, then read all n_pool of them:
+    // when pool reps lie on a uniform arithmetic stride, read directly via zero-copy F16/quant view
+    // (avoids per-token F16->F32 get_rows copy across all n_pool rows)
     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    ggml_tensor * pooled = nullptr;
+    if (inp_kpool->pool_step > 0) {
+        pooled = kpool_cache.view_pooled_strided(inp_kpool->pool_c0, inp_kpool->pool_step, n_pool);
+    } else {
+        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+    }
     cb(pooled, "indexer_k", il);
 
     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);

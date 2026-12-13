@@ -1111,8 +1111,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     const auto * mctx_cur = inp->mctx;
 
-    // store to KV cache
-    {
+    // store to KV cache (or run fused Tiered Neural-Index QSA write + cold block fetch + slab remap)
+    if (mctx_cur->is_cold_kv() && sel_rows != nullptr) {
+        const auto & k_idxs = inp->get_k_idxs();
+        // keep v_idxs allocated so llm_graph_input_attn_kv::set_input can populate it safely
+        ggml_build_forward_expand(gf, inp->get_v_idxs());
+        sel_rows = mctx_cur->cold_kv_step(ctx0, sel_rows, k_cur, v_cur, k_idxs, il);
+        cb(sel_rows, "indexer_slab_rows", il);
+    } else {
         const auto & k_idxs = inp->get_k_idxs();
         const auto & v_idxs = inp->get_v_idxs();
 

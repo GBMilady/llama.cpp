@@ -72,6 +72,22 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     }()) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+    // When Tiered Neural-Index QSA cold KV is active, cap prefill ubatch so unique selected blocks
+    // across a single ubatch ALWAYS fit inside the fixed GPU slab even at 0% cross-token overlap:
+    // worst-case per token = 512 top-k blocks + 1 write block, plus <= 64 shared local window blocks.
+    if (get_mem_attn()->is_cold_kv()) {
+        const uint32_t n_slab_blocks = get_mem_attn()->get_cold_slab_size() / 4u;
+        const uint32_t avail = n_slab_blocks > 64u ? (n_slab_blocks - 64u) : 0u;
+        uint32_t max_ub = std::max<uint32_t>(1u, avail / 513u);
+        if (const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UB")) {
+            const long v = std::strtol(env_ub, nullptr, 10);
+            if (v > 0) {
+                max_ub = (uint32_t) v;
+            }
+        }
+        n_ubatch = std::min(n_ubatch, max_ub);
+    }
+
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
     do {
         balloc.split_reset();

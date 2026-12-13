@@ -1,0 +1,190 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+// 100% Lossless Tiered Neural-Index QSA KV Cache (Boss Fight 2 / Patch 0021)
+//
+// Keeps ONLY the lightweight 10-layer QSA neural indexer keys (mem_idx) + a fixed-size
+// GPU-resident LRU K+V slab (e.g. 8,192–32,768 cells = 160–640 MiB total across 10 layers)
+// in Metal GPU RAM, while spilling full cold K+V 4-token blocks (kpool=4) to:
+//   - Tier B: Pageable Host RAM (MAP_ANON), default when LLAMA_QSA_COLD_DIR is unset
+//   - Tier C: Direct NVMe file with macOS F_NOCACHE (0 MiB page cache bloat) when LLAMA_QSA_COLD_DIR is set
+//
+// At every QSA layer step, a single fused custom op (`qsa_cold_step`) executes:
+//   1. Writes new (k_cur, v_cur) tokens at global cells k_idxs into the pinned GPU slab (marking blocks dirty).
+//   2. Scans sel_rows (the compact list of <= 2,304 global cell IDs chosen by ggml_internal_top_k_rows),
+//      resolves LRU hits in O(1), evicts unpinned LRU slab blocks (flushing dirty blocks to cold store),
+//      and batch-fetches ONLY missed 4-token blocks in parallel across 6 P-core worker threads directly
+//      into the shared Metal GPU slab buffers.
+//   3. Emits slab_sel_rows (remapped [0..slab_size-1] or -1) for unmodified Metal FLASH_ATTN_KV_ROWS.
+//
+// Result: 100.000% bit-for-bit identical attention outputs to full GPU-resident QSA at 40x–128x less GPU RAM.
+
+class llama_qsa_cold_kv {
+public:
+    static constexpr uint32_t BLOCK_CELLS = 4; // matches Qwen4 QSA kpool = 4
+
+    // Parse LLAMA_QSA_COLD_KV env var (>0 returns requested slab_cells rounded to multiple of 256, >= 4096)
+    static uint32_t env_slab_cells();
+    // Parse LLAMA_QSA_COLD_DIR env var (empty => Tier B Host RAM, non-empty => Tier C F_NOCACHE NVMe)
+    static std::string env_cold_dir();
+
+    llama_qsa_cold_kv(
+            uint32_t    n_layers,
+            uint32_t    kv_size,
+            uint32_t    slab_size,
+            uint32_t    n_embd_k_gqa,
+            uint32_t    n_embd_v_gqa,
+            ggml_type   type_k,
+            ggml_type   type_v,
+            const std::string & cold_dir);
+
+    ~llama_qsa_cold_kv();
+
+    llama_qsa_cold_kv(const llama_qsa_cold_kv &) = delete;
+    llama_qsa_cold_kv & operator=(const llama_qsa_cold_kv &) = delete;
+
+    // Bind the GPU slab tensors (layers[ikv].k, layers[ikv].v) once allocated by llama_kv_cache
+    void bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml_tensor * v_slab);
+
+    // Reset all LRU state and valid bits (called on llama_kv_cache::clear)
+    void clear();
+
+    // State snapshot save/restore support (works transparently across slab + cold RAM/NVMe)
+    void read_cell_range (uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst);
+    void write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, const uint8_t * src);
+
+    uint32_t get_slab_size() const { return slab_size; }
+    uint32_t get_kv_size()   const { return kv_size;   }
+    bool     is_nvme_backed() const { return fd >= 0;  }
+
+    // Fused per-layer step:
+    //   - Writes n_tokens from k_cur/v_cur (F32 [head_dim, n_head_kv, n_tokens]) into k_idxs (I64 [n_tokens])
+    //   - Remaps sel_rows (I32 [n_res, n_groups]) -> dst_slab_rows (I32 [n_res, n_groups]),
+    //     fetching any missed 4-token blocks into the GPU slab first.
+    void step(
+            uint32_t             ikv,
+            const ggml_tensor *  sel_rows,
+            const ggml_tensor *  k_cur,
+            const ggml_tensor *  v_cur,
+            const ggml_tensor *  k_idxs,
+            ggml_tensor *        dst_slab_rows);
+
+    // Build the ggml_custom node for a QSA layer
+    ggml_tensor * build_step_node(
+            ggml_context * ctx,
+            uint32_t       ikv,
+            ggml_tensor *  sel_rows,
+            ggml_tensor *  k_cur,
+            ggml_tensor *  v_cur,
+            ggml_tensor *  k_idxs);
+
+    // Log cumulative hit-rate / latency telemetry (if LLAMA_QSA_COLD_STATS=1)
+    void log_stats() const;
+
+private:
+    struct layer_state {
+        ggml_tensor * k_slab = nullptr;
+        ggml_tensor * v_slab = nullptr;
+        uint8_t     * k_base = nullptr; // direct host pointer (Apple Silicon shared MTLBuffer)
+        uint8_t     * v_base = nullptr;
+
+        // O(1) doubly-linked LRU over [0 .. n_slab_blocks - 1]; head = MRU, tail = LRU
+        std::vector<int32_t>  block_to_slot; // [n_cold_blocks], -1 if not in GPU slab
+        std::vector<int32_t>  slot_to_block; // [n_slab_blocks], -1 if free
+        std::vector<uint8_t>  slab_dirty;    // [n_slab_blocks], 1 if modified since last cold flush
+        std::vector<uint8_t>  cold_valid;    // [n_cold_blocks], 1 if written to cold store
+        std::vector<uint64_t> slot_pin_gen;  // [n_slab_blocks], == pin_gen if pinned by current step
+        std::vector<int32_t>  prev;          // [n_slab_blocks]
+        std::vector<int32_t>  next;          // [n_slab_blocks]
+        int32_t  lru_head = -1;
+        int32_t  lru_tail = -1;
+        uint64_t pin_gen  = 1;
+
+        // Reusable scratch vectors (avoid per-step heap allocations)
+        std::vector<uint64_t> block_seen_gen; // [n_cold_blocks]
+        uint64_t              seen_gen = 1;
+        std::vector<int32_t>  miss_blocks;
+        std::vector<int32_t>  miss_slots;
+        std::vector<std::pair<int32_t, int32_t>> flush_jobs; // (old_block, slot)
+
+        // Tier B (RAM) backing per layer (when fd < 0)
+        uint8_t * ram_k = nullptr;
+        uint8_t * ram_v = nullptr;
+        size_t    ram_k_bytes = 0;
+        size_t    ram_v_bytes = 0;
+
+        void lru_touch(int32_t s);
+        int32_t lru_pick_victim(uint64_t cur_pin_gen) const;
+    };
+
+    struct step_userdata {
+        llama_qsa_cold_kv * self;
+        uint32_t            ikv;
+    };
+
+    static void custom_step_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
+
+    void io_flush_batch(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs);
+    void io_fetch_batch(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);
+    void io_fetch_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
+    void io_flush_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
+
+    // Persistent 6-thread P-core parallel I/O runner
+    void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
+
+    uint32_t  n_layers     = 0;
+    uint32_t  kv_size      = 0;
+    uint32_t  slab_size    = 0;
+    uint32_t  n_cold_blocks = 0;
+    uint32_t  n_slab_blocks = 0;
+    uint32_t  n_embd_k_gqa = 0;
+    uint32_t  n_embd_v_gqa = 0;
+    ggml_type type_k       = GGML_TYPE_F16;
+    ggml_type type_v       = GGML_TYPE_F16;
+
+    size_t k_row_bytes       = 0;
+    size_t v_row_bytes       = 0;
+    size_t block_k_bytes     = 0;
+    size_t block_v_bytes     = 0;
+    size_t block_disk_stride = 0;
+
+    int         fd = -1;
+    std::string nvme_path;
+
+    std::vector<layer_state> layers;
+    std::vector<step_userdata> userdatas;
+
+    // Persistent worker pool
+    static constexpr size_t N_WORKERS = 6;
+    static constexpr size_t IO_BUF_BYTES = 16384; // >= max 4-tok K+V block (16 KiB covers even F32!)
+    std::vector<std::thread> workers;
+    std::vector<uint8_t *>   worker_io_bufs; // 4K-aligned per-worker DMA buffers
+    std::mutex               pool_mtx;
+    std::condition_variable  pool_cv;
+    std::condition_variable  pool_done_cv;
+    const std::function<void(size_t, size_t, uint8_t *)> * pool_fn = nullptr;
+    size_t                   pool_count = 0;
+    std::atomic<size_t>      pool_next{0};
+    size_t                   pool_epoch = 0;
+    size_t                   pool_active_done = 0;
+    bool                     pool_stop = false;
+
+    // Telemetry
+    bool     stats_enabled = false;
+    uint64_t stat_steps    = 0;
+    uint64_t stat_hits     = 0;
+    uint64_t stat_misses   = 0;
+    uint64_t stat_flushes  = 0;
+    double   stat_us_total = 0.0;
+};

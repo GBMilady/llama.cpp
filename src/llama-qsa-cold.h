@@ -103,6 +103,7 @@ private:
         std::vector<int32_t>  block_to_slot; // [n_cold_blocks], -1 if not in GPU slab
         std::vector<int32_t>  slot_to_block; // [n_slab_blocks], -1 if free
         std::vector<uint8_t>  slab_dirty;    // [n_slab_blocks], 1 if modified since last cold flush
+        std::vector<uint8_t>  slot_prefetched; // [n_slab_blocks], 1 if filled by async prefetch and not yet hit
         std::vector<uint8_t>  cold_valid;    // [n_cold_blocks], 1 if written to cold store
         std::vector<uint64_t> slot_pin_gen;  // [n_slab_blocks], == pin_gen if pinned by current step
         std::vector<int32_t>  prev;          // [n_slab_blocks]
@@ -116,6 +117,7 @@ private:
         uint64_t              seen_gen = 1;
         std::vector<int32_t>  miss_blocks;
         std::vector<int32_t>  miss_slots;
+        std::vector<int32_t>  hit_blocks;
         std::vector<std::pair<int32_t, int32_t>> flush_jobs; // (old_block, slot)
 
         // Tier B (RAM) backing per layer (when fd < 0)
@@ -140,8 +142,10 @@ private:
     void io_fetch_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
     void io_flush_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
 
-    // Persistent 6-thread P-core parallel I/O runner
+    // Persistent 8-thread parallel I/O runner (sync + async background prefetch behind GDN layers)
     void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
+    void launch_async_fetch(uint32_t target_ikv);
+    void wait_async();
 
     uint32_t  n_layers     = 0;
     uint32_t  kv_size      = 0;
@@ -184,11 +188,22 @@ private:
     size_t                   pool_active_done = 0;
     bool                     pool_stop = false;
 
+    // Async GDN-overlapped cold KV prefetch state (Patch 0024)
+    uint32_t                 prefetch_max = 32; // LLAMA_QSA_COLD_PREFETCH (0 disables; novelty-only read_missing)
+    bool                     async_in_flight = false;
+    uint32_t                 async_ikv = 0;
+    std::vector<int32_t>     async_blocks;
+    std::vector<int32_t>     async_slots;
+    std::function<void(size_t, size_t, uint8_t *)> async_fn;
+
     // Telemetry
     bool     stats_enabled = false;
     uint64_t stat_steps    = 0;
     uint64_t stat_hits     = 0;
     uint64_t stat_misses   = 0;
     uint64_t stat_flushes  = 0;
+    uint64_t stat_prefetch_issued  = 0;
+    uint64_t stat_prefetch_hits    = 0;
+    double   stat_prefetch_wait_us = 0.0;
     double   stat_us_total = 0.0;
 };

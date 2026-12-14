@@ -112,6 +112,13 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
     const char * env_stats = getenv("LLAMA_QSA_COLD_STATS");
     stats_enabled = env_stats && atoi(env_stats) != 0;
 
+    if (const char * env_pf = getenv("LLAMA_QSA_COLD_PREFETCH")) {
+        const long v = std::strtol(env_pf, nullptr, 10);
+        prefetch_max = v > 0 ? (uint32_t) std::min<long>(v, 512) : 0u;
+    }
+    async_blocks.reserve(512);
+    async_slots.reserve(512);
+
     // Allocate 4 KiB-aligned per-worker DMA buffers and launch persistent worker pool
     worker_io_bufs.resize(N_WORKERS, nullptr);
     for (size_t t = 0; t < N_WORKERS; ++t) {
@@ -246,6 +253,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         ls.block_to_slot.assign(n_cold_blocks, -1);
         ls.slot_to_block.assign(n_slab_blocks, -1);
         ls.slab_dirty.assign(n_slab_blocks, 0);
+        ls.slot_prefetched.assign(n_slab_blocks, 0);
         ls.cold_valid.assign(n_cold_blocks, 0);
         ls.slot_pin_gen.assign(n_slab_blocks, 0);
         ls.block_seen_gen.assign(n_cold_blocks, 0);
@@ -259,6 +267,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         ls.lru_tail = (int32_t) n_slab_blocks - 1;
         ls.miss_blocks.reserve(1024);
         ls.miss_slots.reserve(1024);
+        ls.hit_blocks.reserve(1024);
         ls.flush_jobs.reserve(1024);
 
         userdatas[i] = { this, i };
@@ -266,6 +275,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 }
 
 llama_qsa_cold_kv::~llama_qsa_cold_kv() {
+    wait_async();
     log_stats();
 
     {
@@ -318,10 +328,12 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
 }
 
 void llama_qsa_cold_kv::clear() {
+    wait_async();
     for (auto & ls : layers) {
         std::fill(ls.block_to_slot.begin(), ls.block_to_slot.end(), -1);
         std::fill(ls.slot_to_block.begin(), ls.slot_to_block.end(), -1);
         std::fill(ls.slab_dirty.begin(), ls.slab_dirty.end(), 0);
+        std::fill(ls.slot_prefetched.begin(), ls.slot_prefetched.end(), 0);
         std::fill(ls.cold_valid.begin(), ls.cold_valid.end(), 0);
         std::fill(ls.slot_pin_gen.begin(), ls.slot_pin_gen.end(), 0);
         for (uint32_t s = 0; s < n_slab_blocks; ++s) {
@@ -359,6 +371,7 @@ static bool pwrite_all(int fd, const uint8_t * buf, size_t len, off_t off) {
 }
 
 void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst) {
+    wait_async();
     GGML_ASSERT(ikv < n_layers && cell_from <= cell_to && cell_to <= kv_size);
     if (cell_from == cell_to) {
         return;
@@ -446,6 +459,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
 }
 
 void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, const uint8_t * src) {
+    wait_async();
     GGML_ASSERT(ikv < n_layers && cell_from <= cell_to && cell_to <= kv_size);
     if (cell_from == cell_to) {
         return;
@@ -579,6 +593,42 @@ void llama_qsa_cold_kv::run_parallel(
     }
 }
 
+void llama_qsa_cold_kv::launch_async_fetch(uint32_t target_ikv) {
+    if (async_blocks.empty()) {
+        return;
+    }
+    async_ikv = target_ikv;
+    async_fn = [this](size_t /*tid*/, size_t i, uint8_t * io_buf) {
+        io_fetch_one(async_ikv, async_blocks[i], async_slots[i], io_buf);
+    };
+    {
+        std::lock_guard<std::mutex> lk(pool_mtx);
+        pool_fn          = &async_fn;
+        pool_count       = async_blocks.size();
+        pool_next.store(0, std::memory_order_relaxed);
+        pool_active_done = 0;
+        async_in_flight  = true;
+        ++pool_epoch;
+    }
+    pool_cv.notify_all();
+}
+
+void llama_qsa_cold_kv::wait_async() {
+    if (!async_in_flight) {
+        return;
+    }
+    const auto tw0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
+    {
+        std::unique_lock<std::mutex> lk(pool_mtx);
+        pool_done_cv.wait(lk, [&]() { return pool_active_done == N_WORKERS; });
+        async_in_flight = false;
+    }
+    if (stats_enabled) {
+        const auto tw1 = std::chrono::high_resolution_clock::now();
+        stat_prefetch_wait_us += std::chrono::duration<double, std::micro>(tw1 - tw0).count();
+    }
+}
+
 void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf) {
     auto & ls = layers[ikv];
     const size_t k_off = (size_t) slot * block_k_bytes;
@@ -668,6 +718,9 @@ void llama_qsa_cold_kv::step(
         ggml_tensor *        dst_slab_rows) {
     const auto t0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
+    // Drain any background GDN-overlapped prefetch targeting this layer before reading/mutating slabs
+    wait_async();
+
     GGML_ASSERT(ikv < n_layers);
     auto & ls = layers[ikv];
     GGML_ASSERT(ls.k_slab != nullptr && ls.v_slab != nullptr);
@@ -702,6 +755,7 @@ void llama_qsa_cold_kv::step(
 
     ls.miss_blocks.clear();
     ls.miss_slots.clear();
+    ls.hit_blocks.clear();
     ls.flush_jobs.clear();
 
     // Pass 1: Identify & pin ALL blocks touched by new writes (k_idxs) and attention reads (sel_rows)
@@ -745,6 +799,11 @@ void llama_qsa_cold_kv::step(
         if (s >= 0) {
             ls.slot_pin_gen[s] = cur_pin;
             ls.lru_touch(s);
+            if (ls.slot_prefetched[s]) {
+                ls.slot_prefetched[s] = 0;
+                ++stat_prefetch_hits;
+            }
+            ls.hit_blocks.push_back(b);
             ++step_hits;
         } else {
             read_missing.push_back(b);
@@ -768,9 +827,10 @@ void llama_qsa_cold_kv::step(
             }
             ls.block_to_slot[old_b] = -1;
         }
-        ls.slot_to_block[s] = b;
-        ls.block_to_slot[b] = s;
-        ls.slot_pin_gen[s]  = cur_pin;
+        ls.slot_to_block[s]   = b;
+        ls.block_to_slot[b]   = s;
+        ls.slot_pin_gen[s]    = cur_pin;
+        ls.slot_prefetched[s] = 0;
         ls.lru_touch(s);
         if (need_cold_read && ls.cold_valid[b]) {
             ls.miss_blocks.push_back(b);
@@ -833,6 +893,77 @@ void llama_qsa_cold_kv::step(
         }
     }
 
+    // Pass 5 (Patch 0024): Launch non-blocking background cold-KV prefetch for the NEXT QSA layer
+    // overlapped behind Metal's FLASH_ATTN + 3 GDN layers (~6.5 ms GPU compute window!).
+    // Uses only clean LRU-tail victims (zero flushes) and leaves them at LRU tail until actually hit.
+    if (prefetch_max > 0 && n_layers > 1 && n_slab_blocks >= 2048) {
+        const uint32_t next_ikv = (ikv + 1u) % n_layers;
+        auto & nls = layers[next_ikv];
+        if (!nls.k_base && nls.k_slab && nls.k_slab->buffer && ggml_backend_buffer_get_base(nls.k_slab->buffer) != nullptr) {
+            nls.k_base = (uint8_t *) nls.k_slab->data;
+            nls.v_base = (uint8_t *) nls.v_slab->data;
+        }
+        if (nls.k_slab != nullptr && nls.v_slab != nullptr) {
+            async_blocks.clear();
+            async_slots.clear();
+
+            const uint64_t pf_pin = ++nls.pin_gen;
+            if (pf_pin == 0) {
+                std::fill(nls.slot_pin_gen.begin(), nls.slot_pin_gen.end(), 0);
+                nls.pin_gen = 1;
+            }
+            int32_t scan_s = nls.lru_tail;
+            uint32_t scan_steps = 0;
+
+            auto try_prefetch = [&](int32_t b) -> bool {
+                if (async_blocks.size() >= prefetch_max) {
+                    return false;
+                }
+                if (b < 0 || (uint32_t) b >= n_cold_blocks || !nls.cold_valid[b] || nls.block_to_slot[b] >= 0) {
+                    return true;
+                }
+                // Advance from LRU tail to find a clean, unpinned victim (max 512 steps)
+                while (scan_s >= 0 && scan_steps < 512) {
+                    ++scan_steps;
+                    if (nls.slot_pin_gen[scan_s] != pf_pin && !nls.slab_dirty[scan_s]) {
+                        break;
+                    }
+                    scan_s = nls.prev[scan_s];
+                }
+                if (scan_s < 0 || scan_steps >= 512) {
+                    return false;
+                }
+                const int32_t s = scan_s;
+                scan_s = nls.prev[scan_s];
+
+                const int32_t old_b = nls.slot_to_block[s];
+                if (old_b >= 0) {
+                    nls.block_to_slot[old_b] = -1;
+                }
+                nls.slot_to_block[s]   = b;
+                nls.block_to_slot[b]   = s;
+                nls.slab_dirty[s]      = 0;
+                nls.slot_prefetched[s] = 1;
+                nls.slot_pin_gen[s]    = pf_pin;
+
+                async_blocks.push_back(b);
+                async_slots.push_back(s);
+                return true;
+            };
+
+            // Novelty-only cross-layer prefetch: only blocks that just missed in current layer
+            // (avoids flooding SSD queue or churning next layer's LRU tail with layer-specific hits)
+            for (int32_t b : read_missing) {
+                if (!try_prefetch(b)) break;
+            }
+
+            if (!async_blocks.empty()) {
+                stat_prefetch_issued += async_blocks.size();
+                launch_async_fetch(next_ikv);
+            }
+        }
+    }
+
     if (stats_enabled) {
         const auto t1 = std::chrono::high_resolution_clock::now();
         stat_steps   += 1;
@@ -876,14 +1007,21 @@ void llama_qsa_cold_kv::log_stats() const {
     }
     const uint64_t total_lookups = stat_hits + stat_misses;
     const double hit_pct = total_lookups > 0 ? 100.0 * (double) stat_hits / (double) total_lookups : 100.0;
-    LLAMA_LOG_INFO("llama_qsa_cold_kv stats (%s, slab=%u cells): steps=%llu, block_hits=%llu, block_misses=%llu (%.2f%% hit), flushes=%llu, avg=%.1f us/layer (%.2f ms/10L)\n",
-            !fds.empty() ? "F_NOCACHE NVMe sharded" : "Host RAM",
+    const double pf_pct  = stat_prefetch_issued > 0 ? 100.0 * (double) stat_prefetch_hits / (double) stat_prefetch_issued : 0.0;
+    fprintf(stderr, "[qsa-cold] %s (slab=%u cells, shards=%u, pf_max=%u): steps=%llu, hits=%llu, misses=%llu (%.2f%% hit), flushes=%llu, pf=%llu/%llu (%.1f%% useful, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
+            !fds.empty() ? "F_NOCACHE NVMe" : "Host RAM",
             slab_size,
+            !fds.empty() ? n_shards : 0u,
+            prefetch_max,
             (unsigned long long) stat_steps,
             (unsigned long long) stat_hits,
             (unsigned long long) stat_misses,
             hit_pct,
             (unsigned long long) stat_flushes,
+            (unsigned long long) stat_prefetch_hits,
+            (unsigned long long) stat_prefetch_issued,
+            pf_pct,
+            (stat_prefetch_wait_us / (double) stat_steps) * 10.0 / 1000.0,
             stat_us_total / (double) stat_steps,
             (stat_us_total / (double) stat_steps) * 10.0 / 1000.0);
 }

@@ -100,6 +100,12 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         const uint32_t n_slab_blocks = get_mem_attn()->get_cold_slab_size() / 4u;
         const uint32_t avail = n_slab_blocks > 64u ? (n_slab_blocks - 64u) : 0u;
         uint32_t max_ub = std::max<uint32_t>(1u, avail / 513u);
+        // When opt-in LLAMA_QSA_SHARED_IDX=1 is active on small speculative verify batches (<=16 tokens),
+        // all tokens share one 512-block selection plus <=4 local tail blocks, so up to 16 tokens fit cleanly.
+        const char * env_shared = getenv("LLAMA_QSA_SHARED_IDX");
+        if (env_shared && atoi(env_shared) != 0 && balloc.get_n_tokens() <= 16 && n_slab_blocks >= 640u) {
+            max_ub = std::max<uint32_t>(max_ub, 16u);
+        }
         if (const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UB")) {
             const long v = std::strtol(env_ub, nullptr, 10);
             if (v > 0) {
@@ -967,7 +973,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.new_pools.size() == n_new);
     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
-    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+    const uint32_t tail_w = (uint32_t) tail_idxs->ne[0];
+    const bool shared_idx_mode = (tail_w > kpool - 1);
+    GGML_ASSERT(tail_w == kpool - 1 || (by_order && ubatch->n_seqs_unq == 1 && tail_w == kpool - 1 + n_tokens));
     GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
@@ -1228,13 +1236,24 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
+    // In opt-in shared_idx mode (Patch 0024, speculative verify N<=16), all tokens share the historical pools
+    // strictly before min_rank's own block ([0 .. nv_anchor)), while each token's expanded tail_idxs carries
+    // 100% exact causal cells from base_tail_rank = nv_anchor * kpool through rank[i] (zero overlap, zero future leak).
+    uint32_t shared_nv_anchor = 0;
+    if (shared_idx_mode) {
+        const llama_seq_id s0 = ubatch->seq_id_unq[0];
+        const int64_t min_rank = *std::min_element(rank.begin(), rank.end());
+        shared_nv_anchor = std::min((uint32_t) lay.seqs[s0].pools.size(), (uint32_t) (min_rank / kpool));
+    }
+
     // a pool is visible when it belongs to the token's sequence and ends at or before it
     // single-pass fill with memset(0) for the keep span (0.0f is all-zero bits in both F16 and F32)
     auto fill_mask = [&](auto * data) {
         using T = std::remove_pointer_t<decltype(data)>;
         const T drop = llama_cast<T>(-INFINITY);
 
-        for (uint32_t i = 0; i < n_tokens; ++i) {
+        const uint32_t n_mask_rows = shared_idx_mode ? 1u : n_tokens;
+        for (uint32_t i = 0; i < n_mask_rows; ++i) {
             const llama_seq_id s = ubatch->seq_id[i][0];
             const llama_pos    p = ubatch->pos[i];
 
@@ -1242,8 +1261,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
             const uint32_t p0 = seq_pool_start[s];
             const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
-            const uint32_t nv = by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
-                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
+            const uint32_t nv = shared_idx_mode ? shared_nv_anchor :
+                (by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0)));
 
             if (p0 > 0) {
                 std::fill(row, row + p0, drop);
@@ -1273,34 +1293,49 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     }
 
     int32_t * tidx = (int32_t *) tail_idxs->data;
-    for (uint32_t i = 0; i < n_tokens; ++i) {
-        const llama_seq_id s = ubatch->seq_id[i][0];
-        const llama_pos    p = ubatch->pos[i];
-        const auto & sq = lay.seqs[s];
-
-        const uint32_t n_tail = by_order ?
-            (uint32_t) ((rank[i] + 1) % kpool) :
-            (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
-
-        for (uint32_t k = 0; k < kpool - 1; ++k) {
-            int32_t cell = sentinel;
-            bool    real = false;
-            if (k < n_tail && by_order) {
-                const uint32_t c = sq.cells[rank[i] - k].second;
-                cell = (int32_t) c;
-                real = true;
-            } else if (k < n_tail) {
-                const llama_pos pt = p - (llama_pos) k;
-                auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
-                if (it != sq.cells.end() && it->first == pt) {
-                    cell = (int32_t) it->second;
-                    real = true;
-                }
+    if (shared_idx_mode) {
+        const llama_seq_id s0 = ubatch->seq_id_unq[0];
+        const auto & sq = lay.seqs[s0];
+        const int64_t base_tail_rank = (int64_t) shared_nv_anchor * kpool;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const int64_t n_local = rank[i] >= base_tail_rank ? (rank[i] - base_tail_rank + 1) : 0;
+            GGML_ASSERT(n_local <= (int64_t) tail_w);
+            for (uint32_t k = 0; k < tail_w; ++k) {
+                tidx[(size_t) i*tail_w + k] = ((int64_t) k < n_local)
+                    ? (int32_t) sq.cells[base_tail_rank + k].second
+                    : sentinel;
             }
-            tidx[(size_t) i*(kpool - 1) + k] = cell;
+        }
+    } else {
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+            const auto & sq = lay.seqs[s];
 
-            if (gm != nullptr && n_sel % kpool != 0) {
-                gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
+            const uint32_t n_tail = by_order ?
+                (uint32_t) ((rank[i] + 1) % kpool) :
+                (uint32_t) ((p - sq.pos_min + 1) % (llama_pos) kpool);
+
+            for (uint32_t k = 0; k < kpool - 1; ++k) {
+                int32_t cell = sentinel;
+                bool    real = false;
+                if (k < n_tail && by_order) {
+                    const uint32_t c = sq.cells[rank[i] - k].second;
+                    cell = (int32_t) c;
+                    real = true;
+                } else if (k < n_tail) {
+                    const llama_pos pt = p - (llama_pos) k;
+                    auto it = std::lower_bound(sq.cells.begin(), sq.cells.end(), std::make_pair(pt, 0u));
+                    if (it != sq.cells.end() && it->first == pt) {
+                        cell = (int32_t) it->second;
+                        real = true;
+                    }
+                }
+                tidx[(size_t) i*(kpool - 1) + k] = cell;
+
+                if (gm != nullptr && n_sel % kpool != 0) {
+                    gm[(size_t) i*n_sel + (size_t) n_top*kpool + k] = real ? 0.0f : -INFINITY;
+                }
             }
         }
     }

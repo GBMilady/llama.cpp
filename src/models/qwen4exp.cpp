@@ -759,14 +759,19 @@ public:
 
         bool res = true;
 
+        const uint32_t cur_n_group = sel_group(params.cparams, params.ubatch);
+        const bool cur_shared_idx = is_shared_idx(params.ubatch, cur_n_group);
+
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
         res &= pool_cells->ne[0] == mctx->get_n_kpool();
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+        res &= tail_idxs->ne[0]  == (int64_t) (cur_shared_idx ? (kpool - 1 + params.ubatch.n_tokens) : (kpool - 1));
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == cur_n_group;
+        res &= shared_idx        == cur_shared_idx;
 
         int64_t cur_c0 = -1;
         int64_t cur_step = 0;
@@ -802,6 +807,18 @@ public:
         return 1;
     }
 
+    // Opt-in amortized speculative QSA indexing (Patch 0024): LLAMA_QSA_SHARED_IDX=1
+    // When explicitly enabled on small speculative verify batches (2..16 tokens, single sequence),
+    // runs LIGHTNING_INDEXER + TOP_K once on the anchor token (t=0) and broadcasts the 512 historical
+    // blocks with zero-copy nb1=0 views while preserving 100% exact per-token causal tail_idxs.
+    static bool is_shared_idx(const llama_ubatch & ubatch, uint32_t n_group) {
+        static const bool enabled = []() {
+            const char * env = getenv("LLAMA_QSA_SHARED_IDX");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        return enabled && n_group == 1 && ubatch.n_tokens > 1 && ubatch.n_tokens <= 16 && ubatch.n_seqs_unq == 1;
+    }
+
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
     ggml_tensor * pool_cells    = nullptr; // I32 [n_pool]         cell caching each block's pooled key
     ggml_tensor * pool_idxs     = nullptr; // I32 [kpool, n_pool]  member cells per block, n_kv sentinel for the padded blocks
@@ -820,6 +837,7 @@ public:
     uint32_t n_group = 0; // see sel_group
     int64_t  pool_c0   = -1;
     int64_t  pool_step = 0;
+    bool     shared_idx = false;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -831,11 +849,15 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
+    inp->n_group    = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->shared_idx = llm_graph_input_kpool::is_shared_idx(ubatch, inp->n_group);
+    const uint32_t tail_w = inp->shared_idx ? (kpool - 1 + n_tokens) : (kpool - 1);
+
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
     inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
     inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, tail_w, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
     ggml_set_input(inp->pool_mask);
@@ -850,8 +872,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_kv  = mctx_idx->get_n_kv();
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
-    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + tail_w;
     mctx_hyb->get_kpool_strided(inp->pool_c0, inp->pool_step);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
@@ -988,13 +1009,30 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
-    cb(score, "indexer_score", il);
-
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
-    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
-    cb(top_k, "indexer_top_k", il);
+    ggml_tensor * score = nullptr;
+    ggml_tensor * top_k = nullptr;
+    if (inp_kpool->shared_idx) {
+        // Opt-in amortized speculative QSA indexing (Patch 0024): score/select once on anchor t=0,
+        // broadcast zero-copy (nb1=0) across n_tokens; qsa_top_k_rows applies exact per-token causal tail_idxs.
+        ggml_tensor * q_0    = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, 1, q->nb[1], q->nb[2], 0);
+        ggml_tensor * w_0    = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, 1), 1.0f/sqrtf((float) idx_dim));
+        ggml_tensor * pm_0   = ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, 1, inp_kpool->pool_mask->nb[1], 0);
+        ggml_tensor * sc_0   = ggml_lightning_indexer(ctx0, q_0, pooled, w_0, pm_0); // [n_pool, 1]
+        cb(sc_0, "indexer_score", il);
+        ggml_tensor * tk_0   = ggml_top_k(ctx0, sc_0, n_top_pool);                   // [n_top_pool, 1]
+        cb(tk_0, "indexer_top_k", il);
+
+        score = ggml_view_2d(ctx0, sc_0, n_pool,     n_tokens, 0, 0);
+        top_k = ggml_view_2d(ctx0, tk_0, n_top_pool, n_tokens, 0, 0);
+    } else {
+        ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+        score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+        cb(score, "indexer_score", il);
+
+        top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens], unordered
+        cb(top_k, "indexer_top_k", il);
+    }
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;

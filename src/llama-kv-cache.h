@@ -169,6 +169,13 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    ggml_tensor * get_k_raw_ring(int32_t il) const;
+
+    // Compact pooled-only QSA indexer storage (Patch 0023)
+    static constexpr uint32_t COMPACT_RAW_RING = 4096;
+    static constexpr uint32_t COMPACT_POOL_PAD = 128;
+    bool     is_compact_idx()        const { return compact_idx; }
+    uint32_t get_compact_pool_size() const { return compact_pool_size; }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
@@ -291,6 +298,7 @@ private:
 
         ggml_tensor * k;
         ggml_tensor * v;
+        ggml_tensor * k_raw_ring = nullptr;
 
         ggml_tensor * k_scale;
         ggml_tensor * v_scale;
@@ -360,6 +368,10 @@ private:
     // Tiered Neural-Index QSA cold KV backing + LRU GPU slab (null unless LLAMA_QSA_COLD_KV > 0)
     uint32_t cold_slab_size = 0;
     std::unique_ptr<llama_qsa_cold_kv> qsa_cold;
+
+    // Compact pooled-only QSA indexer storage (Patch 0023)
+    bool     compact_idx       = false;
+    uint32_t compact_pool_size = 0;
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
@@ -462,6 +474,7 @@ public:
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
 
     bool is_cold_kv() const;
+    bool is_compact_idx() const;
     ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache

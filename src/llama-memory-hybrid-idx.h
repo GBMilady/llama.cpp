@@ -125,6 +125,7 @@ private:
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
+    void kpool_layout_invalidate(llama_seq_id seq_id);
 
     // the position an edit at p0 stales the sequence from
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
@@ -144,7 +145,7 @@ public:
     private:
         friend class llama_memory_hybrid_idx_context;
 
-        kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+        kpool_access(ggml_context * ctx, ggml_tensor * k, ggml_tensor * k_raw_ring, int64_t n_embd);
 
         ggml_context * ctx;
         ggml_tensor  * key_gate;

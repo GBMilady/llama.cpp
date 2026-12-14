@@ -1357,10 +1357,31 @@ void llama_qsa_cold_kv::step(
         if (n_miss > 0) {
             uint8_t * miss_stage = stage + off_miss;
             if (fds.empty()) {
-                run_parallel(n_miss, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
-                    const int32_t block_id = ls.miss_blocks[i];
-                    memcpy(miss_stage + i * block_ram_bytes, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
-                });
+                // Chunked multi-thread gather with 4-block software DDR4 prefetch (overlaps random 64 GiB DRAM bank opens, Patch 0031)
+                const size_t n_chunks = (n_miss < 64) ? 1 : (size_t) N_WORKERS;
+                const size_t chunk_sz = (n_miss + n_chunks - 1) / n_chunks;
+                auto gather_chunk = [&](size_t c_idx) {
+                    const size_t i0 = c_idx * chunk_sz;
+                    const size_t i1 = std::min(n_miss, i0 + chunk_sz);
+                    for (size_t i = i0; i < i1; ++i) {
+                        if (i + 4 < i1) {
+                            const uint8_t * pf = ls.ram_kv + (size_t) ls.miss_blocks[i + 4] * block_ram_bytes;
+                            __builtin_prefetch(pf, 0, 0);
+                            __builtin_prefetch(pf + 1024, 0, 0);
+                            __builtin_prefetch(pf + 2048, 0, 0);
+                            __builtin_prefetch(pf + 3072, 0, 0);
+                        }
+                        const int32_t block_id = ls.miss_blocks[i];
+                        memcpy(miss_stage + i * block_ram_bytes, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
+                    }
+                };
+                if (n_chunks == 1) {
+                    gather_chunk(0);
+                } else {
+                    run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                        gather_chunk(c_idx);
+                    });
+                }
             } else {
                 run_parallel(n_miss, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                     const int32_t block_id = ls.miss_blocks[i];

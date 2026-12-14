@@ -395,6 +395,11 @@ struct llama_memory_hybrid_idx::kpool_layout {
         int64_t stride_c0      = -1;
         int64_t stride_step    = 0;
         size_t  stride_checked = 0;
+
+        // Incremental identity verification for zero-copy pool_idxs (Patch 0031):
+        // true iff every pool pi has cells[pools[pi] + k].second == pi * kpool + k
+        bool    id_valid       = true;
+        size_t  id_checked     = 0;
     };
 
     // Persistent incremental fill cache for pool_cells/pool_idxs host inputs (Patch 0023)
@@ -441,6 +446,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     int64_t  pool_c0     = -1; // if pool_step > 0, pooled[i] == pool_c0 + i*pool_step (zero-copy view)
     int64_t  pool_step   = 0;
+    bool     pool_idxs_identity = false; // if true, pool_idxs[k, ip] == ip*kpool + k for ip < n_pool_ub
 };
 
 namespace {
@@ -554,6 +560,8 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
             sq.stride_c0      = -1;
             sq.stride_step    = 0;
             sq.stride_checked = 0;
+            sq.id_valid       = true;
+            sq.id_checked     = 0;
             if (had_pools || !sp.empty()) {
                 ++lay.epoch;
                 lay.fill_cache.reset();
@@ -609,6 +617,21 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
                 }
             }
             sq.stride_checked = sq.pools.size();
+        }
+
+        // Incrementally verify identity pool_idxs mapping: cells[pools[pi] + k].second == pi * kpool + k (O(delta))
+        if (sq.id_valid && sq.id_checked < sq.pools.size()) {
+            for (size_t pi = sq.id_checked; pi < sq.pools.size() && sq.id_valid; ++pi) {
+                const uint32_t j = sq.pools[pi];
+                const uint32_t base_cell = (uint32_t) (pi * kpool);
+                for (uint32_t k = 0; k < kpool; ++k) {
+                    if (sq.cells[j + k].second != base_cell + k) {
+                        sq.id_valid = false;
+                        break;
+                    }
+                }
+            }
+            sq.id_checked = sq.pools.size();
         }
 
         lay.n_pool_real += (uint32_t) sq.pools.size();
@@ -895,11 +918,15 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     // O(1) check whether all active ubatch pool reps lie on a uniform arithmetic stride within allocated storage.
     // In compact_idx mode, pooled keys are contiguous (step=1) with +128 padding rows so full 1M never falls back.
-    st.pool_c0   = -1;
-    st.pool_step = 0;
+    st.pool_c0            = -1;
+    st.pool_step          = 0;
+    st.pool_idxs_identity = false;
     if (st.n_pool_ub >= 2 && ubatch.n_seqs_unq == 1) {
         const llama_seq_id s0 = ubatch.seq_id_unq[0];
         const auto & sq = lay.seqs[s0];
+        if (by_order && sq.pools.size() == st.n_pool_ub && sq.id_valid) {
+            st.pool_idxs_identity = true;
+        }
         if (sq.pools.size() == st.n_pool_ub && sq.stride_valid && sq.stride_step > 0 && sq.stride_c0 >= 0) {
             const int64_t n_pool_padded = (int64_t) kpool_pad(st.n_pool_ub);
             if (compact_idx) {
@@ -947,6 +974,10 @@ bool llama_memory_hybrid_idx_context::get_kpool_strided(int64_t & c0, int64_t & 
     return false;
 }
 
+bool llama_memory_hybrid_idx_context::get_kpool_identity() const {
+    return kpool_cur().pool_idxs_identity;
+}
+
 void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
@@ -963,21 +994,22 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const auto & lay = mem->kpool_layout_get();
 
     const uint32_t n_tokens = ubatch->n_tokens;
-    const uint32_t n_pool   = (uint32_t) pool_idxs->ne[1];
+    const uint32_t n_pool   = kpool_pad(st.n_pool_ub);
     const bool     fill_pcell = (pool_cells->ne[0] == (int64_t) n_pool);
+    const bool     id_pidx    = (pool_idxs->ne[1] == 1 && n_pool > 1);
+    const bool     compact_mask = (pool_mask->type == GGML_TYPE_I32 && pool_mask->ne[0] == 2);
     const uint32_t n_new    = st.n_new;
     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
     const uint32_t n_new_g  = st.n_new_g;
 
     const bool by_order = mem->get_kpool_by_order();
 
-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
     GGML_ASSERT(st.new_pools.size() == n_new);
-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+    GGML_ASSERT((compact_mask || pool_mask->ne[0] == (int64_t) n_pool) && pool_mask->ne[1] == (int64_t) n_tokens);
     const uint32_t tail_w = (uint32_t) tail_idxs->ne[0];
     const bool shared_idx_mode = (tail_w > kpool - 1);
     GGML_ASSERT(tail_w == kpool - 1 || (by_order && ubatch->n_seqs_unq == 1 && tail_w == kpool - 1 + n_tokens));
-    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
+    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && (id_pidx || pool_idxs->ne[1] == (int64_t) n_pool));
     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
     // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
@@ -1157,56 +1189,77 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         n_pool_real = (uint32_t) sq.pools.size();
         GGML_ASSERT(n_pool_real == st.n_pool_ub);
 
-        auto & fc = lay.fill_cache;
-        uint32_t start_pi = 0;
-        if ((!fill_pcell || fc.pcell_ptr == pcell) && fc.pidx_ptr == pidx &&
-            fc.n_pool == n_pool && fc.n_kv == n_kv &&
-            fc.seq_id == s0 && fc.epoch == lay.epoch &&
-            fc.n_pool_real > 0 && fc.n_pool_real <= n_pool_real) {
-            const uint32_t last_c = fc.n_pool_real - 1;
-            if ((!fill_pcell || (pcell[0] == fc.canary_pcell_first && pcell[last_c] == fc.canary_pcell_last)) &&
-                pidx[0] == fc.canary_pidx_first &&
-                pidx[(size_t) last_c*kpool + kpool - 1] == fc.canary_pidx_last) {
-                start_pi = fc.n_pool_real;
+        if (id_pidx && !fill_pcell) {
+            // O(1) zero-copy identity pool_idxs + zero-copy view_pooled_strided (Patch 0031):
+            // skips filling and uploading 8-25 MB/step over PCIe!
+            pidx[0] = (int32_t) n_pool_real;
+            for (uint32_t k = 1; k < kpool; ++k) {
+                pidx[k] = -2;
             }
-        }
-
-        for (uint32_t ip = start_pi; ip < n_pool_real; ++ip) {
-            const uint32_t j   = sq.pools[ip];
-            if (fill_pcell) {
-                const uint32_t rep = sq.cells[j + kpool - 1].second;
-                pcell[ip] = compact_idx ? (int32_t) (rep / kpool) : (int32_t) gcell(sq, rep);
+            if (pool_cells->ne[0] > 0) {
+                pcell[0] = dummy_pcell;
             }
-            for (uint32_t k = 0; k < kpool; ++k) {
-                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
-            }
-        }
-        for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-            if (fill_pcell) {
-                pcell[ip] = dummy_pcell;
-            }
-            for (uint32_t k = 0; k < kpool; ++k) {
-                pidx[(size_t) ip*kpool + k] = sentinel;
-            }
-        }
-        if (!fill_pcell && pool_cells->ne[0] > 0) {
-            pcell[0] = dummy_pcell;
-        }
-
-        if (n_pool_real > 0) {
-            fc.pcell_ptr   = fill_pcell ? pcell : nullptr;
-            fc.pidx_ptr    = pidx;
-            fc.n_pool      = n_pool;
-            fc.n_pool_real = n_pool_real;
-            fc.n_kv        = n_kv;
-            fc.seq_id      = s0;
-            fc.epoch       = lay.epoch;
-            fc.canary_pcell_first = fill_pcell ? pcell[0] : 0;
-            fc.canary_pcell_last  = fill_pcell ? pcell[n_pool_real - 1] : 0;
-            fc.canary_pidx_first  = pidx[0];
-            fc.canary_pidx_last   = pidx[(size_t) (n_pool_real - 1)*kpool + kpool - 1];
         } else {
-            fc.reset();
+            auto & fc = lay.fill_cache;
+            uint32_t start_pi = 0;
+            if ((!fill_pcell || fc.pcell_ptr == pcell) && (id_pidx || fc.pidx_ptr == pidx) &&
+                fc.n_pool == n_pool && fc.n_kv == n_kv &&
+                fc.seq_id == s0 && fc.epoch == lay.epoch &&
+                fc.n_pool_real > 0 && fc.n_pool_real <= n_pool_real) {
+                const uint32_t last_c = fc.n_pool_real - 1;
+                if ((!fill_pcell || (pcell[0] == fc.canary_pcell_first && pcell[last_c] == fc.canary_pcell_last)) &&
+                    (id_pidx || (pidx[0] == fc.canary_pidx_first && pidx[(size_t) last_c*kpool + kpool - 1] == fc.canary_pidx_last))) {
+                    start_pi = fc.n_pool_real;
+                }
+            }
+
+            for (uint32_t ip = start_pi; ip < n_pool_real; ++ip) {
+                const uint32_t j   = sq.pools[ip];
+                if (fill_pcell) {
+                    const uint32_t rep = sq.cells[j + kpool - 1].second;
+                    pcell[ip] = compact_idx ? (int32_t) (rep / kpool) : (int32_t) gcell(sq, rep);
+                }
+                if (!id_pidx) {
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
+                    }
+                }
+            }
+            for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
+                if (fill_pcell) {
+                    pcell[ip] = dummy_pcell;
+                }
+                if (!id_pidx) {
+                    for (uint32_t k = 0; k < kpool; ++k) {
+                        pidx[(size_t) ip*kpool + k] = sentinel;
+                    }
+                }
+            }
+            if (id_pidx) {
+                pidx[0] = (int32_t) n_pool_real;
+                for (uint32_t k = 1; k < kpool; ++k) {
+                    pidx[k] = -2;
+                }
+            }
+            if (!fill_pcell && pool_cells->ne[0] > 0) {
+                pcell[0] = dummy_pcell;
+            }
+
+            if (n_pool_real > 0) {
+                fc.pcell_ptr   = fill_pcell ? pcell : nullptr;
+                fc.pidx_ptr    = id_pidx ? nullptr : pidx;
+                fc.n_pool      = n_pool;
+                fc.n_pool_real = n_pool_real;
+                fc.n_kv        = n_kv;
+                fc.seq_id      = s0;
+                fc.epoch       = lay.epoch;
+                fc.canary_pcell_first = fill_pcell ? pcell[0] : 0;
+                fc.canary_pcell_last  = fill_pcell ? pcell[n_pool_real - 1] : 0;
+                fc.canary_pidx_first  = id_pidx ? 0 : pidx[0];
+                fc.canary_pidx_last   = id_pidx ? 0 : pidx[(size_t) (n_pool_real - 1)*kpool + kpool - 1];
+            } else {
+                fc.reset();
+            }
         }
     } else {
         lay.fill_cache.reset();
@@ -1300,7 +1353,38 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
         }
     };
-    if (pool_mask->type == GGML_TYPE_F16) {
+    if (compact_mask) {
+        // O(n_tokens) compact box-range mask I32 [2, n_tokens]: [p0, p0 + nv) per token (Patch 0031).
+        // Eliminates 6-19 MB/step CPU memset + PCIe H2D upload + 189 MB/step HBM mask reads!
+        int32_t * mbounds = (int32_t *) pool_mask->data;
+        const uint32_t n_mask_rows = shared_idx_mode ? 1u : n_tokens;
+        for (uint32_t i = 0; i < n_mask_rows; ++i) {
+            const llama_seq_id s = ubatch->seq_id[i][0];
+            const llama_pos    p = ubatch->pos[i];
+
+            const uint32_t p0 = seq_pool_start[s];
+            const uint32_t p1 = p0 + (uint32_t) lay.seqs[s].pools.size();
+            const uint32_t nv = shared_idx_mode ? shared_nv_anchor :
+                (by_order ? std::min(p1 - p0, (uint32_t) ((rank[i] + 1)/kpool)) :
+                (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0)));
+
+            mbounds[2 * i + 0] = (int32_t) p0;
+            mbounds[2 * i + 1] = (int32_t) (p0 + nv);
+
+            if (gm != nullptr) {
+                const uint32_t nvc = std::min(nv, n_top);
+                float * grow = gm + (size_t) i*n_sel;
+                if (nvc > 0) {
+                    memset(grow, 0, (size_t) nvc*kpool*sizeof(float));
+                }
+                std::fill(grow + (size_t) nvc*kpool, grow + (size_t) n_top*kpool, -INFINITY);
+            }
+        }
+        for (uint32_t i = n_mask_rows; i < n_tokens; ++i) {
+            mbounds[2 * i + 0] = mbounds[0];
+            mbounds[2 * i + 1] = mbounds[1];
+        }
+    } else if (pool_mask->type == GGML_TYPE_F16) {
         fill_mask((ggml_fp16_t *) pool_mask->data);
     } else {
         fill_mask((float *) pool_mask->data);

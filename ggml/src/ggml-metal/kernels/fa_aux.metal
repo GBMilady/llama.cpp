@@ -563,10 +563,15 @@ kernel void kernel_lightning_indexer(
         if (tiisg < NKPSG) {
             const int ik = i_kv + tiisg;
             if (ik < args.n_kv) {
-                device const half  * pm = (device const half  *) (m   + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3);
-                device       float * pd = (device       float *) (dst + i_batch*args.nb1  + i_stream*args.nb3);
+                device const char  * pm_c = m + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3;
+                device       float * pd   = (device float *) (dst + i_batch*args.nb1 + i_stream*args.nb3);
 
-                pd[ik] = score + (float) pm[ik];
+                if (args.mask_compact) {
+                    device const int32_t * mb = (device const int32_t *) pm_c;
+                    pd[ik] = (ik >= mb[0] && ik < mb[1]) ? score : -INFINITY;
+                } else {
+                    pd[ik] = score + (float) ((device const half *) pm_c)[ik];
+                }
             }
         }
     }
@@ -630,8 +635,10 @@ kernel void kernel_lightning_indexer_vec(
             wv[h] = ((device const float  *) pw)[h];
         }
 
-        device const half  * pm = (device const half  *) (m   + (int64_t) (i_stream % args.mask_ne3) * args.nbm3);
-        device       float * pd = (device       float *) (dst + (int64_t) i_stream * args.nb3);
+        device const char  * pm_c = m   + (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
+        device       float * pd   = (device float *) (dst + (int64_t) i_stream * args.nb3);
+        const int32_t mb_p0 = args.mask_compact ? ((device const int32_t *) pm_c)[0] : 0;
+        const int32_t mb_p1 = args.mask_compact ? ((device const int32_t *) pm_c)[1] : args.n_kv;
 
         const int ik0 = i_kv_0 + (int) sgitg * NK_PER_SG;
         for (short kk = 0; kk < NK_PER_SG; ++kk) {
@@ -649,7 +656,9 @@ kernel void kernel_lightning_indexer_vec(
                 score += max(d, 0.0f) * wv[h];
             }
             if (tiisg == 0) {
-                pd[ik] = score + (float) pm[ik];
+                pd[ik] = args.mask_compact
+                    ? ((ik >= mb_p0 && ik < mb_p1) ? score : -INFINITY)
+                    : (score + (float) ((device const half *) pm_c)[ik]);
             }
         }
     } else {
@@ -683,9 +692,14 @@ kernel void kernel_lightning_indexer_vec(
                     score += max(d, 0.0f) * pw[h];
                 }
                 if (tiisg == 0) {
-                    device const half  * pm = (device const half  *) (m   + (int64_t) ib * args.nbm1 + (int64_t) (i_stream % args.mask_ne3) * args.nbm3);
-                    device       float * pd = (device       float *) (dst + (int64_t) ib * args.nb1  + (int64_t) i_stream * args.nb3);
-                    pd[ik] = score + (float) pm[ik];
+                    device const char  * pm_c = m + (int64_t) ib * args.nbm1 + (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
+                    device       float * pd   = (device float *) (dst + (int64_t) ib * args.nb1  + (int64_t) i_stream * args.nb3);
+                    if (args.mask_compact) {
+                        device const int32_t * mb = (device const int32_t *) pm_c;
+                        pd[ik] = (ik >= mb[0] && ik < mb[1]) ? score : -INFINITY;
+                    } else {
+                        pd[ik] = score + (float) ((device const half *) pm_c)[ik];
+                    }
                 }
             }
         }

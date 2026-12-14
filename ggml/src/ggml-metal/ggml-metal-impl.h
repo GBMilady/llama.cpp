@@ -1370,6 +1370,7 @@ typedef struct {
     int32_t  n_kv;
     int32_t  n_batch;
     int32_t  mask_ne3;
+    int32_t  mask_compact;
     uint64_t nb1;
     uint64_t nb3;
     uint64_t nbq1;
@@ -1426,6 +1427,7 @@ typedef struct {
     int32_t  n_pick;
     int32_t  n_blk;
     int32_t  n_extra;
+    int32_t  blocks_identity;
     uint64_t nb1;
     uint64_t nb2;
     uint64_t nb3;

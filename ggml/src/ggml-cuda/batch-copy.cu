@@ -135,8 +135,11 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     constexpr size_t max_kernel_read_bytes = 128 * 1024;
     constexpr size_t max_stage_bytes = 32 * 1024 * 1024;
     // Collect destination ranges; repeated sources are allowed.
-    std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
-    ranges.reserve(n_tensors);
+    thread_local std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
+    ranges.clear();
+    if (ranges.capacity() < n_tensors) {
+        ranges.reserve(n_tensors);
+    }
     size_t payload_bytes = 0;
     uintptr_t begin = UINTPTR_MAX;
     uintptr_t end = 0;

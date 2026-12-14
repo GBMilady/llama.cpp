@@ -1085,9 +1085,14 @@ kernel void kernel_top_k_rows(
                 live = *(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY;
             }
             if (live) {
-                c = FC_top_k_rows_has_blocks
-                    ? *(device const int32_t *) (blocks + (e % args.n_blk)*args.nbb0 + p*args.nbb1)
-                    : p;
+                if (args.blocks_identity) {
+                    const int32_t id_n_pool = *(device const int32_t *) blocks;
+                    c = (p < id_n_pool) ? (p * args.n_blk + (e % args.n_blk)) : -1;
+                } else {
+                    c = FC_top_k_rows_has_blocks
+                        ? *(device const int32_t *) (blocks + (e % args.n_blk)*args.nbb0 + p*args.nbb1)
+                        : p;
+                }
             }
         } else if (FC_top_k_rows_has_extra && e < args.n_top * args.n_blk + args.n_extra) {
             c = *(device const int32_t *) (extra + (e - args.n_top * args.n_blk)*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
@@ -1179,10 +1184,16 @@ kernel void kernel_top_k_rows_grouped(
 
         if (rows != 0u) {
             const int e0 = (n_listed + before + (int) popcount(ballot & lane_mask)) * args.n_blk;
+            const int32_t id_n_pool = args.blocks_identity ? *(device const int32_t *) blocks : 0;
             for (int i = 0; i < args.n_blk; ++i) {
-                int32_t c = FC_top_k_rows_has_blocks
-                    ? *(device const int32_t *) (blocks + i*args.nbb0 + p*args.nbb1)
-                    : (int32_t) p;
+                int32_t c;
+                if (args.blocks_identity) {
+                    c = (p < id_n_pool) ? ((int32_t) p * args.n_blk + i) : -1;
+                } else {
+                    c = FC_top_k_rows_has_blocks
+                        ? *(device const int32_t *) (blocks + i*args.nbb0 + p*args.nbb1)
+                        : (int32_t) p;
+                }
                 c = (c >= 0 && c < args.n_kv) ? c : -1;
                 const int e = e0 + i;
                 if (is_list) {

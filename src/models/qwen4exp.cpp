@@ -761,9 +761,12 @@ public:
 
         const uint32_t cur_n_group = sel_group(params.cparams, params.ubatch);
         const bool cur_shared_idx = is_shared_idx(params.ubatch, cur_n_group);
+        const uint32_t cur_n_pool = mctx->get_n_kpool();
+        const bool cur_id_pidx = (cur_n_group > 0 && mctx->get_kpool_identity() && cur_n_pool > 1);
 
         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
-        res &= pool_idxs->ne[1]  == mctx->get_n_kpool();
+        res &= n_pool            == cur_n_pool;
+        res &= pool_idxs_identity == cur_id_pidx;
         res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
         res &= tail_idxs->ne[0]  == (int64_t) (cur_shared_idx ? (kpool - 1 + params.ubatch.n_tokens) : (kpool - 1));
         res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
@@ -844,12 +847,14 @@ public:
 
     const llama_memory_hybrid_idx_context * mctx;
     const uint32_t kpool;
-    uint32_t n_new = 0; // padded to a stable bound, never below 1
-    uint32_t n_sel = 0;
-    uint32_t n_kv  = 0;
+    uint32_t n_new   = 0; // padded to a stable bound, never below 1
+    uint32_t n_pool  = 0; // padded pool count
+    uint32_t n_sel   = 0;
+    uint32_t n_kv    = 0;
     uint32_t n_group = 0; // see sel_group
     int64_t  pool_c0   = -1;
     int64_t  pool_step = 0;
+    bool     pool_idxs_identity = false;
     bool     shared_idx = false;
 };
 
@@ -866,18 +871,22 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->shared_idx = llm_graph_input_kpool::is_shared_idx(ubatch, inp->n_group);
     const uint32_t tail_w = inp->shared_idx ? (kpool - 1 + n_tokens) : (kpool - 1);
 
-    inp->n_kv  = mctx_idx->get_n_kv();
-    inp->n_new = mctx_hyb->get_n_kpool_new();
+    inp->n_kv   = mctx_idx->get_n_kv();
+    inp->n_pool = n_pool;
+    inp->n_new  = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + tail_w;
     mctx_hyb->get_kpool_strided(inp->pool_c0, inp->pool_step);
+    inp->pool_idxs_identity = (inp->n_group > 0 && mctx_hyb->get_kpool_identity() && n_pool > 1);
 
     inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
     // When strided zero-copy view_pooled_strided is active (pool_step > 0), pool_cells is never read;
     // allocate a 1-element dummy so discrete GPUs skip uploading 2-6 MB/step over PCIe (Patch 0030).
     inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, inp->pool_step > 0 ? 1 : n_pool);
-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+    // When pool_idxs is identity (ip*kpool + k) under qsa_top_k_rows, shrink [kpool, n_pool] (8-25 MB) to [kpool, 1] (16 B) (Patch 0031).
+    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->pool_idxs_identity ? 1 : n_pool);
+    // Compact box-range causal mask I32 [2, n_tokens] (48 B instead of 6-19 MB F16 mask!) (Patch 0031).
+    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, 2, n_tokens);
     inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, tail_w, n_tokens);
     ggml_set_input(inp->pool_cells);
     ggml_set_input(inp->pool_idxs);
@@ -929,11 +938,12 @@ static ggml_tensor * qsa_top_k_rows(
     GGML_ASSERT(blocks->type == GGML_TYPE_I32 && extra->type == GGML_TYPE_I32);
     GGML_ASSERT(score->ne[1] == top_k->ne[1] && score->ne[2] == top_k->ne[2] && score->ne[3] == top_k->ne[3]);
     GGML_ASSERT(extra->ne[1] == top_k->ne[1] && extra->ne[2] == top_k->ne[2] && extra->ne[3] == top_k->ne[3]);
-    GGML_ASSERT(blocks->ne[1] == score->ne[0] && blocks->ne[2] == 1 && blocks->ne[3] == 1);
+    const bool blocks_identity = (blocks->ne[1] == 1 && score->ne[0] > 1);
+    GGML_ASSERT((blocks_identity || blocks->ne[1] == score->ne[0]) && blocks->ne[2] == 1 && blocks->ne[3] == 1);
     GGML_ASSERT(n_kv > 0 && n_kv <= INT32_MAX);
     // a group marks its rows in the bits of one 32-bit word per pick
     GGML_ASSERT(n_group >= 1 && n_group <= 32);
-    GGML_ASSERT(n_res >= std::min(blocks->ne[1], n_group*top_k->ne[0])*blocks->ne[0] + n_group*extra->ne[0]);
+    GGML_ASSERT(n_res >= std::min(score->ne[0], n_group*top_k->ne[0])*blocks->ne[0] + n_group*extra->ne[0]);
 
     const int64_t n_grp1 = (top_k->ne[1] + n_group - 1)/n_group;
     const int64_t ne1    = type == GGML_TYPE_I32 ? n_grp1 : n_grp1*n_group;
@@ -963,7 +973,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     const int64_t idx_dim = hparams.indexer_head_size;
     const int64_t n_idx_h = hparams.indexer_n_head;
     const int64_t kpool   = inp_kpool->kpool;
-    const int64_t n_pool  = inp_kpool->pool_idxs->ne[1];
+    const int64_t n_pool  = inp_kpool->n_pool;
     const int64_t n_new   = inp_kpool->n_new;
 
     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
@@ -1032,7 +1042,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
         // broadcast zero-copy (nb1=0) across n_tokens; qsa_top_k_rows applies exact per-token causal tail_idxs.
         ggml_tensor * q_0    = ggml_view_3d(ctx0, q, idx_dim, n_idx_h, 1, q->nb[1], q->nb[2], 0);
         ggml_tensor * w_0    = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, 1), 1.0f/sqrtf((float) idx_dim));
-        ggml_tensor * pm_0   = ggml_view_2d(ctx0, inp_kpool->pool_mask, n_pool, 1, inp_kpool->pool_mask->nb[1], 0);
+        ggml_tensor * pm_0   = ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], 1, inp_kpool->pool_mask->nb[1], 0);
         ggml_tensor * sc_0   = ggml_lightning_indexer(ctx0, q_0, pooled, w_0, pm_0); // [n_pool, 1]
         cb(sc_0, "indexer_score", il);
         ggml_tensor * tk_0   = ggml_top_k(ctx0, sc_0, n_top_pool);                   // [n_top_pool, 1]

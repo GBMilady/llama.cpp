@@ -248,10 +248,272 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+// 3-pass 11/11/10-bit vectorized radix Top-K for large ncols (>= 32768, e.g. 2M-6M QSA indexer, Patch 0031):
+// replaces 4x 8-bit passes + serial tid==0 select with 3 vectorized float4 passes + warp-parallel descending scan.
+static constexpr int TOP_K_WIDE_STRIDE = 2048;
+
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_histogram_wide(
+        const float * __restrict__ src,
+        const top_k_radix_state * __restrict__ states,
+        int * __restrict__ block_histograms,
+        int ncols,
+        int block_cols,
+        int blocks_per_row,
+        int shift) {
+    constexpr int NBINS = 1 << RADIX_BITS;
+    constexpr uint32_t BIN_MASK = (uint32_t) (NBINS - 1);
+
+    const int row       = blockIdx.x / blocks_per_row;
+    const int row_block = blockIdx.x % blocks_per_row;
+    const int tid       = threadIdx.x;
+    const float * row_src = src + (size_t) row * ncols;
+    const int64_t col_begin = (int64_t) row_block * block_cols;
+    const int64_t col_end   = min(col_begin + block_cols, (int64_t) ncols);
+
+    __shared__ int histogram[NBINS];
+    for (int b = tid; b < NBINS; b += BLOCK_SIZE) {
+        histogram[b] = 0;
+    }
+    __syncthreads();
+
+    const top_k_radix_state state = states[row];
+    const uint32_t pmask = state.prefix_mask;
+    const uint32_t pref  = state.prefix;
+
+    const bool aligned4 = (((uintptr_t) (row_src + col_begin)) & 15) == 0;
+    int64_t col4_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
+    if (aligned4) {
+        const float4 * src4 = (const float4 *) (row_src + col_begin);
+        const int64_t n4 = (col4_end - col_begin) >> 2;
+        for (int64_t i4 = tid; i4 < n4; i4 += BLOCK_SIZE) {
+            const float4 v = src4[i4];
+            const uint32_t k0 = top_k_float_to_ordered(v.x);
+            const uint32_t k1 = top_k_float_to_ordered(v.y);
+            const uint32_t k2 = top_k_float_to_ordered(v.z);
+            const uint32_t k3 = top_k_float_to_ordered(v.w);
+            if ((k0 & pmask) == pref) { atomicAdd(&histogram[(k0 >> shift) & BIN_MASK], 1); }
+            if ((k1 & pmask) == pref) { atomicAdd(&histogram[(k1 >> shift) & BIN_MASK], 1); }
+            if ((k2 & pmask) == pref) { atomicAdd(&histogram[(k2 >> shift) & BIN_MASK], 1); }
+            if ((k3 & pmask) == pref) { atomicAdd(&histogram[(k3 >> shift) & BIN_MASK], 1); }
+        }
+    }
+    for (int64_t col = col4_end + tid; col < col_end; col += BLOCK_SIZE) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if ((key & pmask) == pref) {
+            atomicAdd(&histogram[(key >> shift) & BIN_MASK], 1);
+        }
+    }
+    __syncthreads();
+
+    const size_t histogram_offset = ((size_t) row * blocks_per_row + row_block) * TOP_K_WIDE_STRIDE;
+    for (int b = tid; b < NBINS; b += BLOCK_SIZE) {
+        block_histograms[histogram_offset + b] = histogram[b];
+    }
+}
+
+template<int BLOCK_SIZE, int RADIX_BITS>
+static __global__ void top_k_radix_select_wide(
+        const int * __restrict__ block_histograms,
+        top_k_radix_state * __restrict__ states,
+        int blocks_per_row,
+        int shift) {
+    constexpr int NBINS           = 1 << RADIX_BITS;
+    constexpr int BINS_PER_THREAD = NBINS / BLOCK_SIZE;
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = BLOCK_SIZE / warp_size;
+
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid % warp_size;
+    const int warp = tid / warp_size;
+
+    // Step 1: 100% coalesced reduction of block_histograms into shared memory
+    __shared__ int shist[NBINS];
+    const int * row_hist = block_histograms + (size_t) row * blocks_per_row * TOP_K_WIDE_STRIDE;
+    for (int bin = tid; bin < NBINS; bin += BLOCK_SIZE) {
+        int cnt = 0;
+        for (int rb = 0; rb < blocks_per_row; ++rb) {
+            cnt += row_hist[(size_t) rb * TOP_K_WIDE_STRIDE + bin];
+        }
+        shist[bin] = cnt;
+    }
+    __syncthreads();
+
+    // Step 2: Warp-parallel descending scan from 19 TB/s shared memory
+    int local_cnt[BINS_PER_THREAD];
+    int t_sum = 0;
+#pragma unroll
+    for (int j = 0; j < BINS_PER_THREAD; ++j) {
+        const int bin = NBINS - 1 - (tid * BINS_PER_THREAD + j);
+        const int cnt = shist[bin];
+        local_cnt[j] = cnt;
+        t_sum += cnt;
+    }
+
+    // Inclusive warp prefix scan of t_sum
+    int w_incl = t_sum;
+#pragma unroll
+    for (int offset = 1; offset < warp_size; offset <<= 1) {
+        const int prev = __shfl_up_sync(0xFFFFFFFFu, w_incl, offset, warp_size);
+        if (lane >= offset) {
+            w_incl += prev;
+        }
+    }
+
+    __shared__ int warp_totals[nwarps];
+    if (lane == warp_size - 1) {
+        warp_totals[warp] = w_incl;
+    }
+    __syncthreads();
+
+    int before_warp = 0;
+    for (int w = 0; w < warp; ++w) {
+        before_warp += warp_totals[w];
+    }
+
+    const int before_thread = before_warp + (w_incl - t_sum);
+    top_k_radix_state state = states[row];
+    const int rank = state.rank;
+
+    if ((before_thread < rank && before_thread + t_sum >= rank) ||
+        (tid == BLOCK_SIZE - 1 && before_thread + t_sum < rank)) {
+        int rem = rank - before_thread;
+        int chosen_j = BINS_PER_THREAD - 1;
+#pragma unroll
+        for (int j = 0; j < BINS_PER_THREAD; ++j) {
+            if (local_cnt[j] >= rem) {
+                chosen_j = j;
+                break;
+            }
+            rem -= local_cnt[j];
+        }
+        const int bin = NBINS - 1 - (tid * BINS_PER_THREAD + chosen_j);
+        state.rank         = rem;
+        state.prefix      |= (uint32_t) bin << shift;
+        state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+        states[row] = state;
+    }
+}
+
+template<int BLOCK_SIZE, int LAST_BITS>
+static __global__ void top_k_radix_gather_wide(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        const int * __restrict__ block_histograms,
+        top_k_radix_state * __restrict__ states,
+        int ncols,
+        int block_cols,
+        int k,
+        int blocks_per_row) {
+    constexpr int LAST_MASK = (1 << LAST_BITS) - 1;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = BLOCK_SIZE / warp_size;
+    __shared__ int warp_ties[nwarps];
+
+    const int row       = blockIdx.x / blocks_per_row;
+    const int row_block = blockIdx.x % blocks_per_row;
+    const int lane      = threadIdx.x % warp_size;
+    const int warp      = threadIdx.x / warp_size;
+    const float * row_src = src + (size_t) row * ncols;
+    int         * row_dst = dst + (size_t) row * k;
+    top_k_radix_state * state = &states[row];
+    const uint32_t threshold = state->prefix;
+    const int rank = state->rank;
+
+    const int     warp_cols  = block_cols / nwarps;
+    const int64_t warp_begin = (int64_t) row_block * block_cols + warp * warp_cols;
+    const int64_t warp_end   = min(warp_begin + warp_cols, (int64_t) ncols);
+
+    int nties = 0;
+    for (int64_t col = warp_begin + lane; col < warp_end; col += warp_size) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if (key > threshold) {
+            const int pos = atomicAdd(&state->greater_count, 1);
+            row_dst[pos] = (int) col;
+        } else if (key == threshold) {
+            nties++;
+        }
+    }
+
+    const int * block_ties = block_histograms + (size_t) row * blocks_per_row * TOP_K_WIDE_STRIDE + (threshold & LAST_MASK);
+    int pos = 0;
+    for (int b = lane; b < row_block; b += warp_size) {
+        pos += block_ties[b * TOP_K_WIDE_STRIDE];
+    }
+    pos = warp_reduce_sum<warp_size>(pos);
+    if (pos >= rank || block_ties[row_block * TOP_K_WIDE_STRIDE] == 0) {
+        return;
+    }
+
+    nties = warp_reduce_sum<warp_size>(nties);
+    if (lane == 0) {
+        warp_ties[warp] = nties;
+    }
+    __syncthreads();
+    for (int w = 0; w < warp; ++w) {
+        pos += warp_ties[w];
+    }
+
+    const int pos_end = min(pos + nties, rank);
+    for (int64_t tile = warp_begin; tile < warp_end && pos < pos_end; tile += warp_size) {
+        const int64_t col    = tile + lane;
+        const bool    is_tie = col < warp_end && top_k_float_to_ordered(row_src[col]) == threshold;
+
+        const ggml_cuda_thread_mask_t ties = ggml_cuda_ballot(is_tie);
+        const int tie_pos = pos + ggml_cuda_popc(ties & (((ggml_cuda_thread_mask_t) 1 << lane) - 1));
+        if (is_tie && tie_pos < pos_end) {
+            row_dst[k - rank + tie_pos] = (int) col;
+        }
+        pos += ggml_cuda_popc(ties);
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     constexpr int BLOCK_SIZE = 256;
+    if (ncols >= 32768) {
+        const int max_bpr = (nrows <= 1) ? 108 : 32;
+        const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 4095) / 4096, max_bpr);
+        const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
+
+        const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * TOP_K_WIDE_STRIDE * sizeof(int), nrows);
+        ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
+        ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * TOP_K_WIDE_STRIDE);
+        top_k_radix_state * states = states_alloc.get();
+        int * histograms = histograms_alloc.get();
+
+        for (int64_t i = 0; i < nrows; i += chunk_nrows) {
+            const int iter_nrows = std::min(chunk_nrows, nrows - i);
+            top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(states, iter_nrows, k);
+
+            const dim3 row_grid(blocks_per_row * iter_nrows);
+            // Pass 1: bits [31..21] (11 bits)
+            top_k_radix_histogram_wide<BLOCK_SIZE, 11><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                    src, states, histograms, ncols, block_cols, blocks_per_row, 21);
+            top_k_radix_select_wide<BLOCK_SIZE, 11><<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+                    histograms, states, blocks_per_row, 21);
+            // Pass 2: bits [20..10] (11 bits)
+            top_k_radix_histogram_wide<BLOCK_SIZE, 11><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                    src, states, histograms, ncols, block_cols, blocks_per_row, 10);
+            top_k_radix_select_wide<BLOCK_SIZE, 11><<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+                    histograms, states, blocks_per_row, 10);
+            // Pass 3: bits [9..0] (10 bits)
+            top_k_radix_histogram_wide<BLOCK_SIZE, 10><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                    src, states, histograms, ncols, block_cols, blocks_per_row, 0);
+            top_k_radix_select_wide<BLOCK_SIZE, 10><<<iter_nrows, BLOCK_SIZE, 0, stream>>>(
+                    histograms, states, blocks_per_row, 0);
+
+            top_k_radix_gather_wide<BLOCK_SIZE, 10><<<row_grid, BLOCK_SIZE, 0, stream>>>(
+                    src, dst, histograms, states, ncols, block_cols, k, blocks_per_row);
+
+            src += (size_t) ncols * iter_nrows;
+            dst += (size_t) k     * iter_nrows;
+        }
+        return;
+    }
+
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
     const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 1023) / 1024, 64);

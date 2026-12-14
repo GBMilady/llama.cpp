@@ -1542,17 +1542,19 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 k->type == GGML_TYPE_Q5_1 ||
                 k->type == GGML_TYPE_Q8_0 ||
                 k->type == GGML_TYPE_F8_E4M3);
+    const bool mask_compact = (m->type == GGML_TYPE_I32 && m->ne[0] == 2);
     GGML_ASSERT(w->type == GGML_TYPE_F32);
-    GGML_ASSERT(m->type == GGML_TYPE_F16);
+    GGML_ASSERT(mask_compact || m->type == GGML_TYPE_F16);
     GGML_ASSERT(op->type == GGML_TYPE_F32);
 
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
     ggml_metal_kargs_lightning_indexer args = {
-        /*.n_kv      =*/ (int32_t) k->ne[2],
-        /*.n_batch   =*/ (int32_t) q->ne[2],
-        /*.mask_ne3  =*/ (int32_t) m->ne[3],
-        /*.nb1       =*/ op->nb[1],
+        /*.n_kv         =*/ (int32_t) k->ne[2],
+        /*.n_batch      =*/ (int32_t) q->ne[2],
+        /*.mask_ne3     =*/ (int32_t) m->ne[3],
+        /*.mask_compact =*/ mask_compact ? 1 : 0,
+        /*.nb1          =*/ op->nb[1],
         /*.nb3       =*/ op->nb[3],
         /*.nbq1      =*/ q->nb[1],
         /*.nbq2      =*/ q->nb[2],
@@ -7399,7 +7401,8 @@ static int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
     const int32_t ne2     = (int32_t) top_k->ne[2];
     const int32_t n_grp1  = (ne1 + n_group - 1) / n_group;
     const int32_t n_top   = (int32_t) top_k->ne[0];
-    const int32_t n_pick  = (int32_t) (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv);
+    const bool    blocks_identity = blocks && score && blocks->ne[1] == 1 && score->ne[0] > 1;
+    const int32_t n_pick  = (int32_t) (blocks_identity ? score->ne[0] : (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv));
     const int32_t n_blk   = (int32_t) (blocks ? blocks->ne[0] : 1);
     const int32_t n_extra = (int32_t) (extra  ? extra->ne[0]  : 0);
 
@@ -7409,17 +7412,18 @@ static int ggml_metal_op_top_k_rows(ggml_metal_op_t ctx, int idx) {
     const bool grouped    = n_group > 1;
 
     ggml_metal_kargs_top_k_rows args = {
-        /*.n_res   =*/ n_res,
-        /*.ne1     =*/ ne1,
-        /*.n_grp1  =*/ n_grp1,
-        /*.ne2     =*/ ne2,
-        /*.n_kv    =*/ n_kv,
-        /*.n_group =*/ n_group,
-        /*.n_top   =*/ n_top,
-        /*.n_pick  =*/ n_pick,
-        /*.n_blk   =*/ n_blk,
-        /*.n_extra =*/ n_extra,
-        /*.nb1     =*/ op->nb[1],
+        /*.n_res           =*/ n_res,
+        /*.ne1             =*/ ne1,
+        /*.n_grp1          =*/ n_grp1,
+        /*.ne2             =*/ ne2,
+        /*.n_kv            =*/ n_kv,
+        /*.n_group         =*/ n_group,
+        /*.n_top           =*/ n_top,
+        /*.n_pick          =*/ n_pick,
+        /*.n_blk           =*/ n_blk,
+        /*.n_extra         =*/ n_extra,
+        /*.blocks_identity =*/ blocks_identity ? 1 : 0,
+        /*.nb1             =*/ op->nb[1],
         /*.nb2     =*/ op->nb[2],
         /*.nb3     =*/ op->nb[3],
         /*.nbk0    =*/ top_k->nb[0],

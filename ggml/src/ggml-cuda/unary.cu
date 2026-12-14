@@ -777,6 +777,111 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
     }
 }
 
+/* fused shexp_gate_add: moe + shexp * sigmoid(gate), where gate broadcasts over ne0 */
+
+static __global__ void k_shexp_gate_add_f32_vec4(
+        const float4 * __restrict__ moe,
+        const float4 * __restrict__ shexp,
+        const float  * __restrict__ gate,
+        float4       * __restrict__ dst,
+        int64_t ne0_4,
+        int64_t total_4) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_4) {
+        return;
+    }
+    const int64_t row = idx / ne0_4;
+    const float g = 1.0f / (1.0f + expf(-gate[row]));
+    const float4 m = moe[idx];
+    const float4 s = shexp[idx];
+    dst[idx] = make_float4(fmaf(s.x, g, m.x), fmaf(s.y, g, m.y), fmaf(s.z, g, m.z), fmaf(s.w, g, m.w));
+}
+
+static __global__ void k_shexp_gate_add_f32_scalar(
+        const float * __restrict__ moe,
+        const float * __restrict__ shexp,
+        const float * __restrict__ gate,
+        float       * __restrict__ dst,
+        int64_t ne0,
+        int64_t total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / ne0;
+    const float g = 1.0f / (1.0f + expf(-gate[row]));
+    dst[idx] = fmaf(shexp[idx], g, moe[idx]);
+}
+
+void ggml_cuda_op_shexp_gate_add(ggml_backend_cuda_context & ctx, ggml_tensor * sig_node, ggml_tensor * mul_node, ggml_tensor * add_node) {
+    const ggml_tensor * gate  = sig_node->src[0];
+    const ggml_tensor * shexp = (mul_node->src[0] == sig_node) ? mul_node->src[1] : mul_node->src[0];
+    const ggml_tensor * moe   = (add_node->src[0] == mul_node) ? add_node->src[1] : add_node->src[0];
+
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 && add_node->type == GGML_TYPE_F32);
+    const int64_t ne0   = shexp->ne[0];
+    const int64_t ne1   = shexp->ne[1];
+    const int64_t total = ne0 * ne1;
+    cudaStream_t stream = ctx.stream();
+
+    const bool aligned16 = ((ne0 & 3) == 0) &&
+                           (((uintptr_t) moe->data      & 15u) == 0u) &&
+                           (((uintptr_t) shexp->data    & 15u) == 0u) &&
+                           (((uintptr_t) add_node->data & 15u) == 0u);
+    if (aligned16) {
+        const int64_t total_4 = total >> 2;
+        const int blocks = (int) ((total_4 + 255) / 256);
+        k_shexp_gate_add_f32_vec4<<<blocks, 256, 0, stream>>>(
+                (const float4 *) moe->data, (const float4 *) shexp->data, (const float *) gate->data,
+                (float4 *) add_node->data, ne0 >> 2, total_4);
+    } else {
+        const int blocks = (int) ((total + 255) / 256);
+        k_shexp_gate_add_f32_scalar<<<blocks, 256, 0, stream>>>(
+                (const float *) moe->data, (const float *) shexp->data, (const float *) gate->data,
+                (float *) add_node->data, ne0, total);
+    }
+}
+
+/* fused hc_scale_silu: scale_dst = in * s AND silu_dst = silu(scale_dst[0:n_lo]) */
+
+static __global__ void k_hc_scale_silu_f32(
+        const float * __restrict__ src,
+        float       * __restrict__ scale_dst,
+        float       * __restrict__ silu_dst,
+        float s,
+        int64_t n_tot,
+        int64_t n_lo,
+        int64_t total) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t row = idx / n_tot;
+    const int64_t col = idx - row * n_tot;
+    const float v = src[idx] * s;
+    scale_dst[idx] = v;
+    if (col < n_lo) {
+        silu_dst[row * n_lo + col] = v / (1.0f + expf(-v));
+    }
+}
+
+void ggml_cuda_op_hc_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * view_node, ggml_tensor * silu_node) {
+    const ggml_tensor * src = scale_node->src[0];
+    GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
+    float s = 1.0f;
+    memcpy(&s, scale_node->op_params, sizeof(float));
+
+    const int64_t n_tot = scale_node->ne[0];
+    const int64_t n_lo  = view_node->ne[0];
+    const int64_t nt    = scale_node->ne[1];
+    const int64_t total = n_tot * nt;
+    const int blocks    = (int) ((total + 255) / 256);
+
+    k_hc_scale_silu_f32<<<blocks, 256, 0, ctx.stream()>>>(
+            (const float *) src->data, (float *) scale_node->data, (float *) silu_node->data,
+            s, n_tot, n_lo, total);
+}
+
 /* fused relu + sqr */
 
 void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {

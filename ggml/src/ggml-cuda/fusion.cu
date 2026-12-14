@@ -1127,6 +1127,55 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
+    // qwen4exp fused shared-expert gate+add: moe + shexp * sigmoid(gate[1, nt])
+    std::initializer_list<enum ggml_op> shexp_gate_add_ops = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    if (is_equal(shexp_gate_add_ops, ops) && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SIGMOID &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sig = cgraph->nodes[node_idx];
+        const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add = cgraph->nodes[node_idx + 2];
+        if (ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID &&
+            (mul->src[0] == sig || mul->src[1] == sig) &&
+            (add->src[0] == mul || add->src[1] == mul)) {
+            const ggml_tensor * gate  = sig->src[0];
+            const ggml_tensor * shexp = (mul->src[0] == sig) ? mul->src[1] : mul->src[0];
+            const ggml_tensor * moe   = (add->src[0] == mul) ? add->src[1] : add->src[0];
+            if (gate->type == GGML_TYPE_F32 && shexp->type == GGML_TYPE_F32 && moe->type == GGML_TYPE_F32 && add->type == GGML_TYPE_F32 &&
+                ggml_is_contiguous(gate) && ggml_is_contiguous(shexp) && ggml_is_contiguous(moe) && ggml_is_contiguous(add) &&
+                gate->ne[0] == 1 && gate->ne[2] == 1 && gate->ne[3] == 1 &&
+                shexp->ne[1] == gate->ne[1] && shexp->ne[2] == 1 && shexp->ne[3] == 1 &&
+                ggml_are_same_shape(shexp, moe) && ggml_are_same_shape(shexp, add)) {
+                const ggml_tensor * inplace = (add->data == moe->data) ? moe : ((add->data == shexp->data) ? shexp : nullptr);
+                int out_nodes[] = { node_idx + 2 };
+                return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 1, inplace);
+            }
+        }
+        return false;
+    }
+
+    // qwen4exp fused HC mix scale(1/hc) + view(lo) + silu(lo) (dual live outputs: scale_node and silu_node)
+    std::initializer_list<enum ggml_op> hc_scale_silu_ops = { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY };
+    if (is_equal(hc_scale_silu_ops, ops) && unary_ops.size() == 1 && unary_ops.begin()[0] == GGML_UNARY_OP_SILU &&
+        ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx, node_idx + 2 })) {
+        const ggml_tensor * sc   = cgraph->nodes[node_idx];
+        const ggml_tensor * view = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * silu = cgraph->nodes[node_idx + 2];
+        if (ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU &&
+            view->src[0] == sc && silu->src[0] == view &&
+            ggml_get_op_params_f32(sc, 1) == 0.0f &&
+            sc->src[0]->type == GGML_TYPE_F32 && sc->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(sc->src[0]) && ggml_is_contiguous(sc) && ggml_is_contiguous(silu) &&
+            sc->ne[2] == 1 && sc->ne[3] == 1 &&
+            view->data == sc->data && view->ne[0] <= sc->ne[0] && view->ne[1] == sc->ne[1] &&
+            view->ne[2] == 1 && view->ne[3] == 1 && view->nb[1] == sc->nb[1] &&
+            ggml_are_same_shape(view, silu)) {
+            const ggml_tensor * inplace = (sc->data == sc->src[0]->data) ? sc->src[0] : nullptr;
+            int out_nodes[] = { node_idx, node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, 3, out_nodes, 2, inplace);
+        }
+        return false;
+    }
+
     // scale_out*sigmoid(scale_in*post) as the hc_post weights (qwen4exp hc_combine)
     std::initializer_list<enum ggml_op> hc_post_gate_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
@@ -3171,6 +3220,16 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 1;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_shexp_gate_add(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_VIEW, GGML_OP_UNARY }, { GGML_UNARY_OP_SILU })) {
+        ggml_cuda_op_hc_scale_silu(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
+        return 2;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SILU }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SIGMOID }) ||
         ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL }, { GGML_UNARY_OP_SOFTPLUS })) {
@@ -3247,6 +3306,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        // Keep inputs alive across qwen4exp CUDA elementwise fusions so ggml-alloc never aliases outputs over inputs
+        if (i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->op == GGML_OP_MUL && cgraph->nodes[i + 2]->op == GGML_OP_ADD) {
+            add_alloc_deps(i, i + 2);
+        }
+        if (i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_SCALE && cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
+            cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
+            add_alloc_deps(i, i + 2);
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];

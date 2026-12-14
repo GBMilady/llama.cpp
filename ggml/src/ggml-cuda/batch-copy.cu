@@ -3,6 +3,7 @@
 #include "ggml-cpp.h"
 
 #include <climits>
+#include <mutex>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 struct ggml_cuda_batch_copy_descriptor {
@@ -53,17 +54,33 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
 struct ggml_cuda_batch_copy_mapping {
     void * host = nullptr;
     unsigned char * device = nullptr;
+    bool owns_register = false;
 
-    ggml_cuda_batch_copy_mapping(void * host, size_t size) {
-        const cudaError_t err = cudaHostRegister(host, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    ggml_cuda_batch_copy_mapping(void * host_in, size_t size) {
+        // Fast path: if caller already passed CUDA-pinned memory (e.g., ggml_backend_dev_host_buffer_type),
+        // map it directly with zero cudaHostRegister / cudaHostUnregister kernel page-table overhead!
+        cudaPointerAttributes attr{};
+        if (cudaPointerGetAttributes(&attr, host_in) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
+            this->host = host_in;
+            this->owns_register = false;
+            if (cudaHostGetDevicePointer((void **) &device, host_in, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                device = nullptr;
+            }
+            return;
+        }
+        (void) cudaGetLastError();
+
+        const cudaError_t err = cudaHostRegister(host_in, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
         if (err != cudaSuccess) {
             (void) cudaGetLastError();
             GGML_LOG_DEBUG("%s: failed to register %.2f MiB of pinned memory: %s\n", __func__,
                            size / 1024.0 / 1024.0, cudaGetErrorString(err));
             return;
         }
-        this->host = host;
-        if (cudaHostGetDevicePointer((void **) &device, host, 0) != cudaSuccess) {
+        this->host = host_in;
+        this->owns_register = true;
+        if (cudaHostGetDevicePointer((void **) &device, host_in, 0) != cudaSuccess) {
             (void) cudaGetLastError();
             device = nullptr;
             return;
@@ -74,12 +91,27 @@ struct ggml_cuda_batch_copy_mapping {
     ggml_cuda_batch_copy_mapping & operator=(const ggml_cuda_batch_copy_mapping &) = delete;
 
     ~ggml_cuda_batch_copy_mapping() {
-        if (host) {
+        if (host && owns_register) {
             // Release only the registration acquired by this object.
             CUDA_CHECK(cudaHostUnregister(host));
         }
     }
 };
+
+struct ggml_cuda_batch_copy_desc_cache {
+    std::mutex mtx;
+    struct entry {
+        size_t cap_bytes = 0;
+        ggml_backend_buffer_ptr dev_buf;
+        ggml_backend_buffer_ptr host_buf;
+    };
+    entry devices[GGML_CUDA_MAX_DEVICES];
+};
+
+static ggml_cuda_batch_copy_desc_cache & ggml_cuda_batch_desc_cache() {
+    static ggml_cuda_batch_copy_desc_cache cache;
+    return cache;
+}
 #endif
 
 static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
@@ -151,21 +183,37 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     }
     // Reads selected for the kernel; zero means all reads use DMA.
     size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
-    // Keep descriptor storage alive until the final stream synchronization.
+    // Reuse cached per-device descriptor buffers across calls (zero cudaMalloc/cudaHostAlloc churn per QSA layer!).
     constexpr size_t max_batch_descriptors = 128 * 1024;
     const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
-    ggml_backend_buffer_ptr descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), bytes) : nullptr);
-    if (!descriptors) {
-        n_reads_kernel = 0;
-    }
-    const auto host_type = ggml_backend_cuda_host_buffer_type();
-    ggml_backend_buffer_ptr host_descriptors(n_reads_kernel ? ggml_backend_buft_alloc_buffer(host_type, bytes) : nullptr);
-    if (!host_descriptors || ggml_backend_buffer_get_type(host_descriptors.get()) != host_type) {
+    auto & desc_cache = ggml_cuda_batch_desc_cache();
+    std::unique_lock<std::mutex> desc_lock(desc_cache.mtx, std::defer_lock);
+    ggml_cuda_batch_copy_descriptor * copies = nullptr;
+    ggml_cuda_batch_copy_descriptor * device_copies = nullptr;
+    if (n_reads_kernel && device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
+        desc_lock.lock();
+        auto & ent = desc_cache.devices[device];
+        if (ent.cap_bytes < bytes) {
+            const size_t alloc_bytes = std::max<size_t>(bytes, 4096 * sizeof(ggml_cuda_batch_copy_descriptor));
+            const auto host_type = ggml_backend_cuda_host_buffer_type();
+            ggml_backend_buffer_ptr new_dev(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), alloc_bytes));
+            ggml_backend_buffer_ptr new_host(ggml_backend_buft_alloc_buffer(host_type, alloc_bytes));
+            if (new_dev && new_host && ggml_backend_buffer_get_type(new_host.get()) == host_type) {
+                ent.dev_buf   = std::move(new_dev);
+                ent.host_buf  = std::move(new_host);
+                ent.cap_bytes = alloc_bytes;
+            }
+        }
+        if (ent.cap_bytes >= bytes && ent.dev_buf && ent.host_buf) {
+            copies        = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(ent.host_buf.get()));
+            device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(ent.dev_buf.get()));
+        } else {
+            n_reads_kernel = 0;
+        }
+    } else {
         n_reads_kernel = 0;
     }
     if (n_reads_kernel) {
-        auto * copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(host_descriptors.get()));
-        auto * device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(descriptors.get()));
         const int threads = 256;
         const size_t nsm = ggml_cuda_info().devices[device].nsm;
         size_t i = 0;

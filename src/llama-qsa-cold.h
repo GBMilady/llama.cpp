@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -218,7 +219,11 @@ private:
     std::vector<int32_t>     async_slots;
     std::function<void(size_t, size_t, uint8_t *)> async_fn;
 
-    // Reusable batched PCIe DMA staging buffers for discrete GPUs (CUDA/ROCm/Vulkan; Patch 0026)
+    // Reusable batched PCIe DMA staging buffers for discrete GPUs (CUDA/ROCm/Vulkan; Patches 0026-0028)
+    uint8_t * ensure_dma_stage(ggml_tensor * slab_tensor, size_t need_bytes);
+    ggml_backend_buffer_t            dma_pinned_buf  = nullptr;
+    uint8_t *                        dma_pinned_ptr  = nullptr;
+    size_t                           dma_pinned_cap  = 0;
     std::vector<uint8_t>             dma_stage_buf;
     std::vector<ggml_tensor *>       dma_set_tensors;
     std::vector<const ggml_tensor *> dma_get_tensors;

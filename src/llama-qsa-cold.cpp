@@ -283,7 +283,13 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
                     throw std::runtime_error("llama_qsa_cold_kv: mmap(Tier B RAM LRU) failed");
                 }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-                madvise(pr, per_layer_bytes, MADV_HUGEPAGE);
+                static const bool use_thp = []() {
+                    const char * e = getenv("LLAMA_QSA_COLD_THP");
+                    return e != nullptr && atoi(e) != 0;
+                }();
+                if (use_thp) {
+                    madvise(pr, per_layer_bytes, MADV_HUGEPAGE);
+                }
 #endif
                 layers[i].ram_lru_buf   = (uint8_t *) pr;
                 layers[i].ram_lru_bytes = per_layer_bytes;
@@ -310,8 +316,14 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
                 throw std::runtime_error("llama_qsa_cold_kv: mmap(MAP_ANON) failed");
             }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-            madvise(pk, per_layer_k, MADV_HUGEPAGE);
-            madvise(pv, per_layer_v, MADV_HUGEPAGE);
+            static const bool use_thp = []() {
+                const char * e = getenv("LLAMA_QSA_COLD_THP");
+                return e != nullptr && atoi(e) != 0;
+            }();
+            if (use_thp) {
+                madvise(pk, per_layer_k, MADV_HUGEPAGE);
+                madvise(pv, per_layer_v, MADV_HUGEPAGE);
+            }
 #endif
             layers[i].ram_k = (uint8_t *) pk;
             layers[i].ram_v = (uint8_t *) pv;
@@ -389,6 +401,13 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
     }
     for (uint8_t * p : worker_io_bufs) {
         free(p);
+    }
+
+    if (dma_pinned_buf) {
+        ggml_backend_buffer_free(dma_pinned_buf);
+        dma_pinned_buf = nullptr;
+        dma_pinned_ptr = nullptr;
+        dma_pinned_cap = 0;
     }
 
     for (int sfd : fds) {
@@ -950,23 +969,49 @@ void llama_qsa_cold_kv::copy_slab_to_ram(uint32_t ikv, int32_t gpu_slot, int32_t
     }
 }
 
+uint8_t * llama_qsa_cold_kv::ensure_dma_stage(ggml_tensor * slab_tensor, size_t need_bytes) {
+    if (dma_pinned_ptr && dma_pinned_cap >= need_bytes) {
+        return dma_pinned_ptr;
+    }
+    if (slab_tensor && slab_tensor->buffer) {
+        ggml_backend_buffer_type_t dev_buft = ggml_backend_buffer_get_type(slab_tensor->buffer);
+        ggml_backend_dev_t dev = dev_buft ? ggml_backend_buft_get_device(dev_buft) : nullptr;
+        ggml_backend_buffer_type_t host_buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+        if (host_buft) {
+            size_t alloc_bytes = std::max<size_t>(16ULL * 1024ULL * 1024ULL, need_bytes);
+            alloc_bytes = GGML_PAD(alloc_bytes, 4096ULL);
+            ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_bytes);
+            if (new_buf) {
+                if (dma_pinned_buf) {
+                    ggml_backend_buffer_free(dma_pinned_buf);
+                }
+                dma_pinned_buf = new_buf;
+                dma_pinned_ptr = (uint8_t *) ggml_backend_buffer_get_base(new_buf);
+                dma_pinned_cap = alloc_bytes;
+                return dma_pinned_ptr;
+            }
+        }
+    }
+    if (dma_stage_buf.size() < need_bytes) {
+        dma_stage_buf.resize(need_bytes);
+    }
+    return dma_stage_buf.data();
+}
+
 void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs) {
     if (jobs.empty()) {
         return;
     }
     auto & ls = layers[ikv];
     if (!ls.k_base || !ls.v_base) {
-        // Discrete GPU (CUDA/ROCm/Vulkan): pack into contiguous dma_stage_buf (zero CPU-span gaps!)
-        // so ggml_cuda_copy_tensor_n passes its span-gap check (end - begin == payload_bytes) and
-        // fires ggml_cuda_batch_copy_kernel across all SMs in a single pinned PCIe DMA!
+        // Discrete GPU (CUDA/ROCm/Vulkan): pack into permanently pinned contiguous staging buffer
+        // (zero cudaHostRegister/Unregister, zero CPU-span gaps!) -> ggml_cuda_batch_copy_kernel across all SMs!
         const size_t n = jobs.size();
         const size_t stride = fds.empty() ? block_ram_bytes : block_disk_stride;
         const size_t need_bytes = n * stride;
-        if (dma_stage_buf.size() < need_bytes) {
-            dma_stage_buf.resize(need_bytes);
-        }
+        uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes);
         if (!fds.empty() && block_disk_stride > block_ram_bytes) {
-            std::memset(dma_stage_buf.data(), 0, need_bytes);
+            std::memset(stage, 0, need_bytes);
         }
         const size_t m = 2 * n;
         dma_get_tensors.resize(m);
@@ -985,12 +1030,12 @@ void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair
             dma_sizes[2 * i + 1]        = block_v_bytes;
             dma_data_offsets[2 * i + 1] = base_off + block_k_bytes;
         }
-        ggml_backend_tensor_get_n(dma_get_tensors.data(), dma_stage_buf.data(), dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
+        ggml_backend_tensor_get_n(dma_get_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
 
         if (fds.empty()) {
             run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const int32_t block_id = jobs[i].first;
-                const uint8_t * src = dma_stage_buf.data() + i * stride;
+                const uint8_t * src = stage + i * stride;
                 memcpy(ls.ram_k + (size_t) block_id * block_k_bytes, src,                 block_k_bytes);
                 memcpy(ls.ram_v + (size_t) block_id * block_v_bytes, src + block_k_bytes, block_v_bytes);
             });
@@ -1000,7 +1045,7 @@ void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair
                 const uint32_t sh = (uint32_t) block_id % n_shards;
                 const uint32_t local_b = (uint32_t) block_id / n_shards;
                 const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
-                const ssize_t nw = pwrite(fds[sh], dma_stage_buf.data() + i * block_disk_stride, block_disk_stride, disk_off);
+                const ssize_t nw = pwrite(fds[sh], stage + i * block_disk_stride, block_disk_stride, disk_off);
                 GGML_ASSERT(nw == (ssize_t) block_disk_stride);
             });
         }
@@ -1017,18 +1062,16 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> 
     }
     auto & ls = layers[ikv];
     if (!ls.k_base || !ls.v_base) {
-        // Discrete GPU (CUDA/ROCm/Vulkan): 8-thread parallel gather into contiguous dma_stage_buf
-        // so end - begin == payload_bytes (zero gaps!), activating ggml_cuda_batch_copy_kernel across all SMs!
+        // Discrete GPU (CUDA/ROCm/Vulkan): 8-thread parallel gather into permanently pinned contiguous staging buffer
+        // (zero cudaHostRegister/Unregister, zero CPU-span gaps!) -> ggml_cuda_batch_copy_kernel across all SMs!
         const size_t n = blocks.size();
         const size_t stride = fds.empty() ? block_ram_bytes : block_disk_stride;
         const size_t need_bytes = n * stride;
-        if (dma_stage_buf.size() < need_bytes) {
-            dma_stage_buf.resize(need_bytes);
-        }
+        uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes);
         if (fds.empty()) {
             run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const int32_t block_id = blocks[i];
-                uint8_t * dst = dma_stage_buf.data() + i * stride;
+                uint8_t * dst = stage + i * stride;
                 memcpy(dst,                 ls.ram_k + (size_t) block_id * block_k_bytes, block_k_bytes);
                 memcpy(dst + block_k_bytes, ls.ram_v + (size_t) block_id * block_v_bytes, block_v_bytes);
             });
@@ -1038,7 +1081,7 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> 
                 const uint32_t sh = (uint32_t) block_id % n_shards;
                 const uint32_t local_b = (uint32_t) block_id / n_shards;
                 const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
-                const ssize_t nr = pread(fds[sh], dma_stage_buf.data() + i * block_disk_stride, block_disk_stride, disk_off);
+                const ssize_t nr = pread(fds[sh], stage + i * block_disk_stride, block_disk_stride, disk_off);
                 GGML_ASSERT(nr == (ssize_t) block_disk_stride);
             });
         }
@@ -1059,7 +1102,7 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> 
             dma_sizes[2 * i + 1]        = block_v_bytes;
             dma_data_offsets[2 * i + 1] = base_off + block_k_bytes;
         }
-        ggml_backend_tensor_set_n(dma_set_tensors.data(), dma_stage_buf.data(), dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
+        ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
         return;
     }
     run_parallel(blocks.size(), [&](size_t /*tid*/, size_t i, uint8_t * io_buf) {
@@ -1278,12 +1321,10 @@ void llama_qsa_cold_kv::step(
         if (!ls.k_base || !ls.v_base) {
             const size_t n = ls.ram_hit_jobs.size();
             const size_t need_bytes = n * block_ram_bytes;
-            if (dma_stage_buf.size() < need_bytes) {
-                dma_stage_buf.resize(need_bytes);
-            }
+            uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes);
             run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const size_t ram_off = (size_t) ls.ram_hit_jobs[i].first * block_ram_bytes;
-                memcpy(dma_stage_buf.data() + i * block_ram_bytes, ls.ram_lru_buf + ram_off, block_ram_bytes);
+                memcpy(stage + i * block_ram_bytes, ls.ram_lru_buf + ram_off, block_ram_bytes);
             });
             const size_t m = 2 * n;
             dma_set_tensors.resize(m);
@@ -1303,7 +1344,7 @@ void llama_qsa_cold_kv::step(
                 dma_sizes[2 * i + 1]        = block_v_bytes;
                 dma_data_offsets[2 * i + 1] = base_off + block_k_bytes;
             }
-            ggml_backend_tensor_set_n(dma_set_tensors.data(), dma_stage_buf.data(), dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
+            ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
         } else {
             run_parallel(ls.ram_hit_jobs.size(), [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 copy_ram_to_slab(ikv, ls.ram_hit_jobs[i].first, ls.ram_hit_jobs[i].second);
@@ -1333,9 +1374,7 @@ void llama_qsa_cold_kv::step(
         // Discrete GPU: pack all n_tokens converted K+V rows and issue one batched pinned H2D DMA
         const size_t row_pair = k_row_bytes + v_row_bytes;
         const size_t need_bytes = (size_t) n_tokens * row_pair;
-        if (dma_stage_buf.size() < need_bytes) {
-            dma_stage_buf.resize(need_bytes);
-        }
+        uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes);
         const size_t m = 2 * (size_t) n_tokens;
         dma_set_tensors.resize(m);
         dma_offsets.resize(m);
@@ -1353,8 +1392,8 @@ void llama_qsa_cold_kv::step(
             const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + (size_t) t * v_cur->nb[2]);
             const size_t base_off = (size_t) t * row_pair;
 
-            convert_f32_row(type_k, pk_f32, dma_stage_buf.data() + base_off,               n_embd_k_gqa);
-            convert_f32_row(type_v, pv_f32, dma_stage_buf.data() + base_off + k_row_bytes, n_embd_v_gqa);
+            convert_f32_row(type_k, pk_f32, stage + base_off,               n_embd_k_gqa);
+            convert_f32_row(type_v, pv_f32, stage + base_off + k_row_bytes, n_embd_v_gqa);
 
             dma_set_tensors[2 * (size_t) t]      = ls.k_slab;
             dma_offsets[2 * (size_t) t]          = (size_t) slab_cell * k_row_bytes;
@@ -1368,7 +1407,7 @@ void llama_qsa_cold_kv::step(
 
             ls.slab_dirty[s] = 1;
         }
-        ggml_backend_tensor_set_n(dma_set_tensors.data(), dma_stage_buf.data(), dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
+        ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
     }
 
     // Pass 4: Remap sel_rows global cell IDs -> GPU slab cell IDs [0 .. slab_size - 1]

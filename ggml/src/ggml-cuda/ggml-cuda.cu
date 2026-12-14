@@ -11,6 +11,7 @@
 #include "ggml-cuda/argmax.cuh"
 #include "ggml-cuda/argsort.cuh"
 #include "ggml-cuda/batch-copy.cuh"
+#include "ggml-cuda/bitplane-q8.cuh"
 #include "ggml-cuda/binbcast.cuh"
 #include "ggml-cuda/clamp.cuh"
 #include "ggml-cuda/col2im-1d.cuh"
@@ -2224,6 +2225,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
     GGML_TENSOR_BINARY_OP_LOCALS
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
+        return false;
+    }
+
+    // Exact 2-Stage Bit-Plane Q8_0 LM Head (1.89x less HBM traffic, 100% exact argmax & top-p/min-p)
+    if (ggml_cuda_try_bitplane_q8_lmhead(ctx, src0, src1, dst)) {
         return false;
     }
 

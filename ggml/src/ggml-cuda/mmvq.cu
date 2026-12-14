@@ -4,7 +4,92 @@
 #include "vecdotq.cuh"
 
 #include <cstdint>
+#include <cstdlib>
 #include <type_traits>
+
+namespace {
+
+// Per-device 2-slot intra-graph Q8_1 activation cache (CUDA-Graph safe, 100% bit-exact!).
+// Eliminates redundant quantize_row_q8_1_cuda calls when multiple quantized matmuls read the exact same unmodified src1
+// (e.g., QKV/indexer projections, MoE routed + shared experts, PLE key/value).
+struct ggml_cuda_q8_1_cache_slot {
+    bool         valid       = false;
+    const void * src1_data   = nullptr;
+    size_t       src1_span   = 0;
+    ggml_type    src1_type   = GGML_TYPE_F32;
+    int64_t      ne10        = 0;
+    int64_t      s11         = 0;
+    int64_t      s12         = 0;
+    int64_t      s13         = 0;
+    int64_t      ne10_padded = 0;
+    int64_t      ne11        = 0;
+    int64_t      ne12        = 0;
+    int64_t      ne13        = 0;
+    cudaStream_t stream      = nullptr;
+    char       * q8_buf      = nullptr;
+    size_t       cap_bytes   = 0;
+    uint64_t     lru_tick    = 0;
+
+    ~ggml_cuda_q8_1_cache_slot() {
+        if (q8_buf) {
+            cudaFree(q8_buf);
+            q8_buf = nullptr;
+        }
+    }
+};
+
+struct ggml_cuda_q8_1_device_cache {
+    static constexpr int N_SLOTS = 2;
+    static constexpr size_t DEFAULT_SLOT_BYTES = 512 * 1024; // 512 KiB covers K<=16384, N<=8
+    static constexpr size_t MAX_CACHE_BYTES    = 2 * 1024 * 1024;
+    ggml_cuda_q8_1_cache_slot slots[N_SLOTS];
+    uint64_t tick = 0;
+};
+
+static ggml_cuda_q8_1_device_cache & ggml_cuda_get_q8_1_cache(int device) {
+    static ggml_cuda_q8_1_device_cache caches[GGML_CUDA_MAX_DEVICES];
+    return caches[device];
+}
+
+static bool ggml_cuda_q8_1_cache_enabled() {
+    static const bool enabled = []() {
+        const char * env = getenv("LLAMA_CUDA_Q8_1_CACHE");
+        return !env || env[0] == '\0' || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+} // anonymous namespace
+
+void ggml_cuda_q8_1_cache_reset(int device) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    auto & dc = ggml_cuda_get_q8_1_cache(device);
+    for (int s = 0; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
+        dc.slots[s].valid = false;
+    }
+}
+
+void ggml_cuda_q8_1_cache_invalidate_ptr(int device, const void * ptr, size_t size) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES || !ptr || size == 0) {
+        return;
+    }
+    const uintptr_t p0 = (uintptr_t) ptr;
+    const uintptr_t p1 = p0 + size;
+    auto & dc = ggml_cuda_get_q8_1_cache(device);
+    for (int s = 0; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
+        auto & sl = dc.slots[s];
+        if (!sl.valid) {
+            continue;
+        }
+        const uintptr_t s0 = (uintptr_t) sl.src1_data;
+        const uintptr_t s1 = s0 + sl.src1_span;
+        if (p0 < s1 && s0 < p1) {
+            sl.valid = false;
+        }
+    }
+}
 
 // only enabled on DGX Spark, where it is a gain on every type below. On the higher-bandwidth parts the kernel
 // has little exposed latency left to hide and the extra requests cost more than they save.
@@ -1680,12 +1765,88 @@ void ggml_cuda_mul_mat_vec_q(
     }
 
     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
-    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-    {
-        const int64_t s11 = src1->nb[1] / ts_src1;
-        const int64_t s12 = src1->nb[2] / ts_src1;
-        const int64_t s13 = src1->nb[3] / ts_src1;
-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+    const size_t q8_bytes = (size_t) (ne13*ne12 * ne11*ne10_padded) * sizeof(block_q8_1) / QK8_1;
+    const int64_t s11_q = src1->nb[1] / ts_src1;
+    const int64_t s12_q = src1->nb[2] / ts_src1;
+    const int64_t s13_q = src1->nb[3] / ts_src1;
+
+    const char * q8_ptr = nullptr;
+    ggml_cuda_pool_alloc<char> src1_q8_1_pool;
+
+    if (ggml_cuda_q8_1_cache_enabled() && ctx.curr_stream_no == 0 &&
+        ctx.device >= 0 && ctx.device < GGML_CUDA_MAX_DEVICES &&
+        q8_bytes > 0 && q8_bytes <= ggml_cuda_q8_1_device_cache::MAX_CACHE_BYTES) {
+        auto & dc = ggml_cuda_get_q8_1_cache(ctx.device);
+        // Check for an exact cache hit on an unmodified src1 activation tensor
+        for (int s = 0; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
+            auto & sl = dc.slots[s];
+            if (sl.valid && sl.q8_buf &&
+                sl.src1_data == src1->data && sl.src1_type == src1->type &&
+                sl.ne10 == ne10 && sl.s11 == s11_q && sl.s12 == s12_q && sl.s13 == s13_q &&
+                sl.ne10_padded == ne10_padded && sl.ne11 == ne11 && sl.ne12 == ne12 && sl.ne13 == ne13 &&
+                sl.stream == stream) {
+                sl.lru_tick = ++dc.tick;
+                q8_ptr = sl.q8_buf;
+                break;
+            }
+        }
+        if (!q8_ptr) {
+            // Pick LRU slot and populate if allocated (never cudaMalloc during CUDA Graph capture!)
+            int pick = 0;
+            for (int s = 1; s < ggml_cuda_q8_1_device_cache::N_SLOTS; ++s) {
+                if (!dc.slots[s].valid || dc.slots[s].lru_tick < dc.slots[pick].lru_tick) {
+                    pick = s;
+                }
+            }
+            auto & sl = dc.slots[pick];
+            if (sl.cap_bytes < q8_bytes) {
+                cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+                const bool capturing = (cudaStreamIsCapturing(stream, &cap_st) == cudaSuccess) &&
+                                       (cap_st != cudaStreamCaptureStatusNone);
+                if (!capturing) {
+                    const size_t alloc_sz = std::max<size_t>(q8_bytes, ggml_cuda_q8_1_device_cache::DEFAULT_SLOT_BYTES);
+                    char * new_buf = nullptr;
+                    if (cudaMalloc(&new_buf, alloc_sz) == cudaSuccess) {
+                        if (sl.q8_buf) {
+                            cudaFree(sl.q8_buf);
+                        }
+                        sl.q8_buf    = new_buf;
+                        sl.cap_bytes = alloc_sz;
+                        sl.valid     = false;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
+            if (sl.q8_buf && sl.cap_bytes >= q8_bytes) {
+                quantize_row_q8_1_cuda(src1->data, src1->type, sl.q8_buf, ne10, s11_q, s12_q, s13_q, ne10_padded, ne11, ne12, ne13, stream);
+                const size_t span = (size_t) (ne13 > 0 ? (ne13 - 1) * src1->nb[3] : 0) +
+                                    (size_t) (ne12 > 0 ? (ne12 - 1) * src1->nb[2] : 0) +
+                                    (size_t) (ne11 > 0 ? (ne11 - 1) * src1->nb[1] : 0) +
+                                    (size_t) ne10 * ts_src1;
+                sl.valid       = true;
+                sl.src1_data   = src1->data;
+                sl.src1_span   = std::max<size_t>(span, ggml_nbytes(src1));
+                sl.src1_type   = src1->type;
+                sl.ne10        = ne10;
+                sl.s11         = s11_q;
+                sl.s12         = s12_q;
+                sl.s13         = s13_q;
+                sl.ne10_padded = ne10_padded;
+                sl.ne11        = ne11;
+                sl.ne12        = ne12;
+                sl.ne13        = ne13;
+                sl.stream      = stream;
+                sl.lru_tick    = ++dc.tick;
+                q8_ptr = sl.q8_buf;
+            }
+        }
+    }
+
+    if (!q8_ptr) {
+        src1_q8_1_pool.alloc(ctx.pool(), q8_bytes);
+        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1_pool.get(), ne10, s11_q, s12_q, s13_q, ne10_padded, ne11, ne12, ne13, stream);
+        q8_ptr = src1_q8_1_pool.get();
     }
 
     const int64_t s01 = src0->nb[1] / ts_src0;
@@ -1711,7 +1872,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     mul_mat_vec_q_switch_type(
-        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+        src0->data, src0->type, q8_ptr, ids_d, fusion_local, dst_d, ne00,
         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

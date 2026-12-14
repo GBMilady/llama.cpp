@@ -151,8 +151,8 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
     block_k_bytes     = BLOCK_CELLS * k_row_bytes;
     block_v_bytes     = BLOCK_CELLS * v_row_bytes;
     block_ram_bytes   = block_k_bytes + block_v_bytes;
-#if defined(__APPLE__)
-    // Default 4 KiB alignment maximizes random F_NOCACHE decode IOPS (avoids 3-page straddle);
+#if defined(__APPLE__) || defined(__linux__)
+    // Default 4 KiB alignment maximizes random direct/F_NOCACHE decode IOPS (avoids 3-page straddle);
     // compact exact packing (LLAMA_QSA_COLD_PACK=1, auto-enabled for >1M contexts) cuts disk 1.88x for Q8_0 (4352B vs 8192B)
     const char * env_pack = getenv("LLAMA_QSA_COLD_PACK");
     const bool use_pack = env_pack ? (atoi(env_pack) != 0) : (kv_size > 1048576u);

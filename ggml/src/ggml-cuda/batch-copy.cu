@@ -104,6 +104,8 @@ struct ggml_cuda_batch_copy_desc_cache {
         size_t cap_bytes = 0;
         ggml_backend_buffer_ptr dev_buf;
         ggml_backend_buffer_ptr host_buf;
+        size_t stage_cap_bytes = 0;
+        ggml_backend_buffer_ptr stage_dev_buf;
     };
     entry devices[GGML_CUDA_MAX_DEVICES];
 };
@@ -129,8 +131,9 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
 #else
     const bool to_host = direction == cudaMemcpyDeviceToHost;
     // Provisional dispatch values based on experiments.
-    constexpr size_t min_batch_reads = 128;
+    constexpr size_t min_batch_reads = 8;
     constexpr size_t max_kernel_read_bytes = 128 * 1024;
+    constexpr size_t max_stage_bytes = 32 * 1024 * 1024;
     // Collect destination ranges; repeated sources are allowed.
     std::vector<std::pair<uintptr_t, uintptr_t>> ranges;
     ranges.reserve(n_tensors);
@@ -181,15 +184,28 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (!mapping.host) {
         return false;
     }
-    // Reads selected for the kernel; zero means all reads use DMA.
-    size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
-    // Reuse cached per-device descriptor buffers across calls (zero cudaMalloc/cudaHostAlloc churn per QSA layer!).
+    // Prefer 2-stage Hardware DMA Copy Engine (cudaMemcpyAsync @ ~25 GB/s PCIe Gen4) + HBM2e scatter (~1.5 TB/s)
+    // over SM zero-copy PCIe reads (~2.4 GB/s) whenever the contiguous pinned span fits in the cached HBM2e staging buffer!
+    const size_t span_bytes = end - begin;
+    static const bool use_hbm_stage_env = []() {
+        const char * env = getenv("LLAMA_CUDA_BATCH_HBM_STAGE");
+        return !env || env[0] == '\0' || atoi(env) != 0;
+    }();
+    const bool can_hbm_stage = use_hbm_stage_env &&
+                               span_bytes > 0 && span_bytes <= max_stage_bytes &&
+                               n_reads_small == n_reads && n_reads >= min_batch_reads &&
+                               (!to_host || span_bytes == payload_bytes);
+
+    // Reads selected for the kernel; zero means all reads use individual cudaMemcpyAsync.
+    size_t n_reads_kernel = (can_hbm_stage || (mapping.device && n_reads_small >= 128)) ? n_reads_small : 0;
+    // Reuse cached per-device descriptor + HBM staging buffers across calls (zero cudaMalloc/cudaHostAlloc churn!).
     constexpr size_t max_batch_descriptors = 128 * 1024;
     const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
     auto & desc_cache = ggml_cuda_batch_desc_cache();
     std::unique_lock<std::mutex> desc_lock(desc_cache.mtx, std::defer_lock);
     ggml_cuda_batch_copy_descriptor * copies = nullptr;
     ggml_cuda_batch_copy_descriptor * device_copies = nullptr;
+    unsigned char * stage_dev = nullptr;
     if (n_reads_kernel && device >= 0 && device < GGML_CUDA_MAX_DEVICES) {
         desc_lock.lock();
         auto & ent = desc_cache.devices[device];
@@ -204,9 +220,22 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
                 ent.cap_bytes = alloc_bytes;
             }
         }
+        if (can_hbm_stage && ent.stage_cap_bytes < span_bytes) {
+            const size_t alloc_stage = std::max<size_t>(span_bytes, 4 * 1024 * 1024);
+            ggml_backend_buffer_ptr new_stage(ggml_backend_buft_alloc_buffer(ggml_backend_cuda_buffer_type(device), alloc_stage));
+            if (new_stage) {
+                ent.stage_dev_buf   = std::move(new_stage);
+                ent.stage_cap_bytes = alloc_stage;
+            }
+        }
         if (ent.cap_bytes >= bytes && ent.dev_buf && ent.host_buf) {
             copies        = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(ent.host_buf.get()));
             device_copies = static_cast<ggml_cuda_batch_copy_descriptor *>(ggml_backend_buffer_get_base(ent.dev_buf.get()));
+            if (can_hbm_stage && ent.stage_cap_bytes >= span_bytes && ent.stage_dev_buf) {
+                stage_dev = static_cast<unsigned char *>(ggml_backend_buffer_get_base(ent.stage_dev_buf.get()));
+            } else if (!mapping.device || n_reads_small < 128) {
+                n_reads_kernel = 0;
+            }
         } else {
             n_reads_kernel = 0;
         }
@@ -214,6 +243,11 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
         n_reads_kernel = 0;
     }
     if (n_reads_kernel) {
+        if (stage_dev && !to_host) {
+            // Stage 1 (H2D): Single hardware DMA Copy Engine transfer at full PCIe Gen4/5 speed (~24-26 GB/s)!
+            CUDA_CHECK(cudaMemcpyAsync(stage_dev, (const void *) begin, span_bytes, cudaMemcpyHostToDevice, cudaStreamPerThread));
+        }
+        unsigned char * base_src_or_dst = stage_dev ? stage_dev : mapping.device;
         const int threads = 256;
         const size_t nsm = ggml_cuda_info().devices[device].nsm;
         size_t i = 0;
@@ -224,9 +258,9 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
                 if (sizes[i] == 0 || sizes[i] > max_kernel_read_bytes) {
                     continue;
                 }
-                auto * host = mapping.device + ((uintptr_t) data[i] - begin);
+                auto * staged = base_src_or_dst + ((uintptr_t) data[i] - begin);
                 auto * tensor = (unsigned char *) tensors[i]->data + offsets[i];
-                copies[count++] = {to_host ? tensor : host, to_host ? host : tensor, sizes[i]};
+                copies[count++] = {to_host ? tensor : staged, to_host ? staged : tensor, sizes[i]};
             }
             const size_t blocks_per_copy = std::min<size_t>(UINT16_MAX, std::max<size_t>(1, (nsm + n_batch - 1) / n_batch));
             const dim3 blocks((unsigned int) n_batch, (unsigned int) blocks_per_copy);
@@ -238,6 +272,10 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
                 // Wait before refilling the pinned host descriptor buffer.
                 CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
             }
+        }
+        if (stage_dev && to_host) {
+            // Stage 2 (D2H): Single hardware DMA Copy Engine transfer back to pinned host buffer!
+            CUDA_CHECK(cudaMemcpyAsync((void *) begin, stage_dev, span_bytes, cudaMemcpyDeviceToHost, cudaStreamPerThread));
         }
     }
     // Keep the CPU span pinned for DMA too; overlapping destinations already declined above.

@@ -3414,6 +3414,23 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            auto invalidate_q8_1_node = [&](const ggml_tensor * t) {
+                if (!t) {
+                    return;
+                }
+                if (t->op == GGML_OP_CUSTOM) {
+                    ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+                    return;
+                }
+                if (t->data) {
+                    ggml_cuda_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->data, ggml_nbytes(t));
+                }
+                if (t->op == GGML_OP_CPY && t->src[1] && t->src[1]->data) {
+                    ggml_cuda_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->src[1]->data, ggml_nbytes(t->src[1]));
+                }
+            };
+            ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -3421,6 +3438,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 // a concurrent region must join before its capture can end
                 if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
+                    ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = i + chunk_size;
                 }
@@ -3430,6 +3448,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                     if (node == concurrent_event->join_node) {
                         cuda_ctx->curr_stream_no = 0;
+                        ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
                         for (int i = 1; i <= concurrent_event->n_streams; ++i) {
                             // Wait on join events of forked streams in the main stream
                             CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],
@@ -3475,6 +3494,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 if (nodes_to_skip != 0) {
+                    for (int j = i; j <= i + nodes_to_skip; ++j) {
+                        invalidate_q8_1_node(cgraph->nodes[j]);
+                    }
 #ifdef GGML_CUDA_DEBUG
                     const int last_fused = i + nodes_to_skip;
                     GGML_LOG_INFO("nodes_fused: %d, first: %s (%s), last: %s (%s)\n",
@@ -3506,6 +3528,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                invalidate_q8_1_node(node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);

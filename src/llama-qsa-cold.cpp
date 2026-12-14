@@ -377,11 +377,54 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 
         userdatas[i] = { this, i };
     }
+
+    // Start dedicated persistent DMA thread for overlapped gather<->DMA and Pass 4<->DMA (Patch 0034)
+    dma_thread = std::thread([this]() {
+        while (true) {
+            size_t slot = 0;
+            const uint8_t * stage_ptr = nullptr;
+            size_t m = 0;
+            {
+                std::unique_lock<std::mutex> lk(dma_mtx);
+                dma_cv.wait(lk, [&]() { return dma_stop || dma_busy; });
+                if (dma_stop) {
+                    return;
+                }
+                slot      = dma_job_slot;
+                stage_ptr = dma_job_stage;
+                m         = dma_job_count;
+            }
+            if (m > 0 && stage_ptr != nullptr) {
+                ggml_backend_tensor_set_n(
+                        dma_set_tensors_slot[slot].data(),
+                        stage_ptr,
+                        dma_offsets_slot[slot].data(),
+                        dma_sizes_slot[slot].data(),
+                        dma_data_offsets_slot[slot].data(),
+                        m);
+            }
+            {
+                std::lock_guard<std::mutex> lk(dma_mtx);
+                dma_busy = false;
+            }
+            dma_done_cv.notify_one();
+        }
+    });
 }
 
 llama_qsa_cold_kv::~llama_qsa_cold_kv() {
     wait_async();
+    wait_dma_set_n();
     log_stats();
+
+    {
+        std::lock_guard<std::mutex> lk(dma_mtx);
+        dma_stop = true;
+    }
+    dma_cv.notify_one();
+    if (dma_thread.joinable()) {
+        dma_thread.join();
+    }
 
     {
         std::lock_guard<std::mutex> lk(pool_mtx);
@@ -397,11 +440,13 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
         free(p);
     }
 
-    if (dma_pinned_buf) {
-        ggml_backend_buffer_free(dma_pinned_buf);
-        dma_pinned_buf = nullptr;
-        dma_pinned_ptr = nullptr;
-        dma_pinned_cap = 0;
+    for (size_t s = 0; s < N_DMA_SLOTS; ++s) {
+        if (dma_pinned_buf[s]) {
+            ggml_backend_buffer_free(dma_pinned_buf[s]);
+            dma_pinned_buf[s] = nullptr;
+            dma_pinned_ptr[s] = nullptr;
+            dma_pinned_cap[s] = 0;
+        }
     }
 
     for (int sfd : fds) {
@@ -456,6 +501,7 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
 
 void llama_qsa_cold_kv::clear() {
     wait_async();
+    wait_dma_set_n();
     for (auto & ls : layers) {
         std::fill(ls.blocks.begin(), ls.blocks.end(), block_meta{});
         for (uint32_t s = 0; s < n_slab_blocks; ++s) {
@@ -983,9 +1029,25 @@ void llama_qsa_cold_kv::copy_slab_to_ram(uint32_t ikv, int32_t gpu_slot, int32_t
     }
 }
 
-uint8_t * llama_qsa_cold_kv::ensure_dma_stage(ggml_tensor * slab_tensor, size_t need_bytes) {
-    if (dma_pinned_ptr && dma_pinned_cap >= need_bytes) {
-        return dma_pinned_ptr;
+void llama_qsa_cold_kv::launch_dma_set_n(size_t slot, const uint8_t * stage_ptr, size_t m) {
+    {
+        std::lock_guard<std::mutex> lk(dma_mtx);
+        dma_job_slot  = slot;
+        dma_job_stage = stage_ptr;
+        dma_job_count = m;
+        dma_busy      = true;
+    }
+    dma_cv.notify_one();
+}
+
+void llama_qsa_cold_kv::wait_dma_set_n() {
+    std::unique_lock<std::mutex> lk(dma_mtx);
+    dma_done_cv.wait(lk, [&]() { return !dma_busy; });
+}
+
+uint8_t * llama_qsa_cold_kv::ensure_dma_stage(ggml_tensor * slab_tensor, size_t need_bytes, size_t slot) {
+    if (dma_pinned_ptr[slot] && dma_pinned_cap[slot] >= need_bytes) {
+        return dma_pinned_ptr[slot];
     }
     if (slab_tensor && slab_tensor->buffer) {
         ggml_backend_buffer_type_t dev_buft = ggml_backend_buffer_get_type(slab_tensor->buffer);
@@ -996,20 +1058,20 @@ uint8_t * llama_qsa_cold_kv::ensure_dma_stage(ggml_tensor * slab_tensor, size_t 
             alloc_bytes = GGML_PAD(alloc_bytes, 4096ULL);
             ggml_backend_buffer_t new_buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_bytes);
             if (new_buf) {
-                if (dma_pinned_buf) {
-                    ggml_backend_buffer_free(dma_pinned_buf);
+                if (dma_pinned_buf[slot]) {
+                    ggml_backend_buffer_free(dma_pinned_buf[slot]);
                 }
-                dma_pinned_buf = new_buf;
-                dma_pinned_ptr = (uint8_t *) ggml_backend_buffer_get_base(new_buf);
-                dma_pinned_cap = alloc_bytes;
-                return dma_pinned_ptr;
+                dma_pinned_buf[slot] = new_buf;
+                dma_pinned_ptr[slot] = (uint8_t *) ggml_backend_buffer_get_base(new_buf);
+                dma_pinned_cap[slot] = alloc_bytes;
+                return dma_pinned_ptr[slot];
             }
         }
     }
-    if (dma_stage_buf.size() < need_bytes) {
-        dma_stage_buf.resize(need_bytes);
+    if (dma_stage_buf[slot].size() < need_bytes) {
+        dma_stage_buf[slot].resize(need_bytes);
     }
-    return dma_stage_buf.data();
+    return dma_stage_buf[slot].data();
 }
 
 void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs) {
@@ -1215,8 +1277,8 @@ void llama_qsa_cold_kv::step(
     int32_t prev_b = -1;
 
     for (int64_t i = 0; i < n_sel; ++i) {
-        if (i + 16 < n_sel) {
-            const int32_t pf_cell = sel_ptr[i + 16];
+        if (i + 24 < n_sel) {
+            const int32_t pf_cell = sel_ptr[i + 24];
             if (pf_cell >= 0) {
                 __builtin_prefetch(&bmeta[pf_cell >> 2], 1, 1);
             }
@@ -1369,6 +1431,7 @@ void llama_qsa_cold_kv::step(
 
     // Pass 2 + Pass 3: Execute Tier C flushes FIRST, then cold fetches + new (k_cur, v_cur) writes
     io_flush_batch(ikv, ls.flush_jobs);
+    bool dma_in_flight = false;
 
     if (fds.empty()) {
         // Host-RAM Write-Through Fast Path (Patch 0032):
@@ -1469,71 +1532,100 @@ void llama_qsa_cold_kv::step(
                 memcpy(ls.v_base + (size_t) slab_cell * v_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
             }
         } else if (n_blk_tot > 0 || n_dir > 0) {
-            // Discrete GPU (CUDA/ROCm/Vulkan): pack all whole-block uploads + resident row writes into ONE pinned H2D call!
-            const size_t row_pair   = k_row_bytes + v_row_bytes;
-            const size_t off_dir    = n_blk_tot * block_ram_bytes;
-            const size_t need_bytes = off_dir + n_dir * row_pair;
-            uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes);
+            // Discrete GPU (CUDA/ROCm/Vulkan, Patch 0034):
+            // 1) Lowered parallel DDR4 gather threshold (16 blocks instead of 64) for decode miss bursts.
+            // 2) Chunked ping-pong gather<->PCIe DMA pipeline for large miss layers (n_blk_tot >= 64).
+            // 3) Final chunk launches asynchronously on dma_thread so Pass 4 (dst_ptr remap) overlaps 100% with PCIe DMA!
+            const size_t row_pair = k_row_bytes + v_row_bytes;
+            const size_t n_pipe   = (n_blk_tot >= 256) ? 4 : ((n_blk_tot >= 64) ? 2 : 1);
+            const size_t pipe_sz  = (n_blk_tot > 0) ? ((n_blk_tot + n_pipe - 1) / n_pipe) : 0;
 
-            if (n_blk_tot > 0) {
-                const size_t n_chunks = (n_blk_tot < 64) ? 1 : (size_t) N_WORKERS;
-                const size_t chunk_sz = (n_blk_tot + n_chunks - 1) / n_chunks;
-                auto gather_chunk = [&](size_t c_idx) {
-                    const size_t i0 = c_idx * chunk_sz;
-                    const size_t i1 = std::min(n_blk_tot, i0 + chunk_sz);
-                    for (size_t i = i0; i < i1; ++i) {
-                        if (i + 4 < i1) {
-                            const size_t j = i + 4;
-                            const int32_t pb = (j < n_miss_blk) ? ls.miss_blocks[j] : write_new_blocks[j - n_miss_blk];
-                            const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
-                            __builtin_prefetch(pf, 0, 0);
-                            __builtin_prefetch(pf + 1024, 0, 0);
-                            __builtin_prefetch(pf + 2048, 0, 0);
-                            __builtin_prefetch(pf + 3072, 0, 0);
-                        }
-                        const int32_t b = (i < n_miss_blk) ? ls.miss_blocks[i] : write_new_blocks[i - n_miss_blk];
-                        memcpy(stage + i * block_ram_bytes, ls.ram_kv + (size_t) b * block_ram_bytes, block_ram_bytes);
-                    }
-                };
-                if (n_chunks == 1) {
-                    gather_chunk(0);
-                } else {
-                    run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
-                        gather_chunk(c_idx);
-                    });
+            for (size_t p = 0; p < n_pipe; ++p) {
+                const size_t slot    = p & 1;
+                const size_t b0      = p * pipe_sz;
+                const size_t b1      = std::min(n_blk_tot, b0 + pipe_sz);
+                const size_t nb      = (b1 > b0) ? (b1 - b0) : 0;
+                const bool   is_last = (p + 1 == n_pipe);
+                const size_t nd      = is_last ? n_dir : 0;
+                if (nb == 0 && nd == 0) {
+                    continue;
                 }
+
+                const size_t off_dir    = nb * block_ram_bytes;
+                const size_t need_bytes = off_dir + nd * row_pair;
+                uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes, slot);
+
+                if (nb > 0) {
+                    const size_t n_chunks = (nb < 16) ? 1 : std::min<size_t>((size_t) N_WORKERS, (nb + 7) / 8);
+                    const size_t chunk_sz = (nb + n_chunks - 1) / n_chunks;
+                    auto gather_chunk = [&](size_t c_idx) {
+                        const size_t i0 = c_idx * chunk_sz;
+                        const size_t i1 = std::min(nb, i0 + chunk_sz);
+                        for (size_t li = i0; li < i1; ++li) {
+                            const size_t gi = b0 + li;
+                            if (li + 4 < i1) {
+                                const size_t gj = b0 + li + 4;
+                                const int32_t pb = (gj < n_miss_blk) ? ls.miss_blocks[gj] : write_new_blocks[gj - n_miss_blk];
+                                const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
+                                __builtin_prefetch(pf, 0, 0);
+                                __builtin_prefetch(pf + 1024, 0, 0);
+                                __builtin_prefetch(pf + 2048, 0, 0);
+                                __builtin_prefetch(pf + 3072, 0, 0);
+                            }
+                            const int32_t b = (gi < n_miss_blk) ? ls.miss_blocks[gi] : write_new_blocks[gi - n_miss_blk];
+                            memcpy(stage + li * block_ram_bytes, ls.ram_kv + (size_t) b * block_ram_bytes, block_ram_bytes);
+                        }
+                    };
+                    if (n_chunks == 1) {
+                        gather_chunk(0);
+                    } else {
+                        run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                            gather_chunk(c_idx);
+                        });
+                    }
+                }
+
+                const size_t m = 2 * (nb + nd);
+                auto & s_tensors = dma_set_tensors_slot[slot];
+                auto & s_offsets = dma_offsets_slot[slot];
+                auto & s_sizes   = dma_sizes_slot[slot];
+                auto & s_doffs   = dma_data_offsets_slot[slot];
+                s_tensors.resize(m);
+                s_offsets.resize(m);
+                s_sizes.resize(m);
+                s_doffs.resize(m);
+
+                size_t di = 0;
+                for (size_t li = 0; li < nb; ++li) {
+                    const size_t  gi       = b0 + li;
+                    const size_t  base_off = li * block_ram_bytes;
+                    const int32_t gslot    = (gi < n_miss_blk) ? ls.miss_slots[gi] : write_new_slots[gi - n_miss_blk];
+                    s_tensors[di] = ls.k_slab; s_offsets[di] = (size_t) gslot * block_k_bytes; s_sizes[di] = block_k_bytes; s_doffs[di] = base_off; ++di;
+                    s_tensors[di] = ls.v_slab; s_offsets[di] = (size_t) gslot * block_v_bytes; s_sizes[di] = block_v_bytes; s_doffs[di] = base_off + block_k_bytes; ++di;
+                }
+                for (size_t j = 0; j < nd; ++j) {
+                    const size_t  t    = direct_toks[j];
+                    const int64_t cell = idxs_ptr[t];
+                    const int32_t b    = (int32_t) (cell >> 2);
+                    const int32_t r    = (int32_t) (cell & 3);
+                    const int32_t s    = bmeta[b].slot;
+                    const int64_t slab_cell = ((int64_t) s << 2) + r;
+                    const uint8_t * blk     = ls.ram_kv + (size_t) b * block_ram_bytes;
+                    const size_t base_off   = off_dir + j * row_pair;
+
+                    memcpy(stage + base_off,               blk + (size_t) r * k_row_bytes,                 k_row_bytes);
+                    memcpy(stage + base_off + k_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
+
+                    s_tensors[di] = ls.k_slab; s_offsets[di] = (size_t) slab_cell * k_row_bytes; s_sizes[di] = k_row_bytes; s_doffs[di] = base_off; ++di;
+                    s_tensors[di] = ls.v_slab; s_offsets[di] = (size_t) slab_cell * v_row_bytes; s_sizes[di] = v_row_bytes; s_doffs[di] = base_off + k_row_bytes; ++di;
+                }
+
+                if (dma_in_flight) {
+                    wait_dma_set_n();
+                }
+                launch_dma_set_n(slot, stage, m);
+                dma_in_flight = true;
             }
-
-            const size_t m = 2 * (n_blk_tot + n_dir);
-            dma_set_tensors.resize(m);
-            dma_offsets.resize(m);
-            dma_sizes.resize(m);
-            dma_data_offsets.resize(m);
-
-            size_t di = 0;
-            for (size_t i = 0; i < n_blk_tot; ++i) {
-                const size_t  base_off = i * block_ram_bytes;
-                const int32_t gslot    = (i < n_miss_blk) ? ls.miss_slots[i] : write_new_slots[i - n_miss_blk];
-                dma_set_tensors[di] = ls.k_slab; dma_offsets[di] = (size_t) gslot * block_k_bytes; dma_sizes[di] = block_k_bytes; dma_data_offsets[di] = base_off; ++di;
-                dma_set_tensors[di] = ls.v_slab; dma_offsets[di] = (size_t) gslot * block_v_bytes; dma_sizes[di] = block_v_bytes; dma_data_offsets[di] = base_off + block_k_bytes; ++di;
-            }
-            for (size_t j = 0; j < n_dir; ++j) {
-                const size_t  t    = direct_toks[j];
-                const int64_t cell = idxs_ptr[t];
-                const int32_t b    = (int32_t) (cell >> 2);
-                const int32_t r    = (int32_t) (cell & 3);
-                const int32_t s    = bmeta[b].slot;
-                const int64_t slab_cell = ((int64_t) s << 2) + r;
-                const uint8_t * blk     = ls.ram_kv + (size_t) b * block_ram_bytes;
-                const size_t base_off   = off_dir + j * row_pair;
-
-                memcpy(stage + base_off,               blk + (size_t) r * k_row_bytes,                 k_row_bytes);
-                memcpy(stage + base_off + k_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
-
-                dma_set_tensors[di] = ls.k_slab; dma_offsets[di] = (size_t) slab_cell * k_row_bytes; dma_sizes[di] = k_row_bytes; dma_data_offsets[di] = base_off; ++di;
-                dma_set_tensors[di] = ls.v_slab; dma_offsets[di] = (size_t) slab_cell * v_row_bytes; dma_sizes[di] = v_row_bytes; dma_data_offsets[di] = base_off + k_row_bytes; ++di;
-            }
-            ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
         }
     } else if ((!ls.k_base || !ls.v_base) && write_missing.empty() &&
         (!ls.ram_hit_jobs.empty() || !ls.miss_blocks.empty() || n_tokens > 0)) {
@@ -1784,6 +1876,10 @@ void llama_qsa_cold_kv::step(
                 dst_ptr[i] = (last_s << 2) + r;
             }
         }
+    }
+
+    if (dma_in_flight) {
+        wait_dma_set_n();
     }
 
     // Pass 5 (Patch 0024): Launch non-blocking background cold-KV prefetch for the NEXT QSA layer

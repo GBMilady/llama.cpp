@@ -232,17 +232,35 @@ private:
     std::vector<int32_t>     async_slots;
     std::function<void(size_t, size_t, uint8_t *)> async_fn;
 
-    // Reusable batched PCIe DMA staging buffers for discrete GPUs (CUDA/ROCm/Vulkan; Patches 0026-0028)
-    uint8_t * ensure_dma_stage(ggml_tensor * slab_tensor, size_t need_bytes);
-    ggml_backend_buffer_t            dma_pinned_buf  = nullptr;
-    uint8_t *                        dma_pinned_ptr  = nullptr;
-    size_t                           dma_pinned_cap  = 0;
-    std::vector<uint8_t>             dma_stage_buf;
+    // Reusable double-buffered PCIe DMA staging + dedicated async DMA thread for discrete GPUs (Patches 0026-0034):
+    // Overlaps CPU DDR4 gather <-> PCIe H2D DMA (chunked pipeline) AND Pass 4 remap <-> final PCIe H2D DMA!
+    static constexpr size_t N_DMA_SLOTS = 2;
+    uint8_t * ensure_dma_stage(ggml_tensor * slab_tensor, size_t need_bytes, size_t slot = 0);
+    void      launch_dma_set_n(size_t slot, const uint8_t * stage_ptr, size_t m);
+    void      wait_dma_set_n();
+    ggml_backend_buffer_t            dma_pinned_buf[N_DMA_SLOTS] = { nullptr, nullptr };
+    uint8_t *                        dma_pinned_ptr[N_DMA_SLOTS] = { nullptr, nullptr };
+    size_t                           dma_pinned_cap[N_DMA_SLOTS] = { 0, 0 };
+    std::vector<uint8_t>             dma_stage_buf[N_DMA_SLOTS];
+    std::vector<ggml_tensor *>       dma_set_tensors_slot[N_DMA_SLOTS];
+    std::vector<size_t>              dma_offsets_slot[N_DMA_SLOTS];
+    std::vector<size_t>              dma_sizes_slot[N_DMA_SLOTS];
+    std::vector<size_t>              dma_data_offsets_slot[N_DMA_SLOTS];
     std::vector<ggml_tensor *>       dma_set_tensors;
     std::vector<const ggml_tensor *> dma_get_tensors;
     std::vector<size_t>              dma_offsets;
     std::vector<size_t>              dma_sizes;
     std::vector<size_t>              dma_data_offsets;
+
+    std::thread              dma_thread;
+    std::mutex               dma_mtx;
+    std::condition_variable  dma_cv;
+    std::condition_variable  dma_done_cv;
+    bool                     dma_stop = false;
+    bool                     dma_busy = false;
+    size_t                   dma_job_slot  = 0;
+    const uint8_t *          dma_job_stage = nullptr;
+    size_t                   dma_job_count = 0;
 
     // Telemetry
     bool     stats_enabled = false;

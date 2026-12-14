@@ -56,16 +56,18 @@ struct ggml_cuda_batch_copy_mapping {
     unsigned char * device = nullptr;
     bool owns_register = false;
 
-    ggml_cuda_batch_copy_mapping(void * host_in, size_t size) {
+    ggml_cuda_batch_copy_mapping(void * host_in, size_t size, bool need_device_ptr) {
         // Fast path: if caller already passed CUDA-pinned memory (e.g., ggml_backend_dev_host_buffer_type),
-        // map it directly with zero cudaHostRegister / cudaHostUnregister kernel page-table overhead!
+        // skip cudaHostRegister/Unregister AND skip cudaHostGetDevicePointer when HBM staging doesn't need UVA (Patch 0034)!
         cudaPointerAttributes attr{};
         if (cudaPointerGetAttributes(&attr, host_in) == cudaSuccess && attr.type == cudaMemoryTypeHost) {
             this->host = host_in;
             this->owns_register = false;
-            if (cudaHostGetDevicePointer((void **) &device, host_in, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                device = nullptr;
+            if (need_device_ptr) {
+                if (cudaHostGetDevicePointer((void **) &device, host_in, 0) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    device = nullptr;
+                }
             }
             return;
         }
@@ -80,10 +82,12 @@ struct ggml_cuda_batch_copy_mapping {
         }
         this->host = host_in;
         this->owns_register = true;
-        if (cudaHostGetDevicePointer((void **) &device, host_in, 0) != cudaSuccess) {
-            (void) cudaGetLastError();
-            device = nullptr;
-            return;
+        if (need_device_ptr) {
+            if (cudaHostGetDevicePointer((void **) &device, host_in, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                device = nullptr;
+                return;
+            }
         }
     }
 
@@ -182,11 +186,6 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
         return false;
     }
-    // Register and map the CPU span for direct kernel access.
-    ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
-    if (!mapping.host) {
-        return false;
-    }
     // Prefer 2-stage Hardware DMA Copy Engine (cudaMemcpyAsync @ ~25 GB/s PCIe Gen4) + HBM2e scatter (~1.5 TB/s)
     // over SM zero-copy PCIe reads (~2.4 GB/s) whenever the contiguous pinned span fits in the cached HBM2e staging buffer!
     const size_t span_bytes = end - begin;
@@ -198,6 +197,11 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
                                span_bytes > 0 && span_bytes <= max_stage_bytes &&
                                n_reads_small == n_reads && n_reads >= min_batch_reads &&
                                (!to_host || span_bytes == payload_bytes);
+    // Register/verify the CPU span (skipping cudaHostGetDevicePointer when HBM staging doesn't need UVA).
+    ggml_cuda_batch_copy_mapping mapping((void *) begin, span_bytes, /*need_device_ptr=*/!can_hbm_stage);
+    if (!mapping.host) {
+        return false;
+    }
 
     // Reads selected for the kernel; zero means all reads use individual cudaMemcpyAsync.
     size_t n_reads_kernel = (can_hbm_stage || (mapping.device && n_reads_small >= 128)) ? n_reads_small : 0;

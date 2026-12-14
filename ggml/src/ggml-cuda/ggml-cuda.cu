@@ -3283,18 +3283,18 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE");
-        return env != nullptr ? atoi(env) : 512;
+        return env != nullptr ? atoi(env) : 1024;
     }();
     return chunk_size;
 }
 
-// head-start first chunk size (Patch 0033): splits the leading N nodes of large CUDA graphs into a fast
-// ~30us launch chunk so the GPU starts executing immediately while subsequent chunks launch asynchronously
+// head-start first chunk size (Patches 0033-0034): splits the leading N nodes of large CUDA graphs into a fast
+// ~25us launch chunk so the GPU starts executing immediately while subsequent 1024-node chunks launch asynchronously
 // behind it (hiding 400-500us/split KVM/driver launch overhead on long-context QSA graphs). 0 disables.
 static int ggml_cuda_graph_head_chunk_size() {
     static const int head_chunk = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_HEAD_CHUNK");
-        return env != nullptr ? atoi(env) : 32;
+        return env != nullptr ? atoi(env) : 16;
     }();
     return head_chunk;
 }

@@ -282,12 +282,13 @@ static __global__ void top_k_radix_histogram_wide(
     const uint32_t pref  = state.prefix;
 
     const bool aligned4 = (((uintptr_t) (row_src + col_begin)) & 15) == 0;
-    int64_t col4_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
+    const int64_t col_len = max((int64_t) 0, col_end - col_begin);
+    int64_t col4_end = aligned4 ? (col_begin + (col_len & ~3LL)) : col_begin;
     if (aligned4) {
         const float4 * src4 = (const float4 *) (row_src + col_begin);
         const int64_t n4 = (col4_end - col_begin) >> 2;
         for (int64_t i4 = tid; i4 < n4; i4 += BLOCK_SIZE) {
-            const float4 v = src4[i4];
+            const float4 v = __ldg(&src4[i4]);
             const uint32_t k0 = top_k_float_to_ordered(v.x);
             const uint32_t k1 = top_k_float_to_ordered(v.y);
             const uint32_t k2 = top_k_float_to_ordered(v.z);
@@ -425,9 +426,12 @@ static __global__ void top_k_radix_gather_wide(
     const int64_t warp_begin = (int64_t) row_block * block_cols + warp * warp_cols;
     const int64_t warp_end   = min(warp_begin + warp_cols, (int64_t) ncols);
 
+    const int * block_ties = block_histograms + (size_t) row * blocks_per_row * TOP_K_WIDE_STRIDE + (threshold & LAST_MASK);
+    const bool  block_has_ties = (block_ties[row_block * TOP_K_WIDE_STRIDE] > 0);
+
     int nties = 0;
-    // Vectorized float4 scan + warp-aggregated atomicAdd (Patch 0033):
-    // 4x fewer HBM2e load instructions and 1 global atomic per warp instead of up to 32 contending atomics.
+    // Vectorized float4 scan + warp-aggregated atomicAdd + zero-tie fast path (Patches 0033-0034):
+    // 4x fewer HBM2e load instructions, 1-instruction popc fast path when <=1 hit/lane, and zero tie overhead on tie-free blocks.
     const bool aligned4 = (((uintptr_t) (row_src + warp_begin)) & 15) == 0;
     const int64_t warp_len  = max((int64_t) 0, warp_end - warp_begin);
     const int64_t warp4_end = aligned4 ? (warp_begin + (warp_len & ~3LL)) : warp_begin;
@@ -441,7 +445,7 @@ static __global__ void top_k_radix_gather_wide(
             const bool valid = i4 < n4;
             uint32_t k0 = 0, k1 = 0, k2 = 0, k3 = 0;
             if (valid) {
-                const float4 v = src4[i4];
+                const float4 v = __ldg(&src4[i4]);
                 k0 = top_k_float_to_ordered(v.x);
                 k1 = top_k_float_to_ordered(v.y);
                 k2 = top_k_float_to_ordered(v.z);
@@ -454,27 +458,39 @@ static __global__ void top_k_radix_gather_wide(
             const int  gt_cnt = (int) g0 + (int) g1 + (int) g2 + (int) g3;
             const ggml_cuda_thread_mask_t any_gt = ggml_cuda_ballot(gt_cnt > 0);
             if (any_gt != 0) {
-                int w_incl = gt_cnt;
-#pragma unroll
-                for (int offset = 1; offset < warp_size; offset <<= 1) {
-                    const int prev = __shfl_up_sync(0xFFFFFFFFu, w_incl, offset, warp_size);
-                    if (lane >= offset) {
-                        w_incl += prev;
+                const ggml_cuda_thread_mask_t multi_gt = ggml_cuda_ballot(gt_cnt > 1);
+                int dst_pos = 0;
+                if (multi_gt == 0) {
+                    const int wcnt = ggml_cuda_popc(any_gt);
+                    int base_pos = 0;
+                    if (lane == 0) {
+                        base_pos = atomicAdd(&state->greater_count, wcnt);
                     }
+                    base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, 0, warp_size);
+                    dst_pos = base_pos + ggml_cuda_popc(any_gt & lane_lt_mask);
+                } else {
+                    int w_incl = gt_cnt;
+#pragma unroll
+                    for (int offset = 1; offset < warp_size; offset <<= 1) {
+                        const int prev = __shfl_up_sync(0xFFFFFFFFu, w_incl, offset, warp_size);
+                        if (lane >= offset) {
+                            w_incl += prev;
+                        }
+                    }
+                    int base_pos = 0;
+                    if (lane == warp_size - 1) {
+                        base_pos = atomicAdd(&state->greater_count, w_incl);
+                    }
+                    base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, warp_size - 1, warp_size);
+                    dst_pos = base_pos + (w_incl - gt_cnt);
                 }
-                int base_pos = 0;
-                if (lane == warp_size - 1) {
-                    base_pos = atomicAdd(&state->greater_count, w_incl);
-                }
-                base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, warp_size - 1, warp_size);
-                int dst_pos = base_pos + (w_incl - gt_cnt);
                 const int col_base = (int) (warp_begin + (i4 << 2));
                 if (g0) { row_dst[dst_pos++] = col_base + 0; }
                 if (g1) { row_dst[dst_pos++] = col_base + 1; }
                 if (g2) { row_dst[dst_pos++] = col_base + 2; }
                 if (g3) { row_dst[dst_pos++] = col_base + 3; }
             }
-            if (valid) {
+            if (block_has_ties && valid) {
                 nties += (int) (k0 == threshold) + (int) (k1 == threshold) +
                          (int) (k2 == threshold) + (int) (k3 == threshold);
             }
@@ -498,18 +514,21 @@ static __global__ void top_k_radix_gather_wide(
                 row_dst[base_pos + off] = (int) col;
             }
         }
-        if (valid && key == threshold) {
+        if (block_has_ties && valid && key == threshold) {
             nties++;
         }
     }
 
-    const int * block_ties = block_histograms + (size_t) row * blocks_per_row * TOP_K_WIDE_STRIDE + (threshold & LAST_MASK);
+    if (!block_has_ties) {
+        return;
+    }
+
     int pos = 0;
     for (int b = lane; b < row_block; b += warp_size) {
         pos += block_ties[b * TOP_K_WIDE_STRIDE];
     }
     pos = warp_reduce_sum<warp_size>(pos);
-    if (pos >= rank || block_ties[row_block * TOP_K_WIDE_STRIDE] == 0) {
+    if (pos >= rank) {
         return;
     }
 

@@ -963,19 +963,30 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
                 }
                 float * dst_base = (float *) ((char *) dst + ib*nb1 + i_stream*nb3);
                 if (M_bounds != nullptr) {
-                    if (kv_pos < n_kv) {
-                        dst_base[kv_pos] = (kv_pos >= bnd.x && kv_pos < bnd.y) ? s0 : -INFINITY;
-                    }
-                    if (kv_pos + 1 < n_kv) {
-                        dst_base[kv_pos + 1] = (kv_pos + 1 >= bnd.x && kv_pos + 1 < bnd.y) ? s1 : -INFINITY;
+                    if (kv_pos + 1 < n_kv && (((uintptr_t) (dst_base + kv_pos)) & 7) == 0) {
+                        const float v0 = (kv_pos     >= bnd.x && kv_pos     < bnd.y) ? s0 : -INFINITY;
+                        const float v1 = (kv_pos + 1 >= bnd.x && kv_pos + 1 < bnd.y) ? s1 : -INFINITY;
+                        *(float2 *) (dst_base + kv_pos) = make_float2(v0, v1);
+                    } else {
+                        if (kv_pos < n_kv) {
+                            dst_base[kv_pos] = (kv_pos >= bnd.x && kv_pos < bnd.y) ? s0 : -INFINITY;
+                        }
+                        if (kv_pos + 1 < n_kv) {
+                            dst_base[kv_pos + 1] = (kv_pos + 1 >= bnd.x && kv_pos + 1 < bnd.y) ? s1 : -INFINITY;
+                        }
                     }
                 } else {
                     const half * m_base = (const half *) ((const char *) M + ib*nbm1 + (i_stream%nem3)*nbm3);
-                    if (kv_pos < n_kv) {
-                        dst_base[kv_pos] = s0 + __half2float(m_base[kv_pos]);
-                    }
-                    if (kv_pos + 1 < n_kv) {
-                        dst_base[kv_pos + 1] = s1 + __half2float(m_base[kv_pos + 1]);
+                    if (kv_pos + 1 < n_kv && (((uintptr_t) (dst_base + kv_pos)) & 7) == 0 && (((uintptr_t) (m_base + kv_pos)) & 3) == 0) {
+                        const float2 mf = __half22float2(*(const half2 *) (m_base + kv_pos));
+                        *(float2 *) (dst_base + kv_pos) = make_float2(s0 + mf.x, s1 + mf.y);
+                    } else {
+                        if (kv_pos < n_kv) {
+                            dst_base[kv_pos] = s0 + __half2float(m_base[kv_pos]);
+                        }
+                        if (kv_pos + 1 < n_kv) {
+                            dst_base[kv_pos + 1] = s1 + __half2float(m_base[kv_pos + 1]);
+                        }
                     }
                 }
             };

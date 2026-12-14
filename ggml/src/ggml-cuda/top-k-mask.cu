@@ -397,9 +397,9 @@ static __global__ void top_k_rows_grouped_kernel(
     }
 }
 
-// O(M log^2 M) shared-memory sort+dedup grouped kernel for sparse long-context (M = n_group*n_top <= 4096 << n_pick):
-// avoids allocating and linearly scanning O(n_pick) rows_of on 1 SM (100x-300x faster at 2M-6M context),
-// producing bit-for-bit identical pick-ordered output and masks.
+// O(M log^2 M) shared-memory sort+dedup grouped kernel for sparse long-context (M = n_group*n_top <= 8192 << n_pick):
+// packs (pick << 5 | row_idx) in 32-bit uint32_t (32 KiB smem for 8192 picks -> covers n_group=16, n_top=512 prefill!),
+// avoiding O(n_pick) rows_of global allocation & linear scan while producing bit-for-bit identical output (Patch 0032).
 template <typename T, int block_size>
 static __global__ void top_k_rows_grouped_smem_kernel(
         const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra, T * dst,
@@ -430,19 +430,19 @@ static __global__ void top_k_rows_grouped_smem_kernel(
 
     ggml_cuda_pdl_sync();
 
-    __shared__ uint64_t items[4096];
-    constexpr uint64_t SENTINEL = 0xFFFFFFFF00000000ULL;
+    __shared__ uint32_t items[8192];
+    constexpr uint32_t SENTINEL = 0xFFFFFFFFu;
 
     const int64_t n_total = (int64_t) n_group * n_top;
     for (int k = threadIdx.x; k < n_pad; k += block_size) {
-        uint64_t val = SENTINEL;
+        uint32_t val = SENTINEL;
         if (k < n_total) {
             const int     j  = k / (int) n_top;
             const int64_t i1 = g*n_group + j;
             if (i1 < ne1) {
                 const int32_t p = top_k[(k % n_top)*sk0 + i1*sk1 + i2*sk2 + i3*sk3];
                 if (p >= 0 && p < n_pick && (!score || (score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY))) {
-                    val = ((uint64_t) (uint32_t) p << 32) | (1ULL << j);
+                    val = ((uint32_t) p << 5) | (uint32_t) j;
                 }
             }
         }
@@ -450,7 +450,7 @@ static __global__ void top_k_rows_grouped_smem_kernel(
     }
     __syncthreads();
 
-    // In-CTA bitonic sort ascending by (pick << 32 | row_bit)
+    // In-CTA bitonic sort ascending by (pick << 5 | row_idx)
     for (int k_sz = 2; k_sz <= n_pad; k_sz <<= 1) {
         for (int j_sz = k_sz >> 1; j_sz > 0; j_sz >>= 1) {
             for (int idx = threadIdx.x; idx < (n_pad >> 1); idx += block_size) {
@@ -458,8 +458,8 @@ static __global__ void top_k_rows_grouped_smem_kernel(
                 const int i   = ((idx - lo) << 1) | lo;
                 const int ixj = i | j_sz;
                 const bool asc = ((i & k_sz) == 0);
-                const uint64_t a = items[i];
-                const uint64_t b = items[ixj];
+                const uint32_t a = items[i];
+                const uint32_t b = items[ixj];
                 if ((a > b) == asc) {
                     items[i]   = b;
                     items[ixj] = a;
@@ -479,16 +479,18 @@ static __global__ void top_k_rows_grouped_smem_kernel(
     for (int i0 = 0; i0 < n_pad; i0 += block_size) {
         const int i = i0 + threadIdx.x;
         bool is_head = false;
-        uint32_t p_u = 0xFFFFFFFFu;
+        uint32_t p_u = 0x07FFFFFFu;
         uint32_t rows = 0;
         if (i < n_pad) {
-            const uint64_t v = items[i];
-            p_u = (uint32_t) (v >> 32);
-            if (p_u != 0xFFFFFFFFu && (i == 0 || (uint32_t) (items[i - 1] >> 32) != p_u)) {
-                is_head = true;
-                rows = (uint32_t) v;
-                for (int m = i + 1; m < n_pad && (uint32_t) (items[m] >> 32) == p_u; ++m) {
-                    rows |= (uint32_t) items[m];
+            const uint32_t v = items[i];
+            if (v != SENTINEL) {
+                p_u = v >> 5;
+                if (i == 0 || (items[i - 1] == SENTINEL) || (items[i - 1] >> 5) != p_u) {
+                    is_head = true;
+                    rows = 1u << (v & 31u);
+                    for (int m = i + 1; m < n_pad && items[m] != SENTINEL && (items[m] >> 5) == p_u; ++m) {
+                        rows |= 1u << (items[m] & 31u);
+                    }
                 }
             }
         }
@@ -557,7 +559,7 @@ static void top_k_rows_grouped_cuda(ggml_backend_cuda_context & ctx, ggml_tensor
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     const int64_t n_total_picks = (int64_t) n_group * top_k->ne[0];
-    if (n_total_picks > 0 && n_total_picks <= 4096 && n_pick > 4 * n_total_picks) {
+    if (n_total_picks > 0 && n_total_picks <= 8192 && n_group <= 32 && n_pick < (1LL << 27) && n_pick > 4 * n_total_picks) {
         int n_pad = 1;
         while (n_pad < (int) n_total_picks) {
             n_pad <<= 1;

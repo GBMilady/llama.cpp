@@ -1199,14 +1199,19 @@ void llama_qsa_cold_kv::step(
     std::vector<int32_t> read_missing;
     read_missing.reserve(512);
     uint64_t step_hits = 0;
+    int32_t prev_b = -1;
 
     for (int64_t i = 0; i < n_sel; ++i) {
         const int32_t cell = sel_ptr[i];
         if (cell < 0) {
             continue;
         }
-        GGML_ASSERT(cell < (int32_t) kv_size);
         const int32_t b = cell / (int32_t) BLOCK_CELLS;
+        if (b == prev_b) {
+            continue;
+        }
+        prev_b = b;
+        GGML_ASSERT(cell < (int32_t) kv_size);
         if (ls.block_seen_gen[b] == cur_seen) {
             continue;
         }
@@ -1320,9 +1325,22 @@ void llama_qsa_cold_kv::step(
         }
     };
 
+    // Track write_missing blocks that already have valid cold data (partial block append) vs brand-new blocks
+    std::vector<int32_t> write_new_blocks;
+    std::vector<int32_t> write_new_slots;
+    if (fds.empty() && !write_missing.empty()) {
+        write_new_blocks.reserve(write_missing.size());
+        write_new_slots.reserve(write_missing.size());
+    }
+
     // Allocate slots for new write blocks (read-before-modify only if block was previously flushed cold)
     for (int32_t b : write_missing) {
+        const bool had_cold = (ls.cold_valid[b] != 0);
         alloc_slot(b, /*need_cold_read=*/true, /*is_read_miss=*/false);
+        if (fds.empty() && !had_cold) {
+            write_new_blocks.push_back(b);
+            write_new_slots.push_back(ls.block_to_slot[b]);
+        }
     }
     // Allocate slots for missed read blocks (fetched from Tier B RAM or Tier C NVMe)
     for (int32_t b : read_missing) {
@@ -1332,7 +1350,169 @@ void llama_qsa_cold_kv::step(
     // Pass 2 + Pass 3: Execute Tier C flushes FIRST, then cold fetches + new (k_cur, v_cur) writes
     io_flush_batch(ikv, ls.flush_jobs);
 
-    if ((!ls.k_base || !ls.v_base) && write_missing.empty() &&
+    if (fds.empty()) {
+        // Host-RAM Write-Through Fast Path (Patch 0032):
+        // 1) Quantize new (k_cur, v_cur) directly into ls.ram_kv in parallel (8 threads for prefill!)
+        //    and mark ls.cold_valid[b] = 1, ls.slab_dirty[s] = 0 -> ZERO D2H eviction flushes FOREVER!
+        // 2) Because ls.ram_kv is now 100% coherent with every new token, any block in ls.miss_blocks
+        //    or write_new_blocks is uploaded as ONE clean whole block (4x fewer descriptors on prefill!),
+        //    and any already-resident partial write is uploaded as a single row — all merged into ONE
+        //    ggml_backend_tensor_set_n call on discrete GPUs (or direct memcpy on Metal Unified Memory)!
+        const size_t n_tok = (size_t) n_tokens;
+        if (n_tok > 0) {
+            auto quant_one = [&](size_t t) {
+                const int64_t cell = idxs_ptr[t];
+                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
+                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
+                uint8_t * blk      = ls.ram_kv + (size_t) b * block_ram_bytes;
+                const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + t * k_cur->nb[2]);
+                const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + t * v_cur->nb[2]);
+                convert_f32_row(type_k, pk_f32, blk + (size_t) r * k_row_bytes,                 n_embd_k_gqa);
+                convert_f32_row(type_v, pv_f32, blk + block_k_bytes + (size_t) r * v_row_bytes, n_embd_v_gqa);
+            };
+            if (n_tok >= 32) {
+                const size_t n_chunks = (size_t) N_WORKERS;
+                const size_t chunk_sz = (n_tok + n_chunks - 1) / n_chunks;
+                run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                    const size_t i0 = c_idx * chunk_sz;
+                    const size_t i1 = std::min(n_tok, i0 + chunk_sz);
+                    for (size_t t = i0; t < i1; ++t) {
+                        quant_one(t);
+                    }
+                });
+            } else {
+                for (size_t t = 0; t < n_tok; ++t) {
+                    quant_one(t);
+                }
+            }
+            for (size_t t = 0; t < n_tok; ++t) {
+                const int32_t b = (int32_t) (idxs_ptr[t] / BLOCK_CELLS);
+                const int32_t s = ls.block_to_slot[b];
+                GGML_ASSERT(s >= 0);
+                ls.cold_valid[b] = 1;
+                ls.slab_dirty[s] = 0; // write-through complete: Host RAM is byte-identical to GPU slab!
+            }
+        }
+
+        // Collect all whole-block uploads (cold misses + newly allocated write blocks) and direct resident row writes
+        const size_t n_miss_blk = ls.miss_blocks.size();
+        const size_t n_wnew_blk = write_new_blocks.size();
+        const size_t n_blk_tot  = n_miss_blk + n_wnew_blk;
+
+        // Mark blocks already queued for whole-block upload using a fresh seen_gen so we never double-copy rows
+        const uint64_t up_seen = ++ls.seen_gen;
+        if (up_seen == 0) {
+            std::fill(ls.block_seen_gen.begin(), ls.block_seen_gen.end(), 0);
+            ls.seen_gen = 1;
+        }
+        for (int32_t b : ls.miss_blocks) {
+            ls.block_seen_gen[b] = up_seen;
+        }
+        for (int32_t b : write_new_blocks) {
+            ls.block_seen_gen[b] = up_seen;
+        }
+
+        std::vector<size_t> direct_toks;
+        if (n_tok > 0) {
+            direct_toks.reserve(n_tok);
+            for (size_t t = 0; t < n_tok; ++t) {
+                const int32_t b = (int32_t) (idxs_ptr[t] / BLOCK_CELLS);
+                if (ls.block_seen_gen[b] != up_seen) {
+                    direct_toks.push_back(t);
+                }
+            }
+        }
+        const size_t n_dir = direct_toks.size();
+
+        if (ls.k_base && ls.v_base) {
+            // Unified memory (Apple Silicon Metal): direct parallel memcpy from ls.ram_kv into slab
+            if (n_blk_tot > 0) {
+                run_parallel(n_blk_tot, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+                    const int32_t b = (i < n_miss_blk) ? ls.miss_blocks[i] : write_new_blocks[i - n_miss_blk];
+                    const int32_t s = (i < n_miss_blk) ? ls.miss_slots[i]  : write_new_slots[i - n_miss_blk];
+                    const uint8_t * src_kv = ls.ram_kv + (size_t) b * block_ram_bytes;
+                    memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
+                    memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
+                });
+            }
+            for (size_t t : direct_toks) {
+                const int64_t cell = idxs_ptr[t];
+                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
+                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
+                const int32_t s    = ls.block_to_slot[b];
+                const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+                const uint8_t * blk = ls.ram_kv + (size_t) b * block_ram_bytes;
+                memcpy(ls.k_base + (size_t) slab_cell * k_row_bytes, blk + (size_t) r * k_row_bytes,                 k_row_bytes);
+                memcpy(ls.v_base + (size_t) slab_cell * v_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
+            }
+        } else if (n_blk_tot > 0 || n_dir > 0) {
+            // Discrete GPU (CUDA/ROCm/Vulkan): pack all whole-block uploads + resident row writes into ONE pinned H2D call!
+            const size_t row_pair   = k_row_bytes + v_row_bytes;
+            const size_t off_dir    = n_blk_tot * block_ram_bytes;
+            const size_t need_bytes = off_dir + n_dir * row_pair;
+            uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes);
+
+            if (n_blk_tot > 0) {
+                const size_t n_chunks = (n_blk_tot < 64) ? 1 : (size_t) N_WORKERS;
+                const size_t chunk_sz = (n_blk_tot + n_chunks - 1) / n_chunks;
+                auto gather_chunk = [&](size_t c_idx) {
+                    const size_t i0 = c_idx * chunk_sz;
+                    const size_t i1 = std::min(n_blk_tot, i0 + chunk_sz);
+                    for (size_t i = i0; i < i1; ++i) {
+                        if (i + 4 < i1) {
+                            const size_t j = i + 4;
+                            const int32_t pb = (j < n_miss_blk) ? ls.miss_blocks[j] : write_new_blocks[j - n_miss_blk];
+                            const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
+                            __builtin_prefetch(pf, 0, 0);
+                            __builtin_prefetch(pf + 1024, 0, 0);
+                            __builtin_prefetch(pf + 2048, 0, 0);
+                            __builtin_prefetch(pf + 3072, 0, 0);
+                        }
+                        const int32_t b = (i < n_miss_blk) ? ls.miss_blocks[i] : write_new_blocks[i - n_miss_blk];
+                        memcpy(stage + i * block_ram_bytes, ls.ram_kv + (size_t) b * block_ram_bytes, block_ram_bytes);
+                    }
+                };
+                if (n_chunks == 1) {
+                    gather_chunk(0);
+                } else {
+                    run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                        gather_chunk(c_idx);
+                    });
+                }
+            }
+
+            const size_t m = 2 * (n_blk_tot + n_dir);
+            dma_set_tensors.resize(m);
+            dma_offsets.resize(m);
+            dma_sizes.resize(m);
+            dma_data_offsets.resize(m);
+
+            size_t di = 0;
+            for (size_t i = 0; i < n_blk_tot; ++i) {
+                const size_t  base_off = i * block_ram_bytes;
+                const int32_t gslot    = (i < n_miss_blk) ? ls.miss_slots[i] : write_new_slots[i - n_miss_blk];
+                dma_set_tensors[di] = ls.k_slab; dma_offsets[di] = (size_t) gslot * block_k_bytes; dma_sizes[di] = block_k_bytes; dma_data_offsets[di] = base_off; ++di;
+                dma_set_tensors[di] = ls.v_slab; dma_offsets[di] = (size_t) gslot * block_v_bytes; dma_sizes[di] = block_v_bytes; dma_data_offsets[di] = base_off + block_k_bytes; ++di;
+            }
+            for (size_t j = 0; j < n_dir; ++j) {
+                const size_t  t    = direct_toks[j];
+                const int64_t cell = idxs_ptr[t];
+                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
+                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
+                const int32_t s    = ls.block_to_slot[b];
+                const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+                const uint8_t * blk     = ls.ram_kv + (size_t) b * block_ram_bytes;
+                const size_t base_off   = off_dir + j * row_pair;
+
+                memcpy(stage + base_off,               blk + (size_t) r * k_row_bytes,                 k_row_bytes);
+                memcpy(stage + base_off + k_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
+
+                dma_set_tensors[di] = ls.k_slab; dma_offsets[di] = (size_t) slab_cell * k_row_bytes; dma_sizes[di] = k_row_bytes; dma_data_offsets[di] = base_off; ++di;
+                dma_set_tensors[di] = ls.v_slab; dma_offsets[di] = (size_t) slab_cell * v_row_bytes; dma_sizes[di] = v_row_bytes; dma_data_offsets[di] = base_off + k_row_bytes; ++di;
+            }
+            ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
+        }
+    } else if ((!ls.k_base || !ls.v_base) && write_missing.empty() &&
         (!ls.ram_hit_jobs.empty() || !ls.miss_blocks.empty() || n_tokens > 0)) {
         // Discrete GPU fast path (Patch 0030): merge Tier-B RAM hits + cold read-misses + new (k_cur, v_cur)
         // writes into ONE contiguous pinned staging buffer & ONE ggml_backend_tensor_set_n call per layer!
@@ -1528,16 +1708,46 @@ void llama_qsa_cold_kv::step(
     }
 
     // Pass 4: Remap sel_rows global cell IDs -> GPU slab cell IDs [0 .. slab_size - 1]
-    for (int64_t i = 0; i < n_sel; ++i) {
-        const int32_t cell = sel_ptr[i];
-        if (cell < 0) {
-            dst_ptr[i] = -1;
-        } else {
-            const int32_t b = cell / (int32_t) BLOCK_CELLS;
-            const int32_t r = cell % (int32_t) BLOCK_CELLS;
-            const int32_t s = ls.block_to_slot[b];
-            GGML_ASSERT(s >= 0);
-            dst_ptr[i] = s * (int32_t) BLOCK_CELLS + r;
+    if (n_sel >= 16384) {
+        const size_t n_chunks = (size_t) N_WORKERS;
+        const size_t chunk_sz = ((size_t) n_sel + n_chunks - 1) / n_chunks;
+        run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+            const int64_t i0 = (int64_t) (c_idx * chunk_sz);
+            const int64_t i1 = std::min<int64_t>(n_sel, i0 + (int64_t) chunk_sz);
+            int32_t last_b = -1;
+            int32_t last_s = -1;
+            for (int64_t i = i0; i < i1; ++i) {
+                const int32_t cell = sel_ptr[i];
+                if (cell < 0) {
+                    dst_ptr[i] = -1;
+                } else {
+                    const int32_t b = cell / (int32_t) BLOCK_CELLS;
+                    const int32_t r = cell % (int32_t) BLOCK_CELLS;
+                    if (b != last_b) {
+                        last_b = b;
+                        last_s = ls.block_to_slot[b];
+                    }
+                    dst_ptr[i] = last_s * (int32_t) BLOCK_CELLS + r;
+                }
+            }
+        });
+    } else {
+        int32_t last_b = -1;
+        int32_t last_s = -1;
+        for (int64_t i = 0; i < n_sel; ++i) {
+            const int32_t cell = sel_ptr[i];
+            if (cell < 0) {
+                dst_ptr[i] = -1;
+            } else {
+                const int32_t b = cell / (int32_t) BLOCK_CELLS;
+                const int32_t r = cell % (int32_t) BLOCK_CELLS;
+                if (b != last_b) {
+                    last_b = b;
+                    last_s = ls.block_to_slot[b];
+                    GGML_ASSERT(last_s >= 0);
+                }
+                dst_ptr[i] = last_s * (int32_t) BLOCK_CELLS + r;
+            }
         }
     }
 

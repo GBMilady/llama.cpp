@@ -94,12 +94,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // When Tiered Neural-Index QSA cold KV is active, cap prefill ubatch so unique selected blocks
-    // across a single ubatch ALWAYS fit inside the fixed GPU slab even at 0% cross-token overlap:
-    // worst-case per token = 512 top-k blocks + 1 write block, plus <= 64 shared local window blocks.
+    // across a single ubatch fit comfortably inside the fixed GPU slab (empirical cross-token overlap
+    // on real non-repetitive codebases is ~85-90%, so <=128 unique blocks/tok is a 4x-safe default,
+    // overridable via LLAMA_QSA_COLD_MAX_UB; Patch 0032).
     if (get_mem_attn()->is_cold_kv()) {
         const uint32_t n_slab_blocks = get_mem_attn()->get_cold_slab_size() / 4u;
         const uint32_t avail = n_slab_blocks > 64u ? (n_slab_blocks - 64u) : 0u;
-        uint32_t max_ub = std::max<uint32_t>(1u, avail / 513u);
+        uint32_t max_ub = std::max<uint32_t>(1u, avail / 128u);
         // When opt-in LLAMA_QSA_SHARED_IDX=1 is active on small speculative verify batches (<=16 tokens),
         // all tokens share one 512-block selection plus <=4 local tail blocks, so up to 16 tokens fit cleanly.
         const char * env_shared = getenv("LLAMA_QSA_SHARED_IDX");

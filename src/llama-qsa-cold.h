@@ -38,6 +38,8 @@ public:
     static uint32_t env_slab_cells();
     // Parse LLAMA_QSA_COLD_DIR env var (empty => Tier B Host RAM, non-empty => Tier C F_NOCACHE NVMe)
     static std::string env_cold_dir();
+    // Parse LLAMA_QSA_COLD_RAM_MB env var (>0 enables bounded Tier B Host RAM LRU cache between GPU slab & Tier C NVMe)
+    static uint32_t env_ram_mb();
 
     llama_qsa_cold_kv(
             uint32_t    n_layers,
@@ -119,8 +121,21 @@ private:
         std::vector<int32_t>  miss_slots;
         std::vector<int32_t>  hit_blocks;
         std::vector<std::pair<int32_t, int32_t>> flush_jobs; // (old_block, slot)
+        std::vector<std::pair<int32_t, int32_t>> ram_hit_jobs; // (ram_slot, gpu_slot)
 
-        // Tier B (RAM) backing per layer (when fd < 0)
+        // Tier B bounded Host RAM LRU cache (when fds non-empty && n_ram_blocks > 0; Patch 0025)
+        uint8_t *             ram_lru_buf = nullptr;
+        size_t                ram_lru_bytes = 0;
+        std::vector<int32_t>  ram_block_to_slot; // [n_cold_blocks], -1 if not in Tier B
+        std::vector<int32_t>  ram_slot_to_block; // [n_ram_blocks], -1 if free
+        std::vector<uint8_t>  ram_dirty;         // [n_ram_blocks], 1 if newer than Tier C NVMe
+        std::vector<uint64_t> ram_slot_pin_gen;  // [n_ram_blocks]
+        std::vector<int32_t>  ram_prev;          // [n_ram_blocks]
+        std::vector<int32_t>  ram_next;          // [n_ram_blocks]
+        int32_t               ram_lru_head = -1;
+        int32_t               ram_lru_tail = -1;
+
+        // Tier B (RAM) full-context backing per layer (when fds empty)
         uint8_t * ram_k = nullptr;
         uint8_t * ram_v = nullptr;
         size_t    ram_k_bytes = 0;
@@ -128,6 +143,8 @@ private:
 
         void lru_touch(int32_t s);
         int32_t lru_pick_victim(uint64_t cur_pin_gen) const;
+        void ram_lru_touch(int32_t r);
+        int32_t ram_lru_pick_victim(uint64_t cur_pin_gen) const;
     };
 
     struct step_userdata {
@@ -141,6 +158,9 @@ private:
     void io_fetch_batch(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);
     void io_fetch_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
     void io_flush_one  (uint32_t ikv, int32_t block_id, int32_t slot, uint8_t * io_buf);
+    void io_flush_ram_one(uint32_t ikv, int32_t block_id, int32_t ram_slot);
+    void copy_ram_to_slab(uint32_t ikv, int32_t ram_slot, int32_t gpu_slot);
+    void copy_slab_to_ram(uint32_t ikv, int32_t gpu_slot, int32_t ram_slot);
 
     // Persistent 8-thread parallel I/O runner (sync + async background prefetch behind GDN layers)
     void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
@@ -152,6 +172,7 @@ private:
     uint32_t  slab_size    = 0;
     uint32_t  n_cold_blocks = 0;
     uint32_t  n_slab_blocks = 0;
+    uint32_t  n_ram_blocks  = 0; // bounded Tier B Host RAM LRU slots/layer (0 if disabled)
     uint32_t  n_embd_k_gqa = 0;
     uint32_t  n_embd_v_gqa = 0;
     ggml_type type_k       = GGML_TYPE_F16;
@@ -161,6 +182,7 @@ private:
     size_t v_row_bytes       = 0;
     size_t block_k_bytes     = 0;
     size_t block_v_bytes     = 0;
+    size_t block_ram_bytes   = 0;
     size_t block_disk_stride = 0;
 
     // Sharded F_NOCACHE files (each an independent unlinked APFS/ext4 vnode) to eliminate
@@ -200,6 +222,7 @@ private:
     bool     stats_enabled = false;
     uint64_t stat_steps    = 0;
     uint64_t stat_hits     = 0;
+    uint64_t stat_ram_hits = 0;
     uint64_t stat_misses   = 0;
     uint64_t stat_flushes  = 0;
     uint64_t stat_prefetch_issued  = 0;

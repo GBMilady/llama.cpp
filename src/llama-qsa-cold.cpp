@@ -37,6 +37,15 @@ std::string llama_qsa_cold_kv::env_cold_dir() {
     return (env && env[0] != '\0') ? std::string(env) : std::string();
 }
 
+uint32_t llama_qsa_cold_kv::env_ram_mb() {
+    const char * env = getenv("LLAMA_QSA_COLD_RAM_MB");
+    if (!env || env[0] == '\0') {
+        return 0;
+    }
+    const long v = std::strtol(env, nullptr, 10);
+    return v > 0 ? (uint32_t) std::min<long>(v, 65536) : 0u;
+}
+
 static void convert_f32_row(ggml_type dst_type, const float * src, void * dst, int64_t n) {
     if (dst_type == GGML_TYPE_F16) {
         ggml_fp32_to_fp16_row(src, (ggml_fp16_t *) dst, n);
@@ -82,6 +91,41 @@ int32_t llama_qsa_cold_kv::layer_state::lru_pick_victim(uint64_t cur_pin_gen) co
     return -1;
 }
 
+void llama_qsa_cold_kv::layer_state::ram_lru_touch(int32_t r) {
+    if (r == ram_lru_head) {
+        return;
+    }
+    const int32_t p = ram_prev[r];
+    const int32_t n = ram_next[r];
+    if (p >= 0) {
+        ram_next[p] = n;
+    }
+    if (n >= 0) {
+        ram_prev[n] = p;
+    } else {
+        ram_lru_tail = p;
+    }
+    ram_prev[r] = -1;
+    ram_next[r] = ram_lru_head;
+    if (ram_lru_head >= 0) {
+        ram_prev[ram_lru_head] = r;
+    } else {
+        ram_lru_tail = r;
+    }
+    ram_lru_head = r;
+}
+
+int32_t llama_qsa_cold_kv::layer_state::ram_lru_pick_victim(uint64_t cur_pin_gen) const {
+    int32_t r = ram_lru_tail;
+    while (r >= 0) {
+        if (ram_slot_pin_gen[r] != cur_pin_gen) {
+            return r;
+        }
+        r = ram_prev[r];
+    }
+    return -1;
+}
+
 llama_qsa_cold_kv::llama_qsa_cold_kv(
         uint32_t    n_layers,
         uint32_t    kv_size,
@@ -106,7 +150,16 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
     v_row_bytes       = ggml_row_size(type_v, n_embd_v_gqa);
     block_k_bytes     = BLOCK_CELLS * k_row_bytes;
     block_v_bytes     = BLOCK_CELLS * v_row_bytes;
-    block_disk_stride = GGML_PAD(block_k_bytes + block_v_bytes, 4096u);
+    block_ram_bytes   = block_k_bytes + block_v_bytes;
+#if defined(__APPLE__)
+    // Default 4 KiB alignment maximizes random F_NOCACHE decode IOPS (avoids 3-page straddle);
+    // compact exact packing (LLAMA_QSA_COLD_PACK=1, auto-enabled for >1M contexts) cuts disk 1.88x for Q8_0 (4352B vs 8192B)
+    const char * env_pack = getenv("LLAMA_QSA_COLD_PACK");
+    const bool use_pack = env_pack ? (atoi(env_pack) != 0) : (kv_size > 1048576u);
+    block_disk_stride = use_pack ? block_ram_bytes : GGML_PAD(block_ram_bytes, 4096u);
+#else
+    block_disk_stride = GGML_PAD(block_ram_bytes, 4096u);
+#endif
     GGML_ASSERT(block_disk_stride <= IO_BUF_BYTES);
 
     const char * env_stats = getenv("LLAMA_QSA_COLD_STATS");
@@ -212,11 +265,34 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
             fds[sh] = sfd;
         }
         const double total_gib = ((double) n_shards * (double) shard_bytes) / (1024.0 * 1024.0 * 1024.0);
-        LLAMA_LOG_INFO("%s: Tier C F_NOCACHE NVMe cold store initialized: %u layers, %u cold cells (%u blocks x %zu B = %.2f GiB across %u vnode shards), GPU slab = %u cells (%.2f MiB)\n",
+
+        // Optional bounded Tier B Host RAM LRU cache between GPU slab (Tier A) and 16-shard NVMe (Tier C) (Patch 0025)
+        const uint32_t ram_mb = env_ram_mb();
+        if (ram_mb > 0 && n_layers > 0) {
+            const size_t per_layer_budget = ((size_t) ram_mb * 1024ULL * 1024ULL) / (size_t) n_layers;
+            n_ram_blocks = (uint32_t) std::min<size_t>(n_cold_blocks, per_layer_budget / block_ram_bytes);
+            if (n_ram_blocks < 256u) {
+                n_ram_blocks = 0;
+            }
+        }
+        if (n_ram_blocks > 0) {
+            const size_t per_layer_bytes = (size_t) n_ram_blocks * block_ram_bytes;
+            for (uint32_t i = 0; i < n_layers; ++i) {
+                void * pr = mmap(nullptr, per_layer_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (pr == MAP_FAILED) {
+                    throw std::runtime_error("llama_qsa_cold_kv: mmap(Tier B RAM LRU) failed");
+                }
+                layers[i].ram_lru_buf   = (uint8_t *) pr;
+                layers[i].ram_lru_bytes = per_layer_bytes;
+            }
+        }
+        LLAMA_LOG_INFO("%s: Tier C F_NOCACHE NVMe cold store initialized: %u layers, %u cold cells (%u blocks x %zu B = %.2f GiB across %u vnode shards), Tier A GPU slab = %u cells (%.2f MiB), Tier B RAM LRU = %u cells (%.2f MiB)\n",
                 __func__, n_layers, kv_size, n_cold_blocks, block_disk_stride,
                 total_gib, n_shards,
                 slab_size,
-                (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
+                (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0),
+                n_ram_blocks * BLOCK_CELLS,
+                (double) n_layers * (double) n_ram_blocks * (double) block_ram_bytes / (1024.0 * 1024.0));
 #else
         throw std::runtime_error("llama_qsa_cold_kv: NVMe cold dir not supported on this OS");
 #endif
@@ -269,6 +345,22 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         ls.miss_slots.reserve(1024);
         ls.hit_blocks.reserve(1024);
         ls.flush_jobs.reserve(1024);
+        ls.ram_hit_jobs.reserve(1024);
+
+        if (n_ram_blocks > 0) {
+            ls.ram_block_to_slot.assign(n_cold_blocks, -1);
+            ls.ram_slot_to_block.assign(n_ram_blocks, -1);
+            ls.ram_dirty.assign(n_ram_blocks, 0);
+            ls.ram_slot_pin_gen.assign(n_ram_blocks, 0);
+            ls.ram_prev.resize(n_ram_blocks);
+            ls.ram_next.resize(n_ram_blocks);
+            for (uint32_t r = 0; r < n_ram_blocks; ++r) {
+                ls.ram_prev[r] = (int32_t) r - 1;
+                ls.ram_next[r] = (r + 1 < n_ram_blocks) ? (int32_t) (r + 1) : -1;
+            }
+            ls.ram_lru_head = 0;
+            ls.ram_lru_tail = (int32_t) n_ram_blocks - 1;
+        }
 
         userdatas[i] = { this, i };
     }
@@ -308,6 +400,10 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
             munmap(ls.ram_v, ls.ram_v_bytes);
             ls.ram_v = nullptr;
         }
+        if (ls.ram_lru_buf) {
+            munmap(ls.ram_lru_buf, ls.ram_lru_bytes);
+            ls.ram_lru_buf = nullptr;
+        }
 #else
         free(ls.ram_k);
         free(ls.ram_v);
@@ -343,6 +439,18 @@ void llama_qsa_cold_kv::clear() {
         ls.lru_head = 0;
         ls.lru_tail = (int32_t) n_slab_blocks - 1;
         ls.pin_gen  = 1;
+        if (n_ram_blocks > 0) {
+            std::fill(ls.ram_block_to_slot.begin(), ls.ram_block_to_slot.end(), -1);
+            std::fill(ls.ram_slot_to_block.begin(), ls.ram_slot_to_block.end(), -1);
+            std::fill(ls.ram_dirty.begin(), ls.ram_dirty.end(), 0);
+            std::fill(ls.ram_slot_pin_gen.begin(), ls.ram_slot_pin_gen.end(), 0);
+            for (uint32_t r = 0; r < n_ram_blocks; ++r) {
+                ls.ram_prev[r] = (int32_t) r - 1;
+                ls.ram_next[r] = (r + 1 < n_ram_blocks) ? (int32_t) (r + 1) : -1;
+            }
+            ls.ram_lru_head = 0;
+            ls.ram_lru_tail = (int32_t) n_ram_blocks - 1;
+        }
     }
 }
 
@@ -400,7 +508,8 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
             bool any_cold = false;
             for (uint32_t k = 0; k < cnt; ++k) {
                 const uint32_t b = first_b + k * n_shards;
-                if (ls.block_to_slot[b] < 0 && ls.cold_valid[b]) {
+                const bool in_ram = (n_ram_blocks > 0 && ls.ram_block_to_slot[b] >= 0);
+                if (ls.block_to_slot[b] < 0 && !in_ram && ls.cold_valid[b]) {
                     any_cold = true;
                     break;
                 }
@@ -427,6 +536,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
         const int32_t b = (int32_t) (c / BLOCK_CELLS);
         const uint32_t r = c % BLOCK_CELLS;
         const int32_t s = ls.block_to_slot[b];
+        const int32_t r_ram = (n_ram_blocks > 0) ? ls.ram_block_to_slot[b] : -1;
         uint8_t * out = dst + (size_t) (c - cell_from) * row_bytes;
         if (s >= 0) {
             const size_t off = ((size_t) s * BLOCK_CELLS + r) * row_bytes;
@@ -437,6 +547,10 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
                 if (ls.v_base) memcpy(out, ls.v_base + off, row_bytes);
                 else ggml_backend_tensor_get(ls.v_slab, out, off, row_bytes);
             }
+        } else if (r_ram >= 0) {
+            const uint8_t * blk = ls.ram_lru_buf + (size_t) r_ram * block_ram_bytes;
+            const uint8_t * src = blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes;
+            memcpy(out, src, row_bytes);
         } else if (ls.cold_valid[b]) {
             if (!fds.empty()) {
                 const uint32_t sh = (uint32_t) b % n_shards;
@@ -491,9 +605,43 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
         return;
     }
 
-    // Tier C sharded F_NOCACHE NVMe: parallel contiguous 4K-aligned bulk pread/pwrite across all active shards!
+    // Tier C sharded F_NOCACHE NVMe (with optional Tier B bounded RAM fast-path / pre-warming; Patch 0025)
     const uint32_t b0 = cell_from / BLOCK_CELLS;
     const uint32_t b1 = (cell_to + BLOCK_CELLS - 1) / BLOCK_CELLS;
+
+    // Fast path: if entire context fits in Tier B bounded Host RAM, write straight to Tier B (zero NVMe writes on state load!)
+    if (n_ram_blocks > 0 && n_cold_blocks <= n_ram_blocks) {
+        for (uint32_t b = b0; b < b1; ++b) {
+            int32_t r_slot = ls.ram_block_to_slot[b];
+            if (r_slot < 0) {
+                r_slot = (int32_t) b; // direct 1:1 mapping when entire context fits in Tier B!
+                const int32_t prev_b = ls.ram_slot_to_block[r_slot];
+                if (prev_b >= 0 && prev_b != (int32_t) b) {
+                    ls.ram_block_to_slot[prev_b] = -1;
+                }
+                ls.ram_slot_to_block[r_slot] = (int32_t) b;
+                ls.ram_block_to_slot[b]      = r_slot;
+                memset(ls.ram_lru_buf + (size_t) r_slot * block_ram_bytes, 0, block_ram_bytes);
+            }
+            uint8_t * blk = ls.ram_lru_buf + (size_t) r_slot * block_ram_bytes;
+            for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
+                const uint32_t c = b * BLOCK_CELLS + r;
+                if (c >= cell_from && c < cell_to) {
+                    memcpy(blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes,
+                           src + (size_t) (c - cell_from) * row_bytes, row_bytes);
+                }
+            }
+            ls.ram_dirty[r_slot] = 1;
+            const int32_t s = ls.block_to_slot[b];
+            if (s >= 0) {
+                ls.block_to_slot[b] = -1;
+                ls.slot_to_block[s] = -1;
+                ls.slab_dirty[s]    = 0;
+            }
+        }
+        return;
+    }
+
     std::vector<uint32_t> active_shards;
     active_shards.reserve(n_shards);
     for (uint32_t sh = 0; sh < n_shards; ++sh) {
@@ -553,6 +701,11 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
         free(bulk_buf);
     });
 
+    // Pre-warm Tier B bounded RAM on state load (head 2048 blocks = system/needle + most recent tail blocks)
+    const uint32_t head_keep = (n_ram_blocks > 2048u) ? 2048u : (n_ram_blocks / 2u);
+    const uint32_t tail_keep = (n_ram_blocks > head_keep) ? (n_ram_blocks - head_keep) : 0u;
+    const uint32_t tail_start = (n_cold_blocks > tail_keep) ? (n_cold_blocks - tail_keep) : head_keep;
+
     for (uint32_t b = b0; b < b1; ++b) {
         ls.cold_valid[b] = 1;
         const int32_t s = ls.block_to_slot[b];
@@ -560,6 +713,41 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
             ls.block_to_slot[b] = -1;
             ls.slot_to_block[s] = -1;
             ls.slab_dirty[s] = 0;
+        }
+        if (n_ram_blocks > 0) {
+            const bool want_warm = (b < head_keep) || (b >= tail_start);
+            int32_t r_slot = ls.ram_block_to_slot[b];
+            if (want_warm) {
+                if (r_slot < 0) {
+                    r_slot = (b < head_keep) ? (int32_t) b : (int32_t) (head_keep + (b - tail_start));
+                    if (r_slot >= 0 && (uint32_t) r_slot < n_ram_blocks) {
+                        const int32_t prev_b = ls.ram_slot_to_block[r_slot];
+                        if (prev_b >= 0 && prev_b != (int32_t) b) {
+                            ls.ram_block_to_slot[prev_b] = -1;
+                        }
+                        ls.ram_slot_to_block[r_slot] = (int32_t) b;
+                        ls.ram_block_to_slot[b]      = r_slot;
+                        memset(ls.ram_lru_buf + (size_t) r_slot * block_ram_bytes, 0, block_ram_bytes);
+                    } else {
+                        r_slot = -1;
+                    }
+                }
+                if (r_slot >= 0) {
+                    uint8_t * blk = ls.ram_lru_buf + (size_t) r_slot * block_ram_bytes;
+                    for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
+                        const uint32_t c = b * BLOCK_CELLS + r;
+                        if (c >= cell_from && c < cell_to) {
+                            memcpy(blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes,
+                                   src + (size_t) (c - cell_from) * row_bytes, row_bytes);
+                        }
+                    }
+                    ls.ram_dirty[r_slot] = 0; // already persisted to Tier C NVMe above
+                }
+            } else if (r_slot >= 0) {
+                ls.ram_block_to_slot[b]      = -1;
+                ls.ram_slot_to_block[r_slot] = -1;
+                ls.ram_dirty[r_slot]         = 0;
+            }
         }
     }
 }
@@ -691,6 +879,54 @@ void llama_qsa_cold_kv::io_fetch_one(uint32_t ikv, int32_t block_id, int32_t slo
     }
 }
 
+void llama_qsa_cold_kv::io_flush_ram_one(uint32_t ikv, int32_t block_id, int32_t ram_slot) {
+    auto & ls = layers[ikv];
+    const uint8_t * src = ls.ram_lru_buf + (size_t) ram_slot * block_ram_bytes;
+    const uint32_t sh = (uint32_t) block_id % n_shards;
+    const uint32_t local_b = (uint32_t) block_id / n_shards;
+    const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
+    if (block_disk_stride == block_ram_bytes) {
+        const ssize_t nw = pwrite(fds[sh], src, block_disk_stride, disk_off);
+        GGML_ASSERT(nw == (ssize_t) block_disk_stride);
+    } else {
+        uint8_t * io_buf = worker_io_bufs[0];
+        memcpy(io_buf, src, block_ram_bytes);
+        if (block_disk_stride > block_ram_bytes) {
+            memset(io_buf + block_ram_bytes, 0, block_disk_stride - block_ram_bytes);
+        }
+        const ssize_t nw = pwrite(fds[sh], io_buf, block_disk_stride, disk_off);
+        GGML_ASSERT(nw == (ssize_t) block_disk_stride);
+    }
+}
+
+void llama_qsa_cold_kv::copy_ram_to_slab(uint32_t ikv, int32_t ram_slot, int32_t gpu_slot) {
+    auto & ls = layers[ikv];
+    const uint8_t * src = ls.ram_lru_buf + (size_t) ram_slot * block_ram_bytes;
+    const size_t k_off = (size_t) gpu_slot * block_k_bytes;
+    const size_t v_off = (size_t) gpu_slot * block_v_bytes;
+    if (ls.k_base && ls.v_base) {
+        memcpy(ls.k_base + k_off, src,                 block_k_bytes);
+        memcpy(ls.v_base + v_off, src + block_k_bytes, block_v_bytes);
+    } else {
+        ggml_backend_tensor_set(ls.k_slab, src,                 k_off, block_k_bytes);
+        ggml_backend_tensor_set(ls.v_slab, src + block_k_bytes, v_off, block_v_bytes);
+    }
+}
+
+void llama_qsa_cold_kv::copy_slab_to_ram(uint32_t ikv, int32_t gpu_slot, int32_t ram_slot) {
+    auto & ls = layers[ikv];
+    uint8_t * dst = ls.ram_lru_buf + (size_t) ram_slot * block_ram_bytes;
+    const size_t k_off = (size_t) gpu_slot * block_k_bytes;
+    const size_t v_off = (size_t) gpu_slot * block_v_bytes;
+    if (ls.k_base && ls.v_base) {
+        memcpy(dst,                 ls.k_base + k_off, block_k_bytes);
+        memcpy(dst + block_k_bytes, ls.v_base + v_off, block_v_bytes);
+    } else {
+        ggml_backend_tensor_get(ls.k_slab, dst,                 k_off, block_k_bytes);
+        ggml_backend_tensor_get(ls.v_slab, dst + block_k_bytes, v_off, block_v_bytes);
+    }
+}
+
 void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs) {
     if (jobs.empty()) {
         return;
@@ -757,6 +993,7 @@ void llama_qsa_cold_kv::step(
     ls.miss_slots.clear();
     ls.hit_blocks.clear();
     ls.flush_jobs.clear();
+    ls.ram_hit_jobs.clear();
 
     // Pass 1: Identify & pin ALL blocks touched by new writes (k_idxs) and attention reads (sel_rows)
     // First pin all blocks that are ALREADY resident in the GPU slab so none can be evicted during this step!
@@ -810,8 +1047,28 @@ void llama_qsa_cold_kv::step(
         }
     }
 
+    // Pin any Tier B RAM slots that will be read in this step so victim promotion cannot overwrite them
+    if (n_ram_blocks > 0) {
+        for (int32_t b : write_missing) {
+            const int32_t r = ls.ram_block_to_slot[b];
+            if (r >= 0) {
+                ls.ram_slot_pin_gen[r] = cur_pin;
+                ls.ram_lru_touch(r);
+            }
+        }
+        for (int32_t b : read_missing) {
+            const int32_t r = ls.ram_block_to_slot[b];
+            if (r >= 0) {
+                ls.ram_slot_pin_gen[r] = cur_pin;
+                ls.ram_lru_touch(r);
+            }
+        }
+    }
+
+    uint64_t step_ram_hits = 0;
+
     // Helper to allocate a slab slot for block b (evicting an unpinned LRU victim if needed)
-    auto alloc_slot = [&](int32_t b, bool need_cold_read) {
+    auto alloc_slot = [&](int32_t b, bool need_cold_read, bool is_read_miss) {
         const int32_t s = ls.lru_pick_victim(cur_pin);
         if (s < 0) {
             LLAMA_LOG_ERROR("%s: GPU slab (%u cells / %u blocks) too small for unique blocks in this ubatch! Increase LLAMA_QSA_COLD_KV or reduce -ub.\n",
@@ -820,7 +1077,42 @@ void llama_qsa_cold_kv::step(
         }
         const int32_t old_b = ls.slot_to_block[s];
         if (old_b >= 0) {
-            if (ls.slab_dirty[s]) {
+            if (n_ram_blocks > 0) {
+                // Promote/absorb evicted Tier A GPU slab block into Tier B bounded Host RAM LRU cache
+                int32_t r = ls.ram_block_to_slot[old_b];
+                if (r >= 0) {
+                    if (ls.slab_dirty[s]) {
+                        copy_slab_to_ram(ikv, s, r);
+                        ls.ram_dirty[r] = 1;
+                        ls.slab_dirty[s] = 0;
+                    }
+                    ls.ram_lru_touch(r);
+                } else {
+                    r = ls.ram_lru_pick_victim(cur_pin);
+                    if (r >= 0) {
+                        const int32_t old_ram_b = ls.ram_slot_to_block[r];
+                        if (old_ram_b >= 0) {
+                            if (ls.ram_dirty[r]) {
+                                io_flush_ram_one(ikv, old_ram_b, r);
+                                ls.cold_valid[old_ram_b] = 1;
+                                ls.ram_dirty[r] = 0;
+                                ++stat_flushes;
+                            }
+                            ls.ram_block_to_slot[old_ram_b] = -1;
+                        }
+                        copy_slab_to_ram(ikv, s, r);
+                        ls.ram_slot_to_block[r]     = old_b;
+                        ls.ram_block_to_slot[old_b] = r;
+                        ls.ram_dirty[r]             = ls.slab_dirty[s];
+                        ls.slab_dirty[s]            = 0;
+                        ls.ram_lru_touch(r);
+                    } else if (ls.slab_dirty[s]) {
+                        ls.flush_jobs.emplace_back(old_b, s);
+                        ls.cold_valid[old_b] = 1;
+                        ls.slab_dirty[s] = 0;
+                    }
+                }
+            } else if (ls.slab_dirty[s]) {
                 ls.flush_jobs.emplace_back(old_b, s);
                 ls.cold_valid[old_b] = 1;
                 ls.slab_dirty[s] = 0;
@@ -832,23 +1124,39 @@ void llama_qsa_cold_kv::step(
         ls.slot_pin_gen[s]    = cur_pin;
         ls.slot_prefetched[s] = 0;
         ls.lru_touch(s);
-        if (need_cold_read && ls.cold_valid[b]) {
-            ls.miss_blocks.push_back(b);
-            ls.miss_slots.push_back(s);
+        if (need_cold_read) {
+            const int32_t r = (n_ram_blocks > 0) ? ls.ram_block_to_slot[b] : -1;
+            if (r >= 0) {
+                ls.ram_hit_jobs.emplace_back(r, s);
+                if (ls.ram_dirty[r]) {
+                    ls.slab_dirty[s] = 1;
+                }
+                if (is_read_miss) {
+                    ++step_ram_hits;
+                }
+            } else if (ls.cold_valid[b]) {
+                ls.miss_blocks.push_back(b);
+                ls.miss_slots.push_back(s);
+            }
         }
     };
 
     // Allocate slots for new write blocks (read-before-modify only if block was previously flushed cold)
     for (int32_t b : write_missing) {
-        alloc_slot(b, /*need_cold_read=*/true);
+        alloc_slot(b, /*need_cold_read=*/true, /*is_read_miss=*/false);
     }
-    // Allocate slots for missed read blocks (always fetched from cold store)
+    // Allocate slots for missed read blocks (fetched from Tier B RAM or Tier C NVMe)
     for (int32_t b : read_missing) {
-        alloc_slot(b, /*need_cold_read=*/true);
+        alloc_slot(b, /*need_cold_read=*/true, /*is_read_miss=*/true);
     }
 
-    // Pass 2: Execute batched cold flushes FIRST, then batched cold fetches (parallel across 6 P-cores)
+    // Pass 2: Execute Tier C flushes FIRST, then parallel Tier B RAM copies and Tier C NVMe fetches
     io_flush_batch(ikv, ls.flush_jobs);
+    if (!ls.ram_hit_jobs.empty()) {
+        run_parallel(ls.ram_hit_jobs.size(), [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+            copy_ram_to_slab(ikv, ls.ram_hit_jobs[i].first, ls.ram_hit_jobs[i].second);
+        });
+    }
     io_fetch_batch(ikv, ls.miss_blocks, ls.miss_slots);
 
     // Pass 3: Write new (k_cur, v_cur) tokens directly into their pinned GPU slab slots & mark dirty
@@ -919,7 +1227,8 @@ void llama_qsa_cold_kv::step(
                 if (async_blocks.size() >= prefetch_max) {
                     return false;
                 }
-                if (b < 0 || (uint32_t) b >= n_cold_blocks || !nls.cold_valid[b] || nls.block_to_slot[b] >= 0) {
+                if (b < 0 || (uint32_t) b >= n_cold_blocks || !nls.cold_valid[b] || nls.block_to_slot[b] >= 0 ||
+                    (n_ram_blocks > 0 && nls.ram_block_to_slot[b] >= 0)) {
                     return true;
                 }
                 // Advance from LRU tail to find a clean, unpinned victim (max 512 steps)
@@ -966,10 +1275,11 @@ void llama_qsa_cold_kv::step(
 
     if (stats_enabled) {
         const auto t1 = std::chrono::high_resolution_clock::now();
-        stat_steps   += 1;
-        stat_hits    += step_hits;
-        stat_misses  += read_missing.size();
-        stat_flushes += ls.flush_jobs.size();
+        stat_steps    += 1;
+        stat_hits     += step_hits;
+        stat_ram_hits += step_ram_hits;
+        stat_misses   += (read_missing.size() - step_ram_hits);
+        stat_flushes  += ls.flush_jobs.size();
         stat_us_total += std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
 }
@@ -1005,18 +1315,23 @@ void llama_qsa_cold_kv::log_stats() const {
     if (!stats_enabled || stat_steps == 0) {
         return;
     }
-    const uint64_t total_lookups = stat_hits + stat_misses;
-    const double hit_pct = total_lookups > 0 ? 100.0 * (double) stat_hits / (double) total_lookups : 100.0;
+    const uint64_t total_lookups = stat_hits + stat_ram_hits + stat_misses;
+    const double gpu_pct = total_lookups > 0 ? 100.0 * (double) stat_hits / (double) total_lookups : 100.0;
+    const double ram_pct = total_lookups > 0 ? 100.0 * (double) stat_ram_hits / (double) total_lookups : 0.0;
     const double pf_pct  = stat_prefetch_issued > 0 ? 100.0 * (double) stat_prefetch_hits / (double) stat_prefetch_issued : 0.0;
-    fprintf(stderr, "[qsa-cold] %s (slab=%u cells, shards=%u, pf_max=%u): steps=%llu, hits=%llu, misses=%llu (%.2f%% hit), flushes=%llu, pf=%llu/%llu (%.1f%% useful, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
-            !fds.empty() ? "F_NOCACHE NVMe" : "Host RAM",
+    fprintf(stderr, "[qsa-cold] %s (slab=%u, ram=%u blk/L, shards=%u, stride=%zuB, pf=%u): steps=%llu, gpu_hits=%llu (%.1f%%), ram_hits=%llu (%.1f%%), nvme=%llu, flushes=%llu, pf=%llu/%llu (%.1f%%, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
+            !fds.empty() ? "3-Tier GPU+RAM+NVMe" : "Host RAM",
             slab_size,
+            n_ram_blocks,
             !fds.empty() ? n_shards : 0u,
+            block_disk_stride,
             prefetch_max,
             (unsigned long long) stat_steps,
             (unsigned long long) stat_hits,
+            gpu_pct,
+            (unsigned long long) stat_ram_hits,
+            ram_pct,
             (unsigned long long) stat_misses,
-            hit_pct,
             (unsigned long long) stat_flushes,
             (unsigned long long) stat_prefetch_hits,
             (unsigned long long) stat_prefetch_issued,

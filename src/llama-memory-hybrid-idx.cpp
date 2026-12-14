@@ -963,7 +963,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const auto & lay = mem->kpool_layout_get();
 
     const uint32_t n_tokens = ubatch->n_tokens;
-    const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
+    const uint32_t n_pool   = (uint32_t) pool_idxs->ne[1];
+    const bool     fill_pcell = (pool_cells->ne[0] == (int64_t) n_pool);
     const uint32_t n_new    = st.n_new;
     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
     const uint32_t n_new_g  = st.n_new_g;
@@ -1158,13 +1159,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
         auto & fc = lay.fill_cache;
         uint32_t start_pi = 0;
-        if (fc.pcell_ptr == pcell && fc.pidx_ptr == pidx &&
+        if ((!fill_pcell || fc.pcell_ptr == pcell) && fc.pidx_ptr == pidx &&
             fc.n_pool == n_pool && fc.n_kv == n_kv &&
             fc.seq_id == s0 && fc.epoch == lay.epoch &&
             fc.n_pool_real > 0 && fc.n_pool_real <= n_pool_real) {
             const uint32_t last_c = fc.n_pool_real - 1;
-            if (pcell[0] == fc.canary_pcell_first &&
-                pcell[last_c] == fc.canary_pcell_last &&
+            if ((!fill_pcell || (pcell[0] == fc.canary_pcell_first && pcell[last_c] == fc.canary_pcell_last)) &&
                 pidx[0] == fc.canary_pidx_first &&
                 pidx[(size_t) last_c*kpool + kpool - 1] == fc.canary_pidx_last) {
                 start_pi = fc.n_pool_real;
@@ -1173,29 +1173,36 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
         for (uint32_t ip = start_pi; ip < n_pool_real; ++ip) {
             const uint32_t j   = sq.pools[ip];
-            const uint32_t rep = sq.cells[j + kpool - 1].second;
-            pcell[ip] = compact_idx ? (int32_t) (rep / kpool) : (int32_t) gcell(sq, rep);
+            if (fill_pcell) {
+                const uint32_t rep = sq.cells[j + kpool - 1].second;
+                pcell[ip] = compact_idx ? (int32_t) (rep / kpool) : (int32_t) gcell(sq, rep);
+            }
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
             }
         }
         for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-            pcell[ip] = dummy_pcell;
+            if (fill_pcell) {
+                pcell[ip] = dummy_pcell;
+            }
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = sentinel;
             }
         }
+        if (!fill_pcell && pool_cells->ne[0] > 0) {
+            pcell[0] = dummy_pcell;
+        }
 
         if (n_pool_real > 0) {
-            fc.pcell_ptr   = pcell;
+            fc.pcell_ptr   = fill_pcell ? pcell : nullptr;
             fc.pidx_ptr    = pidx;
             fc.n_pool      = n_pool;
             fc.n_pool_real = n_pool_real;
             fc.n_kv        = n_kv;
             fc.seq_id      = s0;
             fc.epoch       = lay.epoch;
-            fc.canary_pcell_first = pcell[0];
-            fc.canary_pcell_last  = pcell[n_pool_real - 1];
+            fc.canary_pcell_first = fill_pcell ? pcell[0] : 0;
+            fc.canary_pcell_last  = fill_pcell ? pcell[n_pool_real - 1] : 0;
             fc.canary_pidx_first  = pidx[0];
             fc.canary_pidx_last   = pidx[(size_t) (n_pool_real - 1)*kpool + kpool - 1];
         } else {
@@ -1214,11 +1221,13 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
             }
             for (size_t pi = 0; pi < sq.pools.size(); ++pi) {
                 const uint32_t j   = sq.pools[pi];
-                const uint32_t rep = sq.cells[j + kpool - 1].second;
                 const uint32_t ip  = n_pool_real++;
                 GGML_ASSERT(ip + 1 < n_pool);
 
-                pcell[ip] = compact_idx ? (int32_t) (rep / kpool) : (int32_t) gcell(sq, rep);
+                if (fill_pcell) {
+                    const uint32_t rep = sq.cells[j + kpool - 1].second;
+                    pcell[ip] = compact_idx ? (int32_t) (rep / kpool) : (int32_t) gcell(sq, rep);
+                }
                 for (uint32_t k = 0; k < kpool; ++k) {
                     pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
                 }
@@ -1229,10 +1238,15 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
         GGML_ASSERT(n_pool_real == st.n_pool_ub);
         for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-            pcell[ip] = dummy_pcell;
+            if (fill_pcell) {
+                pcell[ip] = dummy_pcell;
+            }
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = sentinel;
             }
+        }
+        if (!fill_pcell && pool_cells->ne[0] > 0) {
+            pcell[0] = dummy_pcell;
         }
     }
 

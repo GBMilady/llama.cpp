@@ -136,11 +136,10 @@ private:
         int32_t               ram_lru_head = -1;
         int32_t               ram_lru_tail = -1;
 
-        // Tier B (RAM) full-context backing per layer (when fds empty)
-        uint8_t * ram_k = nullptr;
-        uint8_t * ram_v = nullptr;
-        size_t    ram_k_bytes = 0;
-        size_t    ram_v_bytes = 0;
+        // Tier B (RAM) full-context backing per layer (when fds empty): contiguous interleaved K+V per block
+        // Halves CPU TLB misses & DRAM page opens during parallel gather (Patch 0030)
+        uint8_t * ram_kv = nullptr;
+        size_t    ram_kv_bytes = 0;
 
         void lru_touch(int32_t s);
         int32_t lru_pick_victim(uint64_t cur_pin_gen) const;
@@ -212,7 +211,10 @@ private:
     bool                     pool_stop = false;
 
     // Async GDN-overlapped cold KV prefetch state (Patch 0024)
-    uint32_t                 prefetch_max = 32; // LLAMA_QSA_COLD_PREFETCH (0 disables; novelty-only read_missing)
+    // Defaults to 32 on unified-memory GPUs (Apple Silicon) and 0 on discrete GPUs (CUDA/ROCm/Vulkan)
+    // unless LLAMA_QSA_COLD_PREFETCH is explicitly set (avoids per-block cudaStreamSynchronize storms).
+    uint32_t                 prefetch_max = 32;
+    bool                     prefetch_env_set = false;
     bool                     async_in_flight = false;
     uint32_t                 async_ikv = 0;
     std::vector<int32_t>     async_blocks;

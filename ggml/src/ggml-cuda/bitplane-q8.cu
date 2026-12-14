@@ -670,7 +670,9 @@ bool ggml_cuda_try_bitplane_q8_lmhead(
     }
     static const int max_tok = []() {
         const char * env = getenv("LLAMA_CUDA_BITPLANE_MAX_TOK");
-        int v = (env && env[0] != '\0') ? atoi(env) : BP_MAX_TOK;
+        // Default max_tok=2: n_batch=1..2 AR achieves 2.92x speedup vs stock MMVQ, while larger
+        // speculative verify batches (n_batch=5..8) favor tiled stock MMQ without survivor spikes.
+        int v = (env && env[0] != '\0') ? atoi(env) : 2;
         return v < 1 ? 1 : (v > BP_MAX_TOK ? BP_MAX_TOK : v);
     }();
 

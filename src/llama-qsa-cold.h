@@ -218,6 +218,14 @@ private:
     std::vector<int32_t>     async_slots;
     std::function<void(size_t, size_t, uint8_t *)> async_fn;
 
+    // Reusable batched PCIe DMA staging buffers for discrete GPUs (CUDA/ROCm/Vulkan; Patch 0026)
+    std::vector<uint8_t>             dma_stage_buf;
+    std::vector<ggml_tensor *>       dma_set_tensors;
+    std::vector<const ggml_tensor *> dma_get_tensors;
+    std::vector<size_t>              dma_offsets;
+    std::vector<size_t>              dma_sizes;
+    std::vector<size_t>              dma_data_offsets;
+
     // Telemetry
     bool     stats_enabled = false;
     uint64_t stat_steps    = 0;

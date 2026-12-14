@@ -224,6 +224,7 @@ public:
 
     // Tiered Neural-Index QSA cold KV (Patch 0021)
     bool is_cold_kv() const;
+    bool has_cold_slab() const { return cold_slab_size > 0; }
     uint32_t get_cold_slab_size() const { return cold_slab_size; }
     ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il) const;
 
@@ -474,6 +475,7 @@ public:
     ggml_tensor * cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il) const;
 
     bool is_cold_kv() const;
+    bool has_cold_slab() const { return kv->has_cold_slab(); }
     bool is_compact_idx() const;
     ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il) const;
 

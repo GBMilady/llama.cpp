@@ -799,12 +799,25 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
+        static const int env_group = []() -> int {
+            const char * env = getenv("LLAMA_QSA_SEL_GROUP");
+            return env ? atoi(env) : 0;
+        }();
+        if (env_group == 1 || env_group == 8) {
+            return (uint32_t) env_group;
+        }
+#if defined(__APPLE__)
         // On Metal fa_vec (which handles ne01 < 20 without 8-query MMA K/V sharing), n_group=8 inflates
         // each query's row list 8x (18,432 vs 2,304) without sharing K/V loads. Using n_group=1 gives
         // every token its own exact 2,304-row list: 8x smaller mask, 0 grouped-atomic scratch, and
         // 8x faster sparse prefill on Apple Silicon.
         GGML_UNUSED(ubatch);
         return 1;
+#else
+        // On CUDA/ROCm Tensor-Core FlashAttention, n_group=8 shares K/V loads across 8-query MMA tiles
+        // during prefill while keeping n_group=1 for decode and small speculative batches (<= 8 tokens).
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+#endif
     }
 
     // Opt-in amortized speculative QSA indexing (Patch 0024): LLAMA_QSA_SHARED_IDX=1
@@ -1194,6 +1207,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     } else {
         // the selection replaces the kq_mask: split it into the streams of the K view
         const int64_t n_stream = k->ne[3];
+        if (mctx_cur->has_cold_slab() && sel->ne[0] > k->ne[2]) {
+            // During resolve_fused_ops / common_fit_params probe (no_alloc or before fused_kv_rows is finalized),
+            // sel spans n_kv while cold_kv allocates only slab_size rows; trim the probe view cleanly.
+            sel = ggml_view_2d(ctx0, sel, k->ne[2], sel->ne[1], sel->nb[1], 0);
+        }
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
         sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
         cb(sel, "kq_mask_qsa", il);

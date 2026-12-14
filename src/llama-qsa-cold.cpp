@@ -56,37 +56,38 @@ static void convert_f32_row(ggml_type dst_type, const float * src, void * dst, i
     }
 }
 
-void llama_qsa_cold_kv::layer_state::lru_touch(int32_t s) {
+inline void llama_qsa_cold_kv::layer_state::lru_touch(int32_t s) {
     if (s == lru_head) {
         return;
     }
-    const int32_t p = prev[s];
-    const int32_t n = next[s];
+    auto & sm = slots[s];
+    const int32_t p = sm.prev;
+    const int32_t n = sm.next;
     if (p >= 0) {
-        next[p] = n;
+        slots[p].next = n;
     }
     if (n >= 0) {
-        prev[n] = p;
+        slots[n].prev = p;
     } else {
         lru_tail = p;
     }
-    prev[s] = -1;
-    next[s] = lru_head;
+    sm.prev = -1;
+    sm.next = lru_head;
     if (lru_head >= 0) {
-        prev[lru_head] = s;
+        slots[lru_head].prev = s;
     } else {
         lru_tail = s;
     }
     lru_head = s;
 }
 
-int32_t llama_qsa_cold_kv::layer_state::lru_pick_victim(uint64_t cur_pin_gen) const {
+inline int32_t llama_qsa_cold_kv::layer_state::lru_pick_victim(uint16_t cur_pin_gen) const {
     int32_t s = lru_tail;
     while (s >= 0) {
-        if (slot_pin_gen[s] != cur_pin_gen) {
+        if (slots[s].pin_gen != cur_pin_gen) {
             return s;
         }
-        s = prev[s];
+        s = slots[s].prev;
     }
     return -1;
 }
@@ -115,7 +116,7 @@ void llama_qsa_cold_kv::layer_state::ram_lru_touch(int32_t r) {
     ram_lru_head = r;
 }
 
-int32_t llama_qsa_cold_kv::layer_state::ram_lru_pick_victim(uint64_t cur_pin_gen) const {
+int32_t llama_qsa_cold_kv::layer_state::ram_lru_pick_victim(uint16_t cur_pin_gen) const {
     int32_t r = ram_lru_tail;
     while (r >= 0) {
         if (ram_slot_pin_gen[r] != cur_pin_gen) {
@@ -339,24 +340,23 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 
     for (uint32_t i = 0; i < n_layers; ++i) {
         auto & ls = layers[i];
-        ls.block_to_slot.assign(n_cold_blocks, -1);
-        ls.slot_to_block.assign(n_slab_blocks, -1);
-        ls.slab_dirty.assign(n_slab_blocks, 0);
-        ls.slot_prefetched.assign(n_slab_blocks, 0);
-        ls.cold_valid.assign(n_cold_blocks, 0);
-        ls.slot_pin_gen.assign(n_slab_blocks, 0);
-        ls.block_seen_gen.assign(n_cold_blocks, 0);
-        ls.prev.resize(n_slab_blocks);
-        ls.next.resize(n_slab_blocks);
+        ls.blocks.assign(n_cold_blocks, block_meta{});
+        ls.slots.resize(n_slab_blocks);
         for (uint32_t s = 0; s < n_slab_blocks; ++s) {
-            ls.prev[s] = (int32_t) s - 1;
-            ls.next[s] = (s + 1 < n_slab_blocks) ? (int32_t) (s + 1) : -1;
+            auto & sm = ls.slots[s];
+            sm.prev       = (int32_t) s - 1;
+            sm.next       = (s + 1 < n_slab_blocks) ? (int32_t) (s + 1) : -1;
+            sm.block      = -1;
+            sm.pin_gen    = 0;
+            sm.dirty      = 0;
+            sm.prefetched = 0;
         }
         ls.lru_head = 0;
         ls.lru_tail = (int32_t) n_slab_blocks - 1;
+        ls.pin_gen  = 1;
+        ls.seen_gen = 1;
         ls.miss_blocks.reserve(1024);
         ls.miss_slots.reserve(1024);
-        ls.hit_blocks.reserve(1024);
         ls.flush_jobs.reserve(1024);
         ls.ram_hit_jobs.reserve(1024);
 
@@ -457,19 +457,20 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
 void llama_qsa_cold_kv::clear() {
     wait_async();
     for (auto & ls : layers) {
-        std::fill(ls.block_to_slot.begin(), ls.block_to_slot.end(), -1);
-        std::fill(ls.slot_to_block.begin(), ls.slot_to_block.end(), -1);
-        std::fill(ls.slab_dirty.begin(), ls.slab_dirty.end(), 0);
-        std::fill(ls.slot_prefetched.begin(), ls.slot_prefetched.end(), 0);
-        std::fill(ls.cold_valid.begin(), ls.cold_valid.end(), 0);
-        std::fill(ls.slot_pin_gen.begin(), ls.slot_pin_gen.end(), 0);
+        std::fill(ls.blocks.begin(), ls.blocks.end(), block_meta{});
         for (uint32_t s = 0; s < n_slab_blocks; ++s) {
-            ls.prev[s] = (int32_t) s - 1;
-            ls.next[s] = (s + 1 < n_slab_blocks) ? (int32_t) (s + 1) : -1;
+            auto & sm = ls.slots[s];
+            sm.prev       = (int32_t) s - 1;
+            sm.next       = (s + 1 < n_slab_blocks) ? (int32_t) (s + 1) : -1;
+            sm.block      = -1;
+            sm.pin_gen    = 0;
+            sm.dirty      = 0;
+            sm.prefetched = 0;
         }
         ls.lru_head = 0;
         ls.lru_tail = (int32_t) n_slab_blocks - 1;
         ls.pin_gen  = 1;
+        ls.seen_gen = 1;
         if (n_ram_blocks > 0) {
             std::fill(ls.ram_block_to_slot.begin(), ls.ram_block_to_slot.end(), -1);
             std::fill(ls.ram_slot_to_block.begin(), ls.ram_slot_to_block.end(), -1);
@@ -540,7 +541,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
             for (uint32_t k = 0; k < cnt; ++k) {
                 const uint32_t b = first_b + k * n_shards;
                 const bool in_ram = (n_ram_blocks > 0 && ls.ram_block_to_slot[b] >= 0);
-                if (ls.block_to_slot[b] < 0 && !in_ram && ls.cold_valid[b]) {
+                if (ls.blocks[b].slot < 0 && !in_ram && ls.blocks[b].cold_valid) {
                     any_cold = true;
                     break;
                 }
@@ -566,7 +567,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
     for (uint32_t c = cell_from; c < cell_to; ++c) {
         const int32_t b = (int32_t) (c / BLOCK_CELLS);
         const uint32_t r = c % BLOCK_CELLS;
-        const int32_t s = ls.block_to_slot[b];
+        const int32_t s = ls.blocks[b].slot;
         const int32_t r_ram = (n_ram_blocks > 0) ? ls.ram_block_to_slot[b] : -1;
         uint8_t * out = dst + (size_t) (c - cell_from) * row_bytes;
         if (s >= 0) {
@@ -582,7 +583,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
             const uint8_t * blk = ls.ram_lru_buf + (size_t) r_ram * block_ram_bytes;
             const uint8_t * src = blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes;
             memcpy(out, src, row_bytes);
-        } else if (ls.cold_valid[b]) {
+        } else if (ls.blocks[b].cold_valid) {
             if (!fds.empty()) {
                 const uint32_t sh = (uint32_t) b % n_shards;
                 const uint32_t local_idx = ((uint32_t) b / n_shards) - shard_lo[sh];
@@ -641,8 +642,8 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
             }
         }
         for (uint32_t b = b0; b < b1; ++b) {
-            ls.cold_valid[b] = 1;
-            const int32_t s = ls.block_to_slot[b];
+            ls.blocks[b].cold_valid = 1;
+            const int32_t s = ls.blocks[b].slot;
             if (s >= 0) {
                 const size_t off = (size_t) s * blk_len;
                 const uint8_t * blk_src = ls.ram_kv + (size_t) b * block_ram_bytes + kv_off;
@@ -685,11 +686,11 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
                 }
             }
             ls.ram_dirty[r_slot] = 1;
-            const int32_t s = ls.block_to_slot[b];
+            const int32_t s = ls.blocks[b].slot;
             if (s >= 0) {
-                ls.block_to_slot[b] = -1;
-                ls.slot_to_block[s] = -1;
-                ls.slab_dirty[s]    = 0;
+                ls.blocks[b].slot  = -1;
+                ls.slots[s].block  = -1;
+                ls.slots[s].dirty  = 0;
             }
         }
         return;
@@ -720,7 +721,7 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
 
         bool any_valid = false;
         for (uint32_t k = 0; k < cnt; ++k) {
-            if (ls.cold_valid[first_b + k * n_shards]) {
+            if (ls.blocks[first_b + k * n_shards].cold_valid) {
                 any_valid = true;
                 break;
             }
@@ -729,7 +730,7 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
             const bool ok = pread_all(fds[sh], bulk_buf, bulk_bytes, disk_off);
             GGML_ASSERT(ok);
             for (uint32_t k = 0; k < cnt; ++k) {
-                if (!ls.cold_valid[first_b + k * n_shards]) {
+                if (!ls.blocks[first_b + k * n_shards].cold_valid) {
                     memset(bulk_buf + (size_t) k * block_disk_stride, 0, block_disk_stride);
                 }
             }
@@ -760,12 +761,12 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
     const uint32_t tail_start = (n_cold_blocks > tail_keep) ? (n_cold_blocks - tail_keep) : head_keep;
 
     for (uint32_t b = b0; b < b1; ++b) {
-        ls.cold_valid[b] = 1;
-        const int32_t s = ls.block_to_slot[b];
+        ls.blocks[b].cold_valid = 1;
+        const int32_t s = ls.blocks[b].slot;
         if (s >= 0) {
-            ls.block_to_slot[b] = -1;
-            ls.slot_to_block[s] = -1;
-            ls.slab_dirty[s] = 0;
+            ls.blocks[b].slot = -1;
+            ls.slots[s].block = -1;
+            ls.slots[s].dirty = 0;
         }
         if (n_ram_blocks > 0) {
             const bool want_warm = (b < head_keep) || (b >= tail_start);
@@ -1146,15 +1147,24 @@ void llama_qsa_cold_kv::step(
         prefetch_max = 0;
     }
 
-    const uint64_t cur_pin = ++ls.pin_gen;
+    uint16_t cur_pin = ++ls.pin_gen;
     if (cur_pin == 0) {
-        std::fill(ls.slot_pin_gen.begin(), ls.slot_pin_gen.end(), 0);
+        for (auto & sm : ls.slots) {
+            sm.pin_gen = 0;
+        }
+        if (n_ram_blocks > 0) {
+            std::fill(ls.ram_slot_pin_gen.begin(), ls.ram_slot_pin_gen.end(), 0);
+        }
         ls.pin_gen = 1;
+        cur_pin    = 1;
     }
-    const uint64_t cur_seen = ++ls.seen_gen;
+    uint16_t cur_seen = ++ls.seen_gen;
     if (cur_seen == 0) {
-        std::fill(ls.block_seen_gen.begin(), ls.block_seen_gen.end(), 0);
+        for (auto & bm : ls.blocks) {
+            bm.seen_gen = 0;
+        }
         ls.seen_gen = 1;
+        cur_seen    = 1;
     }
 
     const int64_t n_tokens = k_cur->ne[2];
@@ -1170,7 +1180,6 @@ void llama_qsa_cold_kv::step(
 
     ls.miss_blocks.clear();
     ls.miss_slots.clear();
-    ls.hit_blocks.clear();
     ls.flush_jobs.clear();
     ls.ram_hit_jobs.clear();
 
@@ -1178,18 +1187,22 @@ void llama_qsa_cold_kv::step(
     // First pin all blocks that are ALREADY resident in the GPU slab so none can be evicted during this step!
     std::vector<int32_t> write_missing;
     write_missing.reserve(n_tokens);
+    static_assert(BLOCK_CELLS == 4, "fast bit-shift assumes BLOCK_CELLS == 4");
+    block_meta * __restrict__ bmeta = ls.blocks.data();
+    slot_meta  * __restrict__ smeta = ls.slots.data();
 
     for (int64_t t = 0; t < n_tokens; ++t) {
         const int64_t cell = idxs_ptr[t];
         GGML_ASSERT(cell >= 0 && cell < (int64_t) kv_size);
-        const int32_t b = (int32_t) (cell / BLOCK_CELLS);
-        if (ls.block_seen_gen[b] == cur_seen) {
+        const int32_t b = (int32_t) (cell >> 2);
+        auto & bm = bmeta[b];
+        if (bm.seen_gen == cur_seen) {
             continue;
         }
-        ls.block_seen_gen[b] = cur_seen;
-        const int32_t s = ls.block_to_slot[b];
+        bm.seen_gen = cur_seen;
+        const int32_t s = bm.slot;
         if (s >= 0) {
-            ls.slot_pin_gen[s] = cur_pin;
+            smeta[s].pin_gen = cur_pin;
             ls.lru_touch(s);
         } else {
             write_missing.push_back(b);
@@ -1202,29 +1215,35 @@ void llama_qsa_cold_kv::step(
     int32_t prev_b = -1;
 
     for (int64_t i = 0; i < n_sel; ++i) {
+        if (i + 16 < n_sel) {
+            const int32_t pf_cell = sel_ptr[i + 16];
+            if (pf_cell >= 0) {
+                __builtin_prefetch(&bmeta[pf_cell >> 2], 1, 1);
+            }
+        }
         const int32_t cell = sel_ptr[i];
         if (cell < 0) {
             continue;
         }
-        const int32_t b = cell / (int32_t) BLOCK_CELLS;
+        const int32_t b = cell >> 2;
         if (b == prev_b) {
             continue;
         }
         prev_b = b;
-        GGML_ASSERT(cell < (int32_t) kv_size);
-        if (ls.block_seen_gen[b] == cur_seen) {
+        auto & bm = bmeta[b];
+        if (bm.seen_gen == cur_seen) {
             continue;
         }
-        ls.block_seen_gen[b] = cur_seen;
-        const int32_t s = ls.block_to_slot[b];
+        bm.seen_gen = cur_seen;
+        const int32_t s = bm.slot;
         if (s >= 0) {
-            ls.slot_pin_gen[s] = cur_pin;
+            auto & sm = smeta[s];
+            sm.pin_gen = cur_pin;
             ls.lru_touch(s);
-            if (ls.slot_prefetched[s]) {
-                ls.slot_prefetched[s] = 0;
+            if (sm.prefetched) {
+                sm.prefetched = 0;
                 ++stat_prefetch_hits;
             }
-            ls.hit_blocks.push_back(b);
             ++step_hits;
         } else {
             read_missing.push_back(b);
@@ -1259,16 +1278,17 @@ void llama_qsa_cold_kv::step(
                     __func__, slab_size, n_slab_blocks);
             GGML_ABORT("llama_qsa_cold_kv: slab capacity exceeded in single ubatch");
         }
-        const int32_t old_b = ls.slot_to_block[s];
+        auto & sm = smeta[s];
+        const int32_t old_b = sm.block;
         if (old_b >= 0) {
             if (n_ram_blocks > 0) {
                 // Promote/absorb evicted Tier A GPU slab block into Tier B bounded Host RAM LRU cache
                 int32_t r = ls.ram_block_to_slot[old_b];
                 if (r >= 0) {
-                    if (ls.slab_dirty[s]) {
+                    if (sm.dirty) {
                         copy_slab_to_ram(ikv, s, r);
                         ls.ram_dirty[r] = 1;
-                        ls.slab_dirty[s] = 0;
+                        sm.dirty = 0;
                     }
                     ls.ram_lru_touch(r);
                 } else {
@@ -1278,7 +1298,7 @@ void llama_qsa_cold_kv::step(
                         if (old_ram_b >= 0) {
                             if (ls.ram_dirty[r]) {
                                 io_flush_ram_one(ikv, old_ram_b, r);
-                                ls.cold_valid[old_ram_b] = 1;
+                                bmeta[old_ram_b].cold_valid = 1;
                                 ls.ram_dirty[r] = 0;
                                 ++stat_flushes;
                             }
@@ -1287,38 +1307,38 @@ void llama_qsa_cold_kv::step(
                         copy_slab_to_ram(ikv, s, r);
                         ls.ram_slot_to_block[r]     = old_b;
                         ls.ram_block_to_slot[old_b] = r;
-                        ls.ram_dirty[r]             = ls.slab_dirty[s];
-                        ls.slab_dirty[s]            = 0;
+                        ls.ram_dirty[r]             = sm.dirty;
+                        sm.dirty                    = 0;
                         ls.ram_lru_touch(r);
-                    } else if (ls.slab_dirty[s]) {
+                    } else if (sm.dirty) {
                         ls.flush_jobs.emplace_back(old_b, s);
-                        ls.cold_valid[old_b] = 1;
-                        ls.slab_dirty[s] = 0;
+                        bmeta[old_b].cold_valid = 1;
+                        sm.dirty = 0;
                     }
                 }
-            } else if (ls.slab_dirty[s]) {
+            } else if (sm.dirty) {
                 ls.flush_jobs.emplace_back(old_b, s);
-                ls.cold_valid[old_b] = 1;
-                ls.slab_dirty[s] = 0;
+                bmeta[old_b].cold_valid = 1;
+                sm.dirty = 0;
             }
-            ls.block_to_slot[old_b] = -1;
+            bmeta[old_b].slot = -1;
         }
-        ls.slot_to_block[s]   = b;
-        ls.block_to_slot[b]   = s;
-        ls.slot_pin_gen[s]    = cur_pin;
-        ls.slot_prefetched[s] = 0;
+        sm.block      = b;
+        bmeta[b].slot = s;
+        sm.pin_gen    = cur_pin;
+        sm.prefetched = 0;
         ls.lru_touch(s);
         if (need_cold_read) {
             const int32_t r = (n_ram_blocks > 0) ? ls.ram_block_to_slot[b] : -1;
             if (r >= 0) {
                 ls.ram_hit_jobs.emplace_back(r, s);
                 if (ls.ram_dirty[r]) {
-                    ls.slab_dirty[s] = 1;
+                    sm.dirty = 1;
                 }
                 if (is_read_miss) {
                     ++step_ram_hits;
                 }
-            } else if (ls.cold_valid[b]) {
+            } else if (bmeta[b].cold_valid) {
                 ls.miss_blocks.push_back(b);
                 ls.miss_slots.push_back(s);
             }
@@ -1335,11 +1355,11 @@ void llama_qsa_cold_kv::step(
 
     // Allocate slots for new write blocks (read-before-modify only if block was previously flushed cold)
     for (int32_t b : write_missing) {
-        const bool had_cold = (ls.cold_valid[b] != 0);
+        const bool had_cold = (bmeta[b].cold_valid != 0);
         alloc_slot(b, /*need_cold_read=*/true, /*is_read_miss=*/false);
         if (fds.empty() && !had_cold) {
             write_new_blocks.push_back(b);
-            write_new_slots.push_back(ls.block_to_slot[b]);
+            write_new_slots.push_back(bmeta[b].slot);
         }
     }
     // Allocate slots for missed read blocks (fetched from Tier B RAM or Tier C NVMe)
@@ -1386,11 +1406,11 @@ void llama_qsa_cold_kv::step(
                 }
             }
             for (size_t t = 0; t < n_tok; ++t) {
-                const int32_t b = (int32_t) (idxs_ptr[t] / BLOCK_CELLS);
-                const int32_t s = ls.block_to_slot[b];
+                const int32_t b = (int32_t) (idxs_ptr[t] >> 2);
+                const int32_t s = bmeta[b].slot;
                 GGML_ASSERT(s >= 0);
-                ls.cold_valid[b] = 1;
-                ls.slab_dirty[s] = 0; // write-through complete: Host RAM is byte-identical to GPU slab!
+                bmeta[b].cold_valid = 1;
+                smeta[s].dirty      = 0; // write-through complete: Host RAM is byte-identical to GPU slab!
             }
         }
 
@@ -1400,24 +1420,27 @@ void llama_qsa_cold_kv::step(
         const size_t n_blk_tot  = n_miss_blk + n_wnew_blk;
 
         // Mark blocks already queued for whole-block upload using a fresh seen_gen so we never double-copy rows
-        const uint64_t up_seen = ++ls.seen_gen;
+        uint16_t up_seen = ++ls.seen_gen;
         if (up_seen == 0) {
-            std::fill(ls.block_seen_gen.begin(), ls.block_seen_gen.end(), 0);
+            for (auto & bm : ls.blocks) {
+                bm.seen_gen = 0;
+            }
             ls.seen_gen = 1;
+            up_seen     = 1;
         }
         for (int32_t b : ls.miss_blocks) {
-            ls.block_seen_gen[b] = up_seen;
+            bmeta[b].seen_gen = up_seen;
         }
         for (int32_t b : write_new_blocks) {
-            ls.block_seen_gen[b] = up_seen;
+            bmeta[b].seen_gen = up_seen;
         }
 
         std::vector<size_t> direct_toks;
         if (n_tok > 0) {
             direct_toks.reserve(n_tok);
             for (size_t t = 0; t < n_tok; ++t) {
-                const int32_t b = (int32_t) (idxs_ptr[t] / BLOCK_CELLS);
-                if (ls.block_seen_gen[b] != up_seen) {
+                const int32_t b = (int32_t) (idxs_ptr[t] >> 2);
+                if (bmeta[b].seen_gen != up_seen) {
                     direct_toks.push_back(t);
                 }
             }
@@ -1437,10 +1460,10 @@ void llama_qsa_cold_kv::step(
             }
             for (size_t t : direct_toks) {
                 const int64_t cell = idxs_ptr[t];
-                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
-                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
-                const int32_t s    = ls.block_to_slot[b];
-                const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+                const int32_t b    = (int32_t) (cell >> 2);
+                const int32_t r    = (int32_t) (cell & 3);
+                const int32_t s    = bmeta[b].slot;
+                const int64_t slab_cell = ((int64_t) s << 2) + r;
                 const uint8_t * blk = ls.ram_kv + (size_t) b * block_ram_bytes;
                 memcpy(ls.k_base + (size_t) slab_cell * k_row_bytes, blk + (size_t) r * k_row_bytes,                 k_row_bytes);
                 memcpy(ls.v_base + (size_t) slab_cell * v_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
@@ -1497,10 +1520,10 @@ void llama_qsa_cold_kv::step(
             for (size_t j = 0; j < n_dir; ++j) {
                 const size_t  t    = direct_toks[j];
                 const int64_t cell = idxs_ptr[t];
-                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
-                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
-                const int32_t s    = ls.block_to_slot[b];
-                const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+                const int32_t b    = (int32_t) (cell >> 2);
+                const int32_t r    = (int32_t) (cell & 3);
+                const int32_t s    = bmeta[b].slot;
+                const int64_t slab_cell = ((int64_t) s << 2) + r;
                 const uint8_t * blk     = ls.ram_kv + (size_t) b * block_ram_bytes;
                 const size_t base_off   = off_dir + j * row_pair;
 
@@ -1595,12 +1618,12 @@ void llama_qsa_cold_kv::step(
         }
         for (size_t t = 0; t < n_tok; ++t) {
             const int64_t cell = idxs_ptr[t];
-            const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
-            const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
-            const int32_t s    = ls.block_to_slot[b];
+            const int32_t b    = (int32_t) (cell >> 2);
+            const int32_t r    = (int32_t) (cell & 3);
+            const int32_t s    = bmeta[b].slot;
             GGML_ASSERT(s >= 0);
 
-            const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+            const int64_t slab_cell = ((int64_t) s << 2) + r;
             const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + t * k_cur->nb[2]);
             const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + t * v_cur->nb[2]);
             const size_t base_off = off_tok + t * row_pair;
@@ -1610,7 +1633,7 @@ void llama_qsa_cold_kv::step(
 
             dma_set_tensors[di] = ls.k_slab; dma_offsets[di] = (size_t) slab_cell * k_row_bytes; dma_sizes[di] = k_row_bytes; dma_data_offsets[di] = base_off; ++di;
             dma_set_tensors[di] = ls.v_slab; dma_offsets[di] = (size_t) slab_cell * v_row_bytes; dma_sizes[di] = v_row_bytes; dma_data_offsets[di] = base_off + k_row_bytes; ++di;
-            ls.slab_dirty[s] = 1;
+            smeta[s].dirty = 1;
         }
         ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
     } else {
@@ -1654,18 +1677,18 @@ void llama_qsa_cold_kv::step(
         if (ls.k_base && ls.v_base) {
             for (int64_t t = 0; t < n_tokens; ++t) {
                 const int64_t cell = idxs_ptr[t];
-                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
-                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
-                const int32_t s    = ls.block_to_slot[b];
+                const int32_t b    = (int32_t) (cell >> 2);
+                const int32_t r    = (int32_t) (cell & 3);
+                const int32_t s    = bmeta[b].slot;
                 GGML_ASSERT(s >= 0);
 
-                const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+                const int64_t slab_cell = ((int64_t) s << 2) + r;
                 const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + (size_t) t * k_cur->nb[2]);
                 const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + (size_t) t * v_cur->nb[2]);
 
                 convert_f32_row(type_k, pk_f32, ls.k_base + (size_t) slab_cell * k_row_bytes, n_embd_k_gqa);
                 convert_f32_row(type_v, pv_f32, ls.v_base + (size_t) slab_cell * v_row_bytes, n_embd_v_gqa);
-                ls.slab_dirty[s] = 1;
+                smeta[s].dirty = 1;
             }
         } else if (n_tokens > 0) {
             const size_t row_pair = k_row_bytes + v_row_bytes;
@@ -1678,12 +1701,12 @@ void llama_qsa_cold_kv::step(
             dma_data_offsets.resize(m);
             for (int64_t t = 0; t < n_tokens; ++t) {
                 const int64_t cell = idxs_ptr[t];
-                const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
-                const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
-                const int32_t s    = ls.block_to_slot[b];
+                const int32_t b    = (int32_t) (cell >> 2);
+                const int32_t r    = (int32_t) (cell & 3);
+                const int32_t s    = bmeta[b].slot;
                 GGML_ASSERT(s >= 0);
 
-                const int64_t slab_cell = (int64_t) s * BLOCK_CELLS + r;
+                const int64_t slab_cell = ((int64_t) s << 2) + r;
                 const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + (size_t) t * k_cur->nb[2]);
                 const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + (size_t) t * v_cur->nb[2]);
                 const size_t base_off = (size_t) t * row_pair;
@@ -1701,7 +1724,7 @@ void llama_qsa_cold_kv::step(
                 dma_sizes[2 * (size_t) t + 1]        = v_row_bytes;
                 dma_data_offsets[2 * (size_t) t + 1] = base_off + k_row_bytes;
 
-                ls.slab_dirty[s] = 1;
+                smeta[s].dirty = 1;
             }
             ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
         }
@@ -1717,17 +1740,23 @@ void llama_qsa_cold_kv::step(
             int32_t last_b = -1;
             int32_t last_s = -1;
             for (int64_t i = i0; i < i1; ++i) {
+                if (i + 16 < i1) {
+                    const int32_t pf_cell = sel_ptr[i + 16];
+                    if (pf_cell >= 0) {
+                        __builtin_prefetch(&bmeta[pf_cell >> 2], 0, 1);
+                    }
+                }
                 const int32_t cell = sel_ptr[i];
                 if (cell < 0) {
                     dst_ptr[i] = -1;
                 } else {
-                    const int32_t b = cell / (int32_t) BLOCK_CELLS;
-                    const int32_t r = cell % (int32_t) BLOCK_CELLS;
+                    const int32_t b = cell >> 2;
+                    const int32_t r = cell & 3;
                     if (b != last_b) {
                         last_b = b;
-                        last_s = ls.block_to_slot[b];
+                        last_s = bmeta[b].slot;
                     }
-                    dst_ptr[i] = last_s * (int32_t) BLOCK_CELLS + r;
+                    dst_ptr[i] = (last_s << 2) + r;
                 }
             }
         });
@@ -1735,18 +1764,24 @@ void llama_qsa_cold_kv::step(
         int32_t last_b = -1;
         int32_t last_s = -1;
         for (int64_t i = 0; i < n_sel; ++i) {
+            if (i + 16 < n_sel) {
+                const int32_t pf_cell = sel_ptr[i + 16];
+                if (pf_cell >= 0) {
+                    __builtin_prefetch(&bmeta[pf_cell >> 2], 0, 1);
+                }
+            }
             const int32_t cell = sel_ptr[i];
             if (cell < 0) {
                 dst_ptr[i] = -1;
             } else {
-                const int32_t b = cell / (int32_t) BLOCK_CELLS;
-                const int32_t r = cell % (int32_t) BLOCK_CELLS;
+                const int32_t b = cell >> 2;
+                const int32_t r = cell & 3;
                 if (b != last_b) {
                     last_b = b;
-                    last_s = ls.block_to_slot[b];
+                    last_s = bmeta[b].slot;
                     GGML_ASSERT(last_s >= 0);
                 }
-                dst_ptr[i] = last_s * (int32_t) BLOCK_CELLS + r;
+                dst_ptr[i] = (last_s << 2) + r;
             }
         }
     }
@@ -1765,10 +1800,16 @@ void llama_qsa_cold_kv::step(
             async_blocks.clear();
             async_slots.clear();
 
-            const uint64_t pf_pin = ++nls.pin_gen;
+            uint16_t pf_pin = ++nls.pin_gen;
             if (pf_pin == 0) {
-                std::fill(nls.slot_pin_gen.begin(), nls.slot_pin_gen.end(), 0);
+                for (auto & sm : nls.slots) {
+                    sm.pin_gen = 0;
+                }
+                if (n_ram_blocks > 0) {
+                    std::fill(nls.ram_slot_pin_gen.begin(), nls.ram_slot_pin_gen.end(), 0);
+                }
                 nls.pin_gen = 1;
+                pf_pin      = 1;
             }
             int32_t scan_s = nls.lru_tail;
             uint32_t scan_steps = 0;
@@ -1777,33 +1818,34 @@ void llama_qsa_cold_kv::step(
                 if (async_blocks.size() >= prefetch_max) {
                     return false;
                 }
-                if (b < 0 || (uint32_t) b >= n_cold_blocks || !nls.cold_valid[b] || nls.block_to_slot[b] >= 0 ||
+                if (b < 0 || (uint32_t) b >= n_cold_blocks || !nls.blocks[b].cold_valid || nls.blocks[b].slot >= 0 ||
                     (n_ram_blocks > 0 && nls.ram_block_to_slot[b] >= 0)) {
                     return true;
                 }
                 // Advance from LRU tail to find a clean, unpinned victim (max 512 steps)
                 while (scan_s >= 0 && scan_steps < 512) {
                     ++scan_steps;
-                    if (nls.slot_pin_gen[scan_s] != pf_pin && !nls.slab_dirty[scan_s]) {
+                    if (nls.slots[scan_s].pin_gen != pf_pin && !nls.slots[scan_s].dirty) {
                         break;
                     }
-                    scan_s = nls.prev[scan_s];
+                    scan_s = nls.slots[scan_s].prev;
                 }
                 if (scan_s < 0 || scan_steps >= 512) {
                     return false;
                 }
                 const int32_t s = scan_s;
-                scan_s = nls.prev[scan_s];
+                scan_s = nls.slots[scan_s].prev;
 
-                const int32_t old_b = nls.slot_to_block[s];
+                auto & nsm = nls.slots[s];
+                const int32_t old_b = nsm.block;
                 if (old_b >= 0) {
-                    nls.block_to_slot[old_b] = -1;
+                    nls.blocks[old_b].slot = -1;
                 }
-                nls.slot_to_block[s]   = b;
-                nls.block_to_slot[b]   = s;
-                nls.slab_dirty[s]      = 0;
-                nls.slot_prefetched[s] = 1;
-                nls.slot_pin_gen[s]    = pf_pin;
+                nsm.block            = b;
+                nls.blocks[b].slot   = s;
+                nsm.dirty            = 0;
+                nsm.prefetched       = 1;
+                nsm.pin_gen          = pf_pin;
 
                 async_blocks.push_back(b);
                 async_slots.push_back(s);

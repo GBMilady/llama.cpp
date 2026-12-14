@@ -2372,10 +2372,50 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
+        uint32_t dev_read_pending_mask = 0;
+        const bool split_is_cpu = ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
             if (!ggml_backend_sched_is_host_weight(input) && ggml_backend_sched_split_input_requires_copy(sched, &split->inputs[input_id])) {
-                host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                // Batched async device->host D2H for CPU splits (Patch 0033): avoids 2x redundant stream syncs per input
+                // (e.g. QSA cold-KV reading sel_rows + k_cur + v_cur drops from 6 CUDA syncs/layer to 1!).
+                bool queued_d2h = false;
+                if (split_is_cpu && !(input->flags & GGML_TENSOR_FLAG_INPUT)) {
+                    bool was_prefetched = false;
+                    if (split == &sched->splits[sched->prefetch_split]) {
+                        for (int pi = 0; pi < sched->n_prefetched; pi++) {
+                            if (sched->prefetched[pi] == input) {
+                                was_prefetched = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!was_prefetched) {
+                        const int input_backend_id = tensor_backend_id(input);
+                        if (input_backend_id >= 0 && input_backend_id < sched->n_backends && input_backend_id != split_backend_id) {
+                            ggml_backend_t input_backend = sched->backends[input_backend_id];
+                            struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, split, input_id);
+                            if (input_backend->iface.get_tensor_async != NULL &&
+                                    input_cpy->buffer != NULL && ggml_backend_buffer_is_host(input_cpy->buffer) &&
+                                    ggml_is_contiguous(input) && ggml_is_contiguous(input_cpy) &&
+                                    input->type == input_cpy->type && ggml_nbytes(input) > 0) {
+                                ggml_backend_tensor_get_async(input_backend, input, input_cpy->data, 0, ggml_nbytes(input));
+                                dev_read_pending_mask |= (1u << input_backend_id);
+                                queued_d2h = true;
+                            }
+                        }
+                    }
+                }
+                if (!queued_d2h) {
+                    host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
+                }
+            }
+        }
+        if (dev_read_pending_mask != 0) {
+            for (int b = 0; b < sched->n_backends; b++) {
+                if (dev_read_pending_mask & (1u << b)) {
+                    ggml_backend_synchronize(sched->backends[b]);
+                }
             }
         }
         // the host data of async copies can be overwritten by later splits or by the user after this function returns

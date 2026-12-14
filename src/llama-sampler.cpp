@@ -1094,6 +1094,10 @@ static void llama_sampler_greedy_backend_apply(
     }
 
     data->sampled = curl;
+    // Skip copying full n_vocab raw logits D2H (5.8 MB/step for Qwen4!) when pure GPU greedy argmax already picked the token (Patch 0033)
+    if (data->probs == nullptr && data->candidates == nullptr) {
+        data->logits = nullptr;
+    }
 }
 
 static struct llama_sampler_i llama_sampler_greedy_i = {

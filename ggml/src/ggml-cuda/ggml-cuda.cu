@@ -3288,6 +3288,17 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// head-start first chunk size (Patch 0033): splits the leading N nodes of large CUDA graphs into a fast
+// ~30us launch chunk so the GPU starts executing immediately while subsequent chunks launch asynchronously
+// behind it (hiding 400-500us/split KVM/driver launch overhead on long-context QSA graphs). 0 disables.
+static int ggml_cuda_graph_head_chunk_size() {
+    static const int head_chunk = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_HEAD_CHUNK");
+        return env != nullptr ? atoi(env) : 32;
+    }();
+    return head_chunk;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -3305,6 +3316,9 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
     }
     CUDA_CHECK(cudaGraphDestroy(cuda_graph));
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11010
+    CUDA_CHECK(cudaGraphUpload(graph->instances[idx], cuda_ctx->stream()));
+#endif
     CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
 }
 #endif // USE_CUDA_GRAPH
@@ -3323,7 +3337,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
-    int               chunk_end  = chunk_size;
+    const int         head_chunk = ggml_cuda_graph_head_chunk_size();
+    const bool        use_head   = head_chunk > 0 && cgraph->n_nodes > head_chunk + 16 && (chunk_size == 0 || chunk_size > head_chunk);
+    const int         body_chunk = chunk_size > 0 ? chunk_size : (use_head ? 64 : 0);
+    int               chunk_end  = use_head ? head_chunk : chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
 
@@ -3436,11 +3453,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
                 // fused nodes are skipped together, so a cut never splits a fusion
                 // a concurrent region must join before its capture can end
-                if (use_cuda_graph && chunk_size > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
+                if (use_cuda_graph && chunk_end > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
-                    chunk_end = i + chunk_size;
+                    chunk_end = body_chunk > 0 ? (i + body_chunk) : 0;
                 }
 #endif // USE_CUDA_GRAPH
                 if (is_concurrent_event_active) {

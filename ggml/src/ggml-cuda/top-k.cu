@@ -426,12 +426,79 @@ static __global__ void top_k_radix_gather_wide(
     const int64_t warp_end   = min(warp_begin + warp_cols, (int64_t) ncols);
 
     int nties = 0;
-    for (int64_t col = warp_begin + lane; col < warp_end; col += warp_size) {
-        const uint32_t key = top_k_float_to_ordered(row_src[col]);
-        if (key > threshold) {
-            const int pos = atomicAdd(&state->greater_count, 1);
-            row_dst[pos] = (int) col;
-        } else if (key == threshold) {
+    // Vectorized float4 scan + warp-aggregated atomicAdd (Patch 0033):
+    // 4x fewer HBM2e load instructions and 1 global atomic per warp instead of up to 32 contending atomics.
+    const bool aligned4 = (((uintptr_t) (row_src + warp_begin)) & 15) == 0;
+    const int64_t warp_len  = max((int64_t) 0, warp_end - warp_begin);
+    const int64_t warp4_end = aligned4 ? (warp_begin + (warp_len & ~3LL)) : warp_begin;
+    const ggml_cuda_thread_mask_t lane_lt_mask = ((ggml_cuda_thread_mask_t) 1 << lane) - 1;
+    if (aligned4) {
+        const float4 * src4 = (const float4 *) (row_src + warp_begin);
+        const int64_t n4 = (warp4_end - warp_begin) >> 2;
+        const int64_t n4_tiles = (n4 + warp_size - 1) / warp_size;
+        for (int64_t t = 0; t < n4_tiles; ++t) {
+            const int64_t i4 = t * warp_size + lane;
+            const bool valid = i4 < n4;
+            uint32_t k0 = 0, k1 = 0, k2 = 0, k3 = 0;
+            if (valid) {
+                const float4 v = src4[i4];
+                k0 = top_k_float_to_ordered(v.x);
+                k1 = top_k_float_to_ordered(v.y);
+                k2 = top_k_float_to_ordered(v.z);
+                k3 = top_k_float_to_ordered(v.w);
+            }
+            const bool g0 = valid && (k0 > threshold);
+            const bool g1 = valid && (k1 > threshold);
+            const bool g2 = valid && (k2 > threshold);
+            const bool g3 = valid && (k3 > threshold);
+            const int  gt_cnt = (int) g0 + (int) g1 + (int) g2 + (int) g3;
+            const ggml_cuda_thread_mask_t any_gt = ggml_cuda_ballot(gt_cnt > 0);
+            if (any_gt != 0) {
+                int w_incl = gt_cnt;
+#pragma unroll
+                for (int offset = 1; offset < warp_size; offset <<= 1) {
+                    const int prev = __shfl_up_sync(0xFFFFFFFFu, w_incl, offset, warp_size);
+                    if (lane >= offset) {
+                        w_incl += prev;
+                    }
+                }
+                int base_pos = 0;
+                if (lane == warp_size - 1) {
+                    base_pos = atomicAdd(&state->greater_count, w_incl);
+                }
+                base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, warp_size - 1, warp_size);
+                int dst_pos = base_pos + (w_incl - gt_cnt);
+                const int col_base = (int) (warp_begin + (i4 << 2));
+                if (g0) { row_dst[dst_pos++] = col_base + 0; }
+                if (g1) { row_dst[dst_pos++] = col_base + 1; }
+                if (g2) { row_dst[dst_pos++] = col_base + 2; }
+                if (g3) { row_dst[dst_pos++] = col_base + 3; }
+            }
+            if (valid) {
+                nties += (int) (k0 == threshold) + (int) (k1 == threshold) +
+                         (int) (k2 == threshold) + (int) (k3 == threshold);
+            }
+        }
+    }
+    for (int64_t tile = warp4_end; tile < warp_end; tile += warp_size) {
+        const int64_t col = tile + lane;
+        const bool valid  = col < warp_end;
+        const uint32_t key = valid ? top_k_float_to_ordered(row_src[col]) : 0u;
+        const bool is_gt = valid && (key > threshold);
+        const ggml_cuda_thread_mask_t gt_mask = ggml_cuda_ballot(is_gt);
+        if (gt_mask != 0) {
+            const int wcnt = ggml_cuda_popc(gt_mask);
+            int base_pos = 0;
+            if (lane == 0) {
+                base_pos = atomicAdd(&state->greater_count, wcnt);
+            }
+            base_pos = __shfl_sync(0xFFFFFFFFu, base_pos, 0, warp_size);
+            if (is_gt) {
+                const int off = ggml_cuda_popc(gt_mask & lane_lt_mask);
+                row_dst[base_pos + off] = (int) col;
+            }
+        }
+        if (valid && key == threshold) {
             nties++;
         }
     }
@@ -659,7 +726,7 @@ static void top_k_radix_cuda(
             top_k_radix_single_cta_wide<BLOCK_SIZE><<<(int) nrows, BLOCK_SIZE, 0, stream>>>(src, dst, ncols, k);
             return;
         }
-        const int max_bpr = (nrows <= 1) ? 108 : 32;
+        const int max_bpr = (nrows <= 1) ? 108 : (nrows <= 3 ? 32 : 16);
         const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 4095) / 4096, max_bpr);
         const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
 

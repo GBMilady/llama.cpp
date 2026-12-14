@@ -96,31 +96,42 @@ public:
     void log_stats() const;
 
 private:
+    struct block_meta {
+        int32_t  slot       = -1; // -1 if not in GPU slab
+        uint16_t seen_gen   = 0;  // == seen_gen if already scanned in current step
+        uint8_t  cold_valid = 0;  // 1 if written to cold store
+        uint8_t  pad        = 0;
+    };
+    static_assert(sizeof(block_meta) == 8, "block_meta must be 8 bytes (1 cache-line lookup)");
+
+    struct slot_meta {
+        int32_t  prev       = -1;
+        int32_t  next       = -1;
+        int32_t  block      = -1; // -1 if free
+        uint16_t pin_gen    = 0;  // == pin_gen if pinned by current step
+        uint8_t  dirty      = 0;  // 1 if modified since last cold flush
+        uint8_t  prefetched = 0;  // 1 if filled by async prefetch and not yet hit
+    };
+    static_assert(sizeof(slot_meta) == 16, "slot_meta must be 16 bytes (4 slots per cache line)");
+
     struct layer_state {
         ggml_tensor * k_slab = nullptr;
         ggml_tensor * v_slab = nullptr;
         uint8_t     * k_base = nullptr; // direct host pointer (Apple Silicon shared MTLBuffer)
         uint8_t     * v_base = nullptr;
 
-        // O(1) doubly-linked LRU over [0 .. n_slab_blocks - 1]; head = MRU, tail = LRU
-        std::vector<int32_t>  block_to_slot; // [n_cold_blocks], -1 if not in GPU slab
-        std::vector<int32_t>  slot_to_block; // [n_slab_blocks], -1 if free
-        std::vector<uint8_t>  slab_dirty;    // [n_slab_blocks], 1 if modified since last cold flush
-        std::vector<uint8_t>  slot_prefetched; // [n_slab_blocks], 1 if filled by async prefetch and not yet hit
-        std::vector<uint8_t>  cold_valid;    // [n_cold_blocks], 1 if written to cold store
-        std::vector<uint64_t> slot_pin_gen;  // [n_slab_blocks], == pin_gen if pinned by current step
-        std::vector<int32_t>  prev;          // [n_slab_blocks]
-        std::vector<int32_t>  next;          // [n_slab_blocks]
+        // Compact cache-aligned block & O(1) LRU slot metadata (Patch 0033):
+        // Replaces 9 separate arrays (3+ random LLC misses/block) with 1x 8B block_meta + 1x 16B slot_meta!
+        std::vector<block_meta> blocks; // [n_cold_blocks]
+        std::vector<slot_meta>  slots;  // [n_slab_blocks]
         int32_t  lru_head = -1;
         int32_t  lru_tail = -1;
-        uint64_t pin_gen  = 1;
+        uint16_t pin_gen  = 1;
+        uint16_t seen_gen = 1;
 
         // Reusable scratch vectors (avoid per-step heap allocations)
-        std::vector<uint64_t> block_seen_gen; // [n_cold_blocks]
-        uint64_t              seen_gen = 1;
         std::vector<int32_t>  miss_blocks;
         std::vector<int32_t>  miss_slots;
-        std::vector<int32_t>  hit_blocks;
         std::vector<std::pair<int32_t, int32_t>> flush_jobs; // (old_block, slot)
         std::vector<std::pair<int32_t, int32_t>> ram_hit_jobs; // (ram_slot, gpu_slot)
 
@@ -130,7 +141,7 @@ private:
         std::vector<int32_t>  ram_block_to_slot; // [n_cold_blocks], -1 if not in Tier B
         std::vector<int32_t>  ram_slot_to_block; // [n_ram_blocks], -1 if free
         std::vector<uint8_t>  ram_dirty;         // [n_ram_blocks], 1 if newer than Tier C NVMe
-        std::vector<uint64_t> ram_slot_pin_gen;  // [n_ram_blocks]
+        std::vector<uint16_t> ram_slot_pin_gen;  // [n_ram_blocks]
         std::vector<int32_t>  ram_prev;          // [n_ram_blocks]
         std::vector<int32_t>  ram_next;          // [n_ram_blocks]
         int32_t               ram_lru_head = -1;
@@ -141,10 +152,10 @@ private:
         uint8_t * ram_kv = nullptr;
         size_t    ram_kv_bytes = 0;
 
-        void lru_touch(int32_t s);
-        int32_t lru_pick_victim(uint64_t cur_pin_gen) const;
+        inline void lru_touch(int32_t s);
+        inline int32_t lru_pick_victim(uint16_t cur_pin_gen) const;
         void ram_lru_touch(int32_t r);
-        int32_t ram_lru_pick_victim(uint64_t cur_pin_gen) const;
+        int32_t ram_lru_pick_victim(uint16_t cur_pin_gen) const;
     };
 
     struct step_userdata {

@@ -1,5 +1,6 @@
 #include "ggml.h"
 #include "common.cuh"
+#include "cp-async.cuh"
 #include "unary.cuh"
 #include "mmvf.cuh"
 #include "mmf.cuh"
@@ -700,9 +701,9 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
-// Patch 0047: Ampere BF16 Tensor-Core m16n8k16 Split-K kernel for few-column (ncols <= 8) BF16 x F32 matmuls.
+// Patch 0047+0048: Ampere BF16 Tensor-Core m16n8k16 Split-K kernel with cp.async.cg.L2::256B 128-bit double-buffered SMEM!
 // Handles arbitrary nrows (including non-multiple-of-32 shapes like Qwen4 hc_ffn_down_inject [8192, 260])
-// at full A100 SM occupancy via Split-K, replacing slow scalar mul_mat_vec_f<BF16, ncols=8> (~5x faster!).
+// at full A100 SM occupancy via Split-K, streaming 16x32 BF16 tiles via 128-bit L2::256B async copies.
 template <bool use_split_k>
 static __global__ void mul_mat_bf16_tc_splitk(
         const nv_bfloat16 * __restrict__ x,
@@ -715,7 +716,7 @@ static __global__ void mul_mat_bf16_tc_splitk(
         const int stride_col_y,
         const int stride_col_dst,
         const int k_splits) {
-#if defined(AMPERE_MMA_AVAILABLE)
+#if defined(AMPERE_MMA_AVAILABLE) && defined(CP_ASYNC_AVAILABLE)
     const int tid      = threadIdx.x;
     const int warp     = tid >> 5;
     const int lane     = tid & 31;
@@ -724,41 +725,77 @@ static __global__ void mul_mat_bf16_tc_splitk(
     const int row_base = blockIdx.x * 16;
     const int split_id = blockIdx.y;
 
-    const int n_k16_total = ncols_k >> 4;
-    const int k16_per_sp  = (n_k16_total + k_splits - 1) / k_splits;
-    const int k16_beg     = split_id * k16_per_sp;
-    const int k16_end     = min(n_k16_total, k16_beg + k16_per_sp);
+    // Process 32 K-elements (2x m16n8k16 = 64 bytes/row = 4x 16-byte cp.async/row) per warp per iteration!
+    const int n_k32_total = ncols_k >> 5;
+    const int k32_per_sp  = (n_k32_total + k_splits - 1) / k_splits;
+    const int k32_beg     = split_id * k32_per_sp;
+    const int k32_end     = min(n_k32_total, k32_beg + k32_per_sp);
 
-    const int r0 = row_base + groupID;
-    const int r1 = row_base + groupID + 8;
+    // 4 warps x 2 stages x 16 rows x 32 bf16 (64 bytes, 16-byte aligned!) = 8 KB SMEM total
+    __shared__ uint32_t s_a[4][2][16][16]; // [warp][stage][row][16 uint32_t = 32 bf16]
 
-    const uint32_t * row0_ptr = (r0 < nrows) ? (const uint32_t *) (x + (int64_t) r0 * stride_row) : nullptr;
-    const uint32_t * row1_ptr = (r1 < nrows) ? (const uint32_t *) (x + (int64_t) r1 * stride_row) : nullptr;
-    const float2   * y_ptr    = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
+    const float2 * y_ptr = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
+
+    auto load_stage = [&](int stage, int k32) {
+        // 32 lanes copy 16 rows x 4 int4s = 64 int4s (2 cp.async per lane!)
+        const int k_off = k32 << 5;
+#pragma unroll
+        for (int pass = 0; pass < 2; ++pass) {
+            const int c   = pass * 32 + lane; // 0..63
+            const int r   = c >> 2;           // 0..15
+            const int ic  = c & 3;            // 0..3 (each 16 bytes = 8 bf16)
+            const int row = min(row_base + r, nrows - 1);
+            const char * src = (const char *) (x + (int64_t) row * stride_row + k_off) + ic * 16;
+            const unsigned int dst_s = ggml_cuda_cvta_generic_to_shared(&s_a[warp][stage][r][ic * 4]);
+            cp_async_cg_16<256>(dst_s, src);
+        }
+    };
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
-    for (int k16 = k16_beg + warp; k16 < k16_end; k16 += 4) {
-        const int k2 = k16 << 3; // 16 elems / 2 = 8 uint32_t (bf162)
-        const uint32_t a0 = row0_ptr ? row0_ptr[k2 + tid4]     : 0u;
-        const uint32_t a1 = row1_ptr ? row1_ptr[k2 + tid4]     : 0u;
-        const uint32_t a2 = row0_ptr ? row0_ptr[k2 + tid4 + 4] : 0u;
-        const uint32_t a3 = row1_ptr ? row1_ptr[k2 + tid4 + 4] : 0u;
-
-        uint32_t b0 = 0u, b1 = 0u;
-        if (y_ptr) {
-            const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr[k2 + tid4]);
-            const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr[k2 + tid4 + 4]);
-            b0 = *reinterpret_cast<const uint32_t *>(&vb0);
-            b1 = *reinterpret_cast<const uint32_t *>(&vb1);
-        }
-
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    int k32_first = k32_beg + warp;
+    if (k32_first < k32_end) {
+        load_stage(0, k32_first);
     }
+    cp_async_commit_group();
+
+    int stage = 0;
+    for (int k32 = k32_first; k32 < k32_end; k32 += 4) {
+        const int k32_next = k32 + 4;
+        if (k32_next < k32_end) {
+            load_stage(stage ^ 1, k32_next);
+        }
+        cp_async_commit_group();
+        cp_async_wait_group<1>();
+        __syncwarp();
+
+        const int k2_base = k32 << 4; // 32 elems / 2 = 16 float2/bf162
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int so = sub * 8;
+            const uint32_t a0 = s_a[warp][stage][groupID][so + tid4];
+            const uint32_t a1 = s_a[warp][stage][groupID + 8][so + tid4];
+            const uint32_t a2 = s_a[warp][stage][groupID][so + tid4 + 4];
+            const uint32_t a3 = s_a[warp][stage][groupID + 8][so + tid4 + 4];
+
+            uint32_t b0 = 0u, b1 = 0u;
+            if (y_ptr) {
+                const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr[k2_base + so + tid4]);
+                const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr[k2_base + so + tid4 + 4]);
+                b0 = *reinterpret_cast<const uint32_t *>(&vb0);
+                b1 = *reinterpret_cast<const uint32_t *>(&vb1);
+            }
+
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        __syncwarp();
+        stage ^= 1;
+    }
+    cp_async_wait_all();
 
     __shared__ float smem[4][16][8];
     smem[warp][groupID][2 * tid4 + 0]     = d0;
@@ -961,8 +998,8 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
             if (bf16_tc_en && ampere_mma_available(cc) && !ids && !fusion &&
                 ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
                 ncols_dst >= 2 && ncols_dst <= 8 &&
-                ne00 >= 256 && (ne00 % 64) == 0 && (s01 % 2) == 0 && (stride_col_y % 2) == 0 &&
-                ((uintptr_t) src0_d % 4) == 0 && ((uintptr_t) src1_d % 8) == 0) {
+                ne00 >= 256 && (ne00 % 64) == 0 && (s01 % 8) == 0 && (stride_col_y % 2) == 0 &&
+                ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 8) == 0) {
                 const int n_rt  = (int) ((ne01 + 15) / 16);
                 const int n_k64 = (int) (ne00 / 64);
                 const int nsm   = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;

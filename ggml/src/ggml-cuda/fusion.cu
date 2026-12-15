@@ -3075,6 +3075,34 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            // Patch 0048: Fused mmq_few gate+up+SwiGLU for Q4_K (MoE routed) and Q8_0 (shared expert), ncg==1 (ncols<=8)!
+            {
+                static const bool mmq_few_glu_en = []() {
+                    const char * e = getenv("GGML_CUDA_MMQ_FEW_GLU");
+                    return !e || e[0] == '\0' || atoi(e) != 0;
+                }();
+                const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+                const int64_t ncols_eff = ids ? ids->ne[1] : src1->ne[1];
+                const bool type_ok = (src0->type == GGML_TYPE_Q4_K) || (src0->type == GGML_TYPE_Q8_0 && !ids);
+                if (mmq_few_glu_en && type_ok && ncols_eff <= 8 &&
+                    ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
+                    !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
+                    gate->src[0]->type == src0->type && ggml_are_same_stride(gate->src[0], src0) &&
+                    ggml_cuda_should_fuse_mul_mat(up, gate, glu) &&
+                    ggml_cuda_should_use_mmq_few(src0, src1, ids, up, cc) &&
+                    ggml_cuda_should_use_mmq_few(gate->src[0], src1, ids, gate, cc)) {
+                    ggml_cuda_mm_fusion_args_host fusion_data{};
+                    fusion_data.gate      = gate->src[0];
+                    fusion_data.glu_op    = GGML_GLU_OP_SWIGLU;
+                    fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+
+                    ggml_cuda_mul_mat_q_few(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                    fused_mul_mat_vec = true;
+                    fused_node_count  = 3;
+                    break;
+                }
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate->src[0];

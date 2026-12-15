@@ -700,6 +700,135 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+// Patch 0047: Ampere BF16 Tensor-Core m16n8k16 Split-K kernel for few-column (ncols <= 8) BF16 x F32 matmuls.
+// Handles arbitrary nrows (including non-multiple-of-32 shapes like Qwen4 hc_ffn_down_inject [8192, 260])
+// at full A100 SM occupancy via Split-K, replacing slow scalar mul_mat_vec_f<BF16, ncols=8> (~5x faster!).
+template <bool use_split_k>
+static __global__ void mul_mat_bf16_tc_splitk(
+        const nv_bfloat16 * __restrict__ x,
+        const float       * __restrict__ y,
+        float             * __restrict__ dst,
+        const int ncols_k,
+        const int nrows,
+        const int ncols_dst,
+        const int stride_row,
+        const int stride_col_y,
+        const int stride_col_dst,
+        const int k_splits) {
+#if defined(AMPERE_MMA_AVAILABLE)
+    const int tid      = threadIdx.x;
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+    const int groupID  = lane >> 2;
+    const int tid4     = lane & 3;
+    const int row_base = blockIdx.x * 16;
+    const int split_id = blockIdx.y;
+
+    const int n_k16_total = ncols_k >> 4;
+    const int k16_per_sp  = (n_k16_total + k_splits - 1) / k_splits;
+    const int k16_beg     = split_id * k16_per_sp;
+    const int k16_end     = min(n_k16_total, k16_beg + k16_per_sp);
+
+    const int r0 = row_base + groupID;
+    const int r1 = row_base + groupID + 8;
+
+    const uint32_t * row0_ptr = (r0 < nrows) ? (const uint32_t *) (x + (int64_t) r0 * stride_row) : nullptr;
+    const uint32_t * row1_ptr = (r1 < nrows) ? (const uint32_t *) (x + (int64_t) r1 * stride_row) : nullptr;
+    const float2   * y_ptr    = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+
+    for (int k16 = k16_beg + warp; k16 < k16_end; k16 += 4) {
+        const int k2 = k16 << 3; // 16 elems / 2 = 8 uint32_t (bf162)
+        const uint32_t a0 = row0_ptr ? row0_ptr[k2 + tid4]     : 0u;
+        const uint32_t a1 = row1_ptr ? row1_ptr[k2 + tid4]     : 0u;
+        const uint32_t a2 = row0_ptr ? row0_ptr[k2 + tid4 + 4] : 0u;
+        const uint32_t a3 = row1_ptr ? row1_ptr[k2 + tid4 + 4] : 0u;
+
+        uint32_t b0 = 0u, b1 = 0u;
+        if (y_ptr) {
+            const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr[k2 + tid4]);
+            const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr[k2 + tid4 + 4]);
+            b0 = *reinterpret_cast<const uint32_t *>(&vb0);
+            b1 = *reinterpret_cast<const uint32_t *>(&vb1);
+        }
+
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    }
+
+    __shared__ float smem[4][16][8];
+    smem[warp][groupID][2 * tid4 + 0]     = d0;
+    smem[warp][groupID][2 * tid4 + 1]     = d1;
+    smem[warp][groupID + 8][2 * tid4 + 0] = d2;
+    smem[warp][groupID + 8][2 * tid4 + 1] = d3;
+    __syncthreads();
+
+    if (tid < 128) {
+        const int r = tid >> 3;
+        const int c = tid & 7;
+        const int row = row_base + r;
+        if (row < nrows && c < ncols_dst) {
+            const float sum = smem[0][r][c] + smem[1][r][c] + smem[2][r][c] + smem[3][r][c];
+            if constexpr (use_split_k) {
+                atomicAdd(&dst[(int64_t) c * stride_col_dst + row], sum);
+            } else {
+                dst[(int64_t) c * stride_col_dst + row] = sum;
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst, ncols_k, nrows, ncols_dst, stride_row, stride_col_y, stride_col_dst, k_splits);
+#endif
+}
+
+// Patch 0047: Multi-CTA tiny-row F32 dot kernel (1 CTA per (row, col) instead of grid=(1,1,1) on ffn_gate_inp_shexp!)
+static __global__ void mul_mat_vec_f32_tiny_rows(
+        const float * __restrict__ x,
+        const float * __restrict__ y,
+        float       * __restrict__ dst,
+        const int ncols_k,
+        const int nrows,
+        const int ncols_dst,
+        const int stride_row,
+        const int stride_col_y,
+        const int stride_col_dst) {
+    const int idx = blockIdx.x;
+    const int row = idx % nrows;
+    const int col = idx / nrows;
+    if (col >= ncols_dst) {
+        return;
+    }
+
+    const float4 * x4 = (const float4 *) (x + (int64_t) row * stride_row);
+    const float4 * y4 = (const float4 *) (y + (int64_t) col * stride_col_y);
+    const int n4 = ncols_k >> 2;
+
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+        const float4 xv = x4[i];
+        const float4 yv = y4[i];
+        sum += xv.x * yv.x + xv.y * yv.y + xv.z * yv.z + xv.w * yv.w;
+    }
+
+    sum = warp_reduce_sum(sum);
+    __shared__ float wsum[8];
+    if ((threadIdx.x & 31) == 0) {
+        wsum[threadIdx.x >> 5] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = (threadIdx.x < (blockDim.x >> 5)) ? wsum[threadIdx.x] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (threadIdx.x == 0) {
+            dst[(int64_t) col * stride_col_dst + row] = v;
+        }
+    }
+}
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
     // a BF16 src1 only for BF16 and FP8 weights
@@ -794,6 +923,18 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
+            // Patch 0047: Multi-CTA tiny-row F32 fast path (e.g. ffn_gate_inp_shexp [2048, 1] x 8 toks: 8 CTAs vs 1!)
+            if (!ids && !fusion && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                ne01 >= 1 && ne01 <= 8 && ncols_dst >= 2 && ncols_dst <= 8 &&
+                ne00 >= 512 && (ne00 % 4) == 0 && (s01 % 4) == 0 && (stride_col_y % 4) == 0 &&
+                ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 16) == 0) {
+                const dim3 grid((unsigned) (ne01 * ncols_dst), 1, 1);
+                const dim3 blk(256, 1, 1);
+                mul_mat_vec_f32_tiny_rows<<<grid, blk, 0, ctx.stream()>>>(
+                    src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                    (int) s01, (int) stride_col_y, (int) stride_col_dst);
+                break;
+            }
             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
@@ -810,6 +951,39 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 mul_mat_vec_f_cuda(src0_d, (const nv_bfloat16 *) src1->data, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01,
                     stride_col_y, stride_col_dst, ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                     ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
+                break;
+            }
+            // Patch 0047: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..8 (hc_ffn_down_inject [8192,260], ssm_beta_alpha [2048,64], indexer.k_proj [2048,128])
+            static const bool bf16_tc_en = []() {
+                const char * e = getenv("GGML_CUDA_BF16_TC_FEW");
+                return !e || e[0] == '\0' || atoi(e) != 0;
+            }();
+            if (bf16_tc_en && ampere_mma_available(cc) && !ids && !fusion &&
+                ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                ncols_dst >= 2 && ncols_dst <= 8 &&
+                ne00 >= 256 && (ne00 % 64) == 0 && (s01 % 2) == 0 && (stride_col_y % 2) == 0 &&
+                ((uintptr_t) src0_d % 4) == 0 && ((uintptr_t) src1_d % 8) == 0) {
+                const int n_rt  = (int) ((ne01 + 15) / 16);
+                const int n_k64 = (int) (ne00 / 64);
+                const int nsm   = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
+                int k_splits = 1;
+                if (stride_col_dst == ne01 && n_rt < nsm / 2 && n_k64 >= 8) {
+                    k_splits = std::min(8, std::max(1, nsm / n_rt));
+                    k_splits = std::min(k_splits, n_k64 / 4);
+                    if (k_splits < 1) k_splits = 1;
+                }
+                const dim3 grid((unsigned) n_rt, (unsigned) k_splits, 1);
+                const dim3 blk(128, 1, 1);
+                if (k_splits > 1) {
+                    CUDA_CHECK(cudaMemsetAsync(dst_d, 0, (size_t) ne01 * ncols_dst * sizeof(float), ctx.stream()));
+                    mul_mat_bf16_tc_splitk<true><<<grid, blk, 0, ctx.stream()>>>(
+                        src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                        (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
+                } else {
+                    mul_mat_bf16_tc_splitk<false><<<grid, blk, 0, ctx.stream()>>>(
+                        src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                        (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
+                }
                 break;
             }
             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,

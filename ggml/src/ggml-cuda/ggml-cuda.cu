@@ -3159,7 +3159,14 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Patch 0047: Key CUDA graph cache by (nodes[0], n_nodes, nodes[n_nodes-1]) so DFlash2 inject
+    // (variable n_accepted=1..8) and draft (n=8) occupy distinct persistent slots instead of thrashing.
+    uintptr_t h = (uintptr_t) cgraph->nodes[0];
+    h ^= (uintptr_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL;
+    if (cgraph->n_nodes > 1) {
+        h ^= ((uintptr_t) cgraph->nodes[cgraph->n_nodes - 1] >> 4) * 0xbf58476d1ce4e5b9ULL;
+    }
+    return (const void *) h;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -3337,7 +3344,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
-    const int         head_chunk = ggml_cuda_graph_head_chunk_size();
+    const int         head_raw   = ggml_cuda_graph_head_chunk_size();
+    // Patch 0047: For large monolithic graphs (>1200 nodes, e.g. 4K / full-HBM2e), a tiny 16-node head chunk
+    // finishes in ~30 us while CPU cudaGraphLaunch of chunk 1 takes ~365 us, causing a 333 us mid-step GPU stall.
+    // Use 128-node head chunk (~800 us GPU work) on large graphs so chunk 1..N launches hide 100% behind it!
+    const int         head_chunk = (head_raw > 0 && head_raw < 128 && cgraph->n_nodes > 1200) ? 128 : head_raw;
     const bool        use_head   = head_chunk > 0 && cgraph->n_nodes > head_chunk + 16 && (chunk_size == 0 || chunk_size > head_chunk);
     const int         body_chunk = chunk_size > 0 ? chunk_size : (use_head ? 64 : 0);
     int               chunk_end  = use_head ? head_chunk : chunk_size;

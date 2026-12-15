@@ -1682,10 +1682,29 @@ ggml_tensor * llama_kv_cache::cold_kv_step(
         ggml_tensor  * k_cur,
         ggml_tensor  * v_cur,
         ggml_tensor  * k_idxs,
-        int32_t        il) const {
+        int32_t        il,
+        ggml_tensor  * spec_top_k_next) const {
     GGML_ASSERT(qsa_cold != nullptr);
     const int32_t ikv = map_layer_ids.at(il);
-    return qsa_cold->build_step_node(ctx, (uint32_t) ikv, sel_rows, k_cur, v_cur, k_idxs);
+    return qsa_cold->build_step_node(ctx, (uint32_t) ikv, sel_rows, k_cur, v_cur, k_idxs, spec_top_k_next);
+}
+
+ggml_tensor * llama_kv_cache::cold_kv_prefetch(
+        ggml_context * ctx,
+        ggml_tensor  * spec_top_k,
+        int32_t        target_il) const {
+    GGML_ASSERT(qsa_cold != nullptr);
+    const int32_t ikv = map_layer_ids.at(target_il);
+    return qsa_cold->build_prefetch_node(ctx, (uint32_t) ikv, spec_top_k);
+}
+
+ggml_tensor * llama_kv_cache::cold_kv_prefetch_rows(
+        ggml_context * ctx,
+        ggml_tensor  * sel_rows,
+        int32_t        target_il) const {
+    GGML_ASSERT(qsa_cold != nullptr);
+    const int32_t ikv = map_layer_ids.at(target_il);
+    return qsa_cold->build_prefetch_rows_node(ctx, (uint32_t) ikv, sel_rows);
 }
 
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
@@ -3481,8 +3500,23 @@ ggml_tensor * llama_kv_cache_context::cold_kv_step(
         ggml_tensor  * k_cur,
         ggml_tensor  * v_cur,
         ggml_tensor  * k_idxs,
-        int32_t        il) const {
-    return kv->cold_kv_step(ctx, sel_rows, k_cur, v_cur, k_idxs, il);
+        int32_t        il,
+        ggml_tensor  * spec_top_k_next) const {
+    return kv->cold_kv_step(ctx, sel_rows, k_cur, v_cur, k_idxs, il, spec_top_k_next);
+}
+
+ggml_tensor * llama_kv_cache_context::cold_kv_prefetch(
+        ggml_context * ctx,
+        ggml_tensor  * spec_top_k,
+        int32_t        target_il) const {
+    return kv->cold_kv_prefetch(ctx, spec_top_k, target_il);
+}
+
+ggml_tensor * llama_kv_cache_context::cold_kv_prefetch_rows(
+        ggml_context * ctx,
+        ggml_tensor  * sel_rows,
+        int32_t        target_il) const {
+    return kv->cold_kv_prefetch_rows(ctx, sel_rows, target_il);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {

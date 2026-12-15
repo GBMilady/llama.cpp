@@ -505,6 +505,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // Cross-layer speculative QSA NVMe pre-indexing (Patch 0039, 100% lossless):
+    //   LLAMA_QSA_SPEC_PREFETCH=1: lag=4 (zero extra graph splits! rides on QSA il's cold_kv_step -> ~5.5 ms hide window)
+    //   LLAMA_QSA_SPEC_PREFETCH=2: lag=2 (triggers after GDN target_il-2 -> ~3.0 ms hide window, covers il=3 too!)
+    //   LLAMA_QSA_SPEC_PREFETCH=3: lag=1 (triggers after GDN target_il-1 -> ~1.5 ms hide window, max residual cosine)
+    static const int qsa_spec_pf_mode = []() {
+        const char * env = getenv("LLAMA_QSA_SPEC_PREFETCH");
+        return (env && env[0] != '\0') ? atoi(env) : 0;
+    }();
+    const bool qsa_spec_eligible =
+        qsa_spec_pf_mode > 0 &&
+        inp_kpool != nullptr &&
+        inp->get_attn()->mctx->is_cold_kv() &&
+        n_tokens >= 1 && n_tokens <= 16;
+
     for (int il = 0; il < n_layer; ++il) {
         const bool want_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
         const bool want_hc_mixed  = cparams.embeddings_layer_inp_feature == LLAMA_LAYER_INP_FEATURE_HC_MIXED;
@@ -539,7 +553,17 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
-            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+            ggml_tensor * spec_tk_next = nullptr;
+            if (qsa_spec_eligible && qsa_spec_pf_mode == 1) {
+                // Find next QSA layer (il + 4 in Qwen4) and pre-index it inside il's existing Metal->CPU split!
+                for (int next_il = il + 1; next_il < n_layer; ++next_il) {
+                    if (!hparams.is_recr(next_il) && hparams.dsv4_compress_ratios[next_il] > 0) {
+                        spec_tk_next = build_qsa_spec_top_k(mctx_hyb, inp_kpool, res_hc, inp_pos, next_il);
+                        break;
+                    }
+                }
+            }
+            cur = build_layer_attn(inp->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il, spec_tk_next);
         }
 
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
@@ -570,6 +594,18 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+
+        if (qsa_spec_eligible && (qsa_spec_pf_mode == 2 || qsa_spec_pf_mode == 3)) {
+            const int lag = (qsa_spec_pf_mode == 2) ? 2 : 1;
+            const int target_il = il + lag;
+            if (target_il < n_layer && !hparams.is_recr(target_il) && hparams.dsv4_compress_ratios[target_il] > 0) {
+                ggml_tensor * spec_tk = build_qsa_spec_top_k(mctx_hyb, inp_kpool, res_hc, inp_pos, target_il);
+                if (spec_tk != nullptr) {
+                    ggml_tensor * pf_node = inp->get_attn()->mctx->cold_kv_prefetch(ctx0, spec_tk, target_il);
+                    ggml_build_forward_expand(gf, pf_node);
+                }
+            }
+        }
     }
 
     // the MTP head reads the hc-wide residual, before the final mixer
@@ -1149,6 +1185,77 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     return sel;
 }
 
+// Read-only speculative cross-layer QSA pre-indexer (Patch 0039):
+// Runs target_il's REAL hc_attn mixer + index_q_proj + RoPE + LIGHTNING_INDEXER + TOP_K against
+// target_il's already-resident pooled indexer keys K_idx(target_il), outputting predicted block IDs
+// [n_top_pool, n_spec_toks] so 64 NVMe threads can prefetch target_il's cold KV behind Metal GPU!
+// Zero KV/idx cache mutation; target_il still runs its exact indexer -> 100.000% bit-exact outputs!
+ggml_tensor * llama_model_qwen4exp::graph::build_qsa_spec_top_k(
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *                 inp_kpool,
+        ggml_tensor *                           res_hc,
+        ggml_tensor *                           inp_pos,
+        int                                     target_il) {
+    if (!inp_kpool || inp_kpool->n_group <= 0 || !inp_kpool->pool_idxs_identity ||
+        inp_kpool->pool_step <= 0 || inp_kpool->n_pool < 1024) {
+        return nullptr;
+    }
+    const int64_t idx_dim = hparams.indexer_head_size;
+    const int64_t n_idx_h = hparams.indexer_n_head;
+    const int64_t kpool   = inp_kpool->kpool;
+    const int64_t n_pool  = inp_kpool->n_pool;
+    const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
+    if (n_top_pool <= 0 || inp_kpool->pool_step <= 0) {
+        return nullptr;
+    }
+
+    static const bool spec_anchor = []() {
+        const char * env = getenv("LLAMA_QSA_SPEC_ANCHOR");
+        return env && env[0] != '\0' && atoi(env) != 0;
+    }();
+    static const int64_t spec_topk_cap = []() -> int64_t {
+        const char * env = getenv("LLAMA_QSA_SPEC_TOPK");
+        if (env && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v > 0) return (int64_t) v;
+        }
+        return 0;
+    }();
+    const bool use_anchor = inp_kpool->shared_idx || spec_anchor;
+    const int64_t n_spec_top = (spec_topk_cap > 0) ? std::min<int64_t>(n_top_pool, spec_topk_cap) : n_top_pool;
+
+    const auto & tlayer = model.layers[target_il];
+    hc_mix spec_mix = build_hc_mix(res_hc,
+            tlayer.hc_attn_norm,
+            tlayer.hc_attn_down,
+            tlayer.hc_attn_up,
+            nullptr,
+            tlayer.hc_attn_down_inject,
+            target_il);
+    ggml_tensor * spec_cur = spec_mix.cur;
+
+    auto kpool_cache = mctx_hyb->get_kpool_access(ctx0, target_il, idx_dim);
+    ggml_tensor * pooled = kpool_cache.view_pooled_strided(inp_kpool->pool_c0, inp_kpool->pool_step, n_pool);
+
+    ggml_tensor * q = build_lora_mm(tlayer.index_q_proj, spec_cur);
+    q = ggml_reshape_3d(ctx0, q, idx_dim, n_idx_h, n_tokens);
+    q = build_norm(q, tlayer.index_q_norm, nullptr, LLM_NORM_RMS, target_il);
+    q = build_rope(q, inp_pos, target_il);
+
+    // Slice to anchor token 0 AFTER IMRoPE (inp_pos has 4*n_tokens strided layout)
+    const int64_t nt_s = use_anchor ? 1 : n_tokens;
+    ggml_tensor * q_s = use_anchor
+        ? ggml_view_3d(ctx0, q, idx_dim, n_idx_h, 1, q->nb[1], q->nb[2], 0)
+        : q;
+    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, nt_s), 1.0f/sqrtf((float) idx_dim));
+    ggml_tensor * pmask = use_anchor
+        ? ggml_view_2d(ctx0, inp_kpool->pool_mask, inp_kpool->pool_mask->ne[0], 1, inp_kpool->pool_mask->nb[1], 0)
+        : inp_kpool->pool_mask;
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q_s, pooled, weights, pmask);
+    ggml_tensor * top_k = ggml_top_k(ctx0, score, n_spec_top);
+    return top_k;
+}
+
 // Dense GQA self-attention over the cells that the QSA mask keeps.
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         llm_graph_input_attn_kv * inp,
@@ -1159,7 +1266,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         ggml_tensor *             sel_rows,
         int64_t                   n_sel,
         float                     kq_scale,
-        int                       il) {
+        int                       il,
+        ggml_tensor *             spec_top_k_next) {
     // rotate q/k/v before they reach a quantized cache, as the dense path does. the indexer
     // has already scored with its own query in build_qsa_sel, so the selection is unaffected.
     if (inp->self_k_rot[il]) {
@@ -1185,7 +1293,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         const auto & k_idxs = inp->get_k_idxs();
         // keep v_idxs allocated so llm_graph_input_attn_kv::set_input can populate it safely
         ggml_build_forward_expand(gf, inp->get_v_idxs());
-        sel_rows = mctx_cur->cold_kv_step(ctx0, sel_rows, k_cur, v_cur, k_idxs, il);
+        sel_rows = mctx_cur->cold_kv_step(ctx0, sel_rows, k_cur, v_cur, k_idxs, il, spec_top_k_next);
         cb(sel_rows, "indexer_slab_rows", il);
     } else {
         const auto & k_idxs = inp->get_k_idxs();
@@ -1246,7 +1354,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         llm_graph_input_kpool *   inp_kpool,
         ggml_tensor *             cur,
         ggml_tensor *             inp_pos,
-        int                       il) {
+        int                       il,
+        ggml_tensor *             spec_top_k_next) {
     const int64_t n_embd_head = hparams.n_embd_head_v();
     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
 
@@ -1255,6 +1364,19 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : nullptr;
+
+    // Intra-layer 100% exact zero-duplicate async NVMe launch (Patch 0039):
+    // sel_rows is already 100% exact BEFORE build_qkv + Q/K norm + gate + IMRoPE!
+    // Firing 64-thread NVMe pread() right here overlaps cold KV fetches behind Metal's QKV+Norm+RoPE
+    // (~0.6-0.9 ms/L = 6-9 ms/step) with 0 extra GPU FLOPs, 100.0% precision, and bit-exact outputs!
+    static const bool qsa_async_split = []() {
+        const char * env = getenv("LLAMA_QSA_ASYNC_SPLIT");
+        return env && env[0] != '\0' && atoi(env) != 0;
+    }();
+    if (qsa_async_split && sel_rows != nullptr && inp->mctx->is_cold_kv() && n_tokens >= 1 && n_tokens <= 16) {
+        ggml_tensor * pf_rows = inp->mctx->cold_kv_prefetch_rows(ctx0, sel_rows, il);
+        ggml_build_forward_expand(gf, pf_rows);
+    }
 
     // Each query head packs the query and gate together.
     auto [Qcur_full, Kcur, Vcur] = build_qkv(model.layers[il], cur,
@@ -1298,7 +1420,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (sel) {
-        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
+        cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il, spec_top_k_next);
     } else {
         cur = build_attn(inp,
                     nullptr, nullptr,

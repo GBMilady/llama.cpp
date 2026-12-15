@@ -75,13 +75,23 @@ public:
     //   - Writes n_tokens from k_cur/v_cur (F32 [head_dim, n_head_kv, n_tokens]) into k_idxs (I64 [n_tokens])
     //   - Remaps sel_rows (I32 [n_res, n_groups]) -> dst_slab_rows (I32 [n_res, n_groups]),
     //     fetching any missed 4-token blocks into the GPU slab first.
+    //   - Optionally launches speculative cross-layer NVMe prefetch for ikv+1 from spec_top_k_next (I32 [k, T]).
     void step(
             uint32_t             ikv,
             const ggml_tensor *  sel_rows,
             const ggml_tensor *  k_cur,
             const ggml_tensor *  v_cur,
             const ggml_tensor *  k_idxs,
-            ggml_tensor *        dst_slab_rows);
+            ggml_tensor *        dst_slab_rows,
+            const ggml_tensor *  spec_top_k_next = nullptr);
+
+    // Standalone non-blocking speculative NVMe prefetch trigger for target_ikv from spec_top_k (I32 [k, T])
+    void prefetch_from_topk(uint32_t target_ikv, const ggml_tensor * spec_top_k);
+
+    // Intra-layer 100% exact non-blocking NVMe prefetch trigger from sel_rows (I32 [n_res, n_groups])
+    // Runs right after build_qsa_sel and BEFORE build_qkv + norm + gate_sigmoid + IMRoPE (Patch 0039):
+    // 0 extra GPU FLOPs, 100.0% precision, overlaps 64-thread NVMe pread() behind QKV/RoPE on Metal!
+    void prefetch_from_sel_rows(uint32_t target_ikv, const ggml_tensor * sel_rows);
 
     // Build the ggml_custom node for a QSA layer
     ggml_tensor * build_step_node(
@@ -90,7 +100,20 @@ public:
             ggml_tensor *  sel_rows,
             ggml_tensor *  k_cur,
             ggml_tensor *  v_cur,
-            ggml_tensor *  k_idxs);
+            ggml_tensor *  k_idxs,
+            ggml_tensor *  spec_top_k_next = nullptr);
+
+    // Build a tiny non-blocking ggml_custom trigger node for cross-layer speculative prefetch
+    ggml_tensor * build_prefetch_node(
+            ggml_context * ctx,
+            uint32_t       target_ikv,
+            ggml_tensor *  spec_top_k);
+
+    // Build a tiny non-blocking ggml_custom trigger node for intra-layer exact sel_rows NVMe launch
+    ggml_tensor * build_prefetch_rows_node(
+            ggml_context * ctx,
+            uint32_t       target_ikv,
+            ggml_tensor *  sel_rows);
 
     // Log cumulative hit-rate / latency telemetry (if LLAMA_QSA_COLD_STATS=1)
     void log_stats() const;
@@ -171,6 +194,8 @@ private:
     };
 
     static void custom_step_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
+    static void custom_prefetch_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
+    static void custom_prefetch_rows_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
 
     void io_flush_batch(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs);
     void io_fetch_batch(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);

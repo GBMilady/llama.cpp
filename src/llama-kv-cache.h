@@ -226,7 +226,9 @@ public:
     bool is_cold_kv() const;
     bool has_cold_slab() const { return cold_slab_size > 0; }
     uint32_t get_cold_slab_size() const { return cold_slab_size; }
-    ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il) const;
+    ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il, ggml_tensor * spec_top_k_next = nullptr) const;
+    ggml_tensor * cold_kv_prefetch(ggml_context * ctx, ggml_tensor * spec_top_k, int32_t target_il) const;
+    ggml_tensor * cold_kv_prefetch_rows(ggml_context * ctx, ggml_tensor * sel_rows, int32_t target_il) const;
 
     //
     // preparation API
@@ -477,7 +479,9 @@ public:
     bool is_cold_kv() const;
     bool has_cold_slab() const { return kv->has_cold_slab(); }
     bool is_compact_idx() const;
-    ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il) const;
+    ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il, ggml_tensor * spec_top_k_next = nullptr) const;
+    ggml_tensor * cold_kv_prefetch(ggml_context * ctx, ggml_tensor * spec_top_k, int32_t target_il) const;
+    ggml_tensor * cold_kv_prefetch_rows(ggml_context * ctx, ggml_tensor * sel_rows, int32_t target_il) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but

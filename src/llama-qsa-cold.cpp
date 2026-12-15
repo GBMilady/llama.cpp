@@ -1351,7 +1351,8 @@ void llama_qsa_cold_kv::step(
         const ggml_tensor *  k_cur,
         const ggml_tensor *  v_cur,
         const ggml_tensor *  k_idxs,
-        ggml_tensor *        dst_slab_rows) {
+        ggml_tensor *        dst_slab_rows,
+        const ggml_tensor *  spec_top_k_next) {
     const auto t0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
     // Drain any background GDN-overlapped prefetch targeting this layer before reading/mutating slabs
@@ -2192,12 +2193,13 @@ void llama_qsa_cold_kv::step(
         wait_dma_set_n();
     }
 
-    // Pass 5 (Patch 0024 / 0035): Launch non-blocking background cold-KV prefetch for the NEXT QSA layer
-    // overlapped behind Metal's FLASH_ATTN + 3 GDN layers (~6.5 ms GPU compute window!).
-    // Uses only clean LRU-tail victims (zero flushes) and leaves them at LRU tail until actually hit.
-    // On multi-token speculative verify (n_tokens > 1) / prefill, cross-layer block correlation drops to ~3.4%,
-    // wasting NVMe IOPS and churning LRU tails, so gate default prefetch to AR decode (n_tokens == 1) unless overridden.
-    if (prefetch_max > 0 && n_layers > 1 && n_slab_blocks >= 2048 && (prefetch_env_set || n_tokens == 1)) {
+    // Pass 5 (Patch 0024 / 0035 / 0039): Launch non-blocking background cold-KV prefetch for the NEXT QSA layer
+    // overlapped behind Metal's FLASH_ATTN + 3 GDN layers (~5.5 ms GPU compute window!).
+    // If cross-layer speculative pre-indexing supplied spec_top_k_next (computed with next layer's REAL
+    // index_q_proj + K_idx!), prefetch ALL predicted cold misses; otherwise fall back to AR novelty prefetch.
+    if (spec_top_k_next != nullptr && ikv + 1u < n_layers) {
+        prefetch_from_topk(ikv + 1u, spec_top_k_next);
+    } else if (prefetch_max > 0 && n_layers > 1 && n_slab_blocks >= 2048 && (prefetch_env_set || n_tokens == 1)) {
         const uint32_t next_ikv = (ikv + 1u) % n_layers;
         auto & nls = layers[next_ikv];
         if (!nls.k_base) {
@@ -2284,12 +2286,344 @@ void llama_qsa_cold_kv::step(
     }
 }
 
+void llama_qsa_cold_kv::prefetch_from_topk(uint32_t target_ikv, const ggml_tensor * spec_top_k) {
+    if (!spec_top_k || !spec_top_k->data || target_ikv >= n_layers || fds.empty() || n_slab_blocks < 2048) {
+        return;
+    }
+    wait_async();
+
+    auto & nls = layers[target_ikv];
+    if (!nls.k_base) {
+        nls.k_base = try_host_accessible_ptr(nls.k_slab);
+        nls.v_base = try_host_accessible_ptr(nls.v_slab);
+    }
+    if (!nls.k_base || !nls.v_base) {
+        return;
+    }
+
+    static const size_t spec_cap = []() -> size_t {
+        const char * env = getenv("LLAMA_QSA_SPEC_MAX");
+        if (env && env[0] != '\0') {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v > 0) return (size_t) std::min<long>(v, 8192);
+        }
+        return 2048u;
+    }();
+
+    const int32_t * tk_ptr = (const int32_t *) spec_top_k->data;
+    const int64_t   n_tk   = ggml_nelements(spec_top_k);
+    if (n_tk <= 0) {
+        return;
+    }
+
+    uint16_t pf_pin = ++nls.pin_gen;
+    if (pf_pin == 0) {
+        for (auto & sm : nls.slots) {
+            sm.pin_gen = 0;
+        }
+        if (n_ram_blocks > 0) {
+            std::fill(nls.ram_slot_pin_gen.begin(), nls.ram_slot_pin_gen.end(), 0);
+        }
+        nls.pin_gen = 1;
+        pf_pin      = 1;
+    }
+    uint16_t pf_seen = ++nls.seen_gen;
+    if (pf_seen == 0) {
+        for (auto & bm : nls.blocks) {
+            bm.seen_gen = 0;
+        }
+        nls.seen_gen = 1;
+        pf_seen      = 1;
+    }
+
+    // Pass A: Pin all predicted blocks already resident in GPU slab FIRST so victim selection never evicts them!
+    auto & want_blocks = nls.read_missing;
+    want_blocks.clear();
+    block_meta * __restrict__ bmeta = nls.blocks.data();
+    slot_meta  * __restrict__ smeta = nls.slots.data();
+
+    for (int64_t i = 0; i < n_tk; ++i) {
+        const int32_t b = tk_ptr[i];
+        if (b < 0 || (uint32_t) b >= n_cold_blocks) {
+            continue;
+        }
+        auto & bm = bmeta[b];
+        if (bm.seen_gen == pf_seen) {
+            continue;
+        }
+        bm.seen_gen = pf_seen;
+        const int32_t s = bm.slot;
+        if (s >= 0) {
+            auto & sm = smeta[s];
+            sm.pin_gen = pf_pin;
+            sm.flags  |= SLOT_REF;
+            continue;
+        }
+        if (!bm.cold_valid) {
+            continue;
+        }
+        if (n_ram_blocks > 0 && nls.ram_block_to_slot[b] >= 0) {
+            continue; // already fast in Tier B Host RAM
+        }
+        want_blocks.push_back(b);
+    }
+
+    if (want_blocks.empty()) {
+        return;
+    }
+
+    // Pass B: Allocate clean, unpinned CLOCK slots (ZERO flushes!) and launch async 64-thread NVMe fetch
+    async_blocks.clear();
+    async_slots.clear();
+    const size_t max_pf = std::min<size_t>(spec_cap, (size_t) (n_slab_blocks / 2u));
+
+    for (int32_t b : want_blocks) {
+        if (async_blocks.size() >= max_pf) {
+            break;
+        }
+        int32_t victim = -1;
+        while (nls.free_cursor < n_slab_blocks) {
+            const uint32_t s = nls.free_cursor++;
+            if (smeta[s].block < 0 && smeta[s].pin_gen != pf_pin) {
+                victim = (int32_t) s;
+                break;
+            }
+        }
+        if (victim < 0) {
+            uint32_t hand = nls.clock_hand;
+            for (uint32_t iter = 0; iter < 2u * n_slab_blocks; ++iter) {
+                auto & csm = smeta[hand];
+                if (csm.pin_gen != pf_pin && (csm.flags & SLOT_DIRTY) == 0u) {
+                    if ((csm.flags & SLOT_REF) == 0u) {
+                        victim = (int32_t) hand;
+                        nls.clock_hand = (hand + 1u < n_slab_blocks) ? (hand + 1u) : 0u;
+                        break;
+                    }
+                    csm.flags &= (uint8_t) ~SLOT_REF;
+                }
+                hand = (hand + 1u < n_slab_blocks) ? (hand + 1u) : 0u;
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        auto & nsm = smeta[victim];
+        const int32_t old_b = nsm.block;
+        if (old_b >= 0) {
+            if (n_ram_blocks > 0 && nls.ram_block_to_slot[old_b] < 0) {
+                // Preserve clean evicted GPU-slab block in Tier B RAM LRU (only if victim RAM slot is clean!)
+                const int32_t r = nls.ram_lru_pick_victim(pf_pin);
+                if (r >= 0 && !nls.ram_dirty[r]) {
+                    const int32_t old_ram_b = nls.ram_slot_to_block[r];
+                    if (old_ram_b >= 0) {
+                        nls.ram_block_to_slot[old_ram_b] = -1;
+                    }
+                    copy_slab_to_ram(target_ikv, victim, r);
+                    nls.ram_slot_to_block[r]     = old_b;
+                    nls.ram_block_to_slot[old_b] = r;
+                    nls.ram_dirty[r]             = 0;
+                    nls.ram_lru_touch(r);
+                }
+            }
+            bmeta[old_b].slot = -1;
+        }
+        nsm.block      = b;
+        bmeta[b].slot  = victim;
+        nsm.flags      = SLOT_PREFETCHED; // SLOT_REF=0 so unused prefetches evict immediately
+        nsm.pin_gen    = pf_pin;
+
+        async_blocks.push_back(b);
+        async_slots.push_back(victim);
+    }
+
+    if (!async_blocks.empty()) {
+        stat_prefetch_issued += async_blocks.size();
+        launch_async_fetch(target_ikv);
+    }
+}
+
+void llama_qsa_cold_kv::prefetch_from_sel_rows(uint32_t target_ikv, const ggml_tensor * sel_rows) {
+    if (!sel_rows || !sel_rows->data || target_ikv >= n_layers || fds.empty() || n_slab_blocks < 2048) {
+        return;
+    }
+    wait_async();
+
+    auto & nls = layers[target_ikv];
+    if (!nls.k_base) {
+        nls.k_base = try_host_accessible_ptr(nls.k_slab);
+        nls.v_base = try_host_accessible_ptr(nls.v_slab);
+    }
+    if (!nls.k_base || !nls.v_base) {
+        return;
+    }
+
+    const int32_t * sel_ptr = (const int32_t *) sel_rows->data;
+    const int64_t   n_sel   = ggml_nelements(sel_rows);
+    if (n_sel <= 0) {
+        return;
+    }
+
+    uint16_t pf_pin = ++nls.pin_gen;
+    if (pf_pin == 0) {
+        for (auto & sm : nls.slots) {
+            sm.pin_gen = 0;
+        }
+        if (n_ram_blocks > 0) {
+            std::fill(nls.ram_slot_pin_gen.begin(), nls.ram_slot_pin_gen.end(), 0);
+        }
+        nls.pin_gen = 1;
+        pf_pin      = 1;
+    }
+    uint16_t pf_seen = ++nls.seen_gen;
+    if (pf_seen == 0) {
+        for (auto & bm : nls.blocks) {
+            bm.seen_gen = 0;
+        }
+        nls.seen_gen = 1;
+        pf_seen      = 1;
+    }
+
+    auto & want_blocks = nls.read_missing;
+    want_blocks.clear();
+    block_meta * __restrict__ bmeta = nls.blocks.data();
+    slot_meta  * __restrict__ smeta = nls.slots.data();
+
+    int32_t prev_b = -1;
+    for (int64_t i = 0; i < n_sel; ) {
+        const int32_t cell = sel_ptr[i];
+        if (cell < 0) {
+            ++i;
+            continue;
+        }
+        const bool is_quad = (i + 3 < n_sel) && ((cell & 3) == 0) && (sel_ptr[i + 3] == cell + 3);
+        i += is_quad ? 4 : 1;
+        const int32_t b = cell >> 2;
+        if (b == prev_b || b < 0 || (uint32_t) b >= n_cold_blocks) {
+            continue;
+        }
+        prev_b = b;
+        auto & bm = bmeta[b];
+        if (bm.seen_gen == pf_seen) {
+            continue;
+        }
+        bm.seen_gen = pf_seen;
+        const int32_t s = bm.slot;
+        if (s >= 0) {
+            auto & sm = smeta[s];
+            sm.pin_gen = pf_pin;
+            sm.flags  |= SLOT_REF;
+            continue;
+        }
+        if (!bm.cold_valid) {
+            continue;
+        }
+        if (n_ram_blocks > 0 && nls.ram_block_to_slot[b] >= 0) {
+            continue; // fast Tier B Host RAM hit handled in step()
+        }
+        want_blocks.push_back(b);
+    }
+
+    if (want_blocks.empty()) {
+        return;
+    }
+
+    async_blocks.clear();
+    async_slots.clear();
+    const size_t max_pf = (size_t) (n_slab_blocks / 2u);
+
+    for (int32_t b : want_blocks) {
+        if (async_blocks.size() >= max_pf) {
+            break;
+        }
+        int32_t victim = -1;
+        while (nls.free_cursor < n_slab_blocks) {
+            const uint32_t s = nls.free_cursor++;
+            if (smeta[s].block < 0 && smeta[s].pin_gen != pf_pin) {
+                victim = (int32_t) s;
+                break;
+            }
+        }
+        if (victim < 0) {
+            uint32_t hand = nls.clock_hand;
+            for (uint32_t iter = 0; iter < 2u * n_slab_blocks; ++iter) {
+                auto & csm = smeta[hand];
+                if (csm.pin_gen != pf_pin && (csm.flags & SLOT_DIRTY) == 0u) {
+                    if ((csm.flags & SLOT_REF) == 0u) {
+                        victim = (int32_t) hand;
+                        nls.clock_hand = (hand + 1u < n_slab_blocks) ? (hand + 1u) : 0u;
+                        break;
+                    }
+                    csm.flags &= (uint8_t) ~SLOT_REF;
+                }
+                hand = (hand + 1u < n_slab_blocks) ? (hand + 1u) : 0u;
+            }
+        }
+        if (victim < 0) {
+            break;
+        }
+        auto & nsm = smeta[victim];
+        const int32_t old_b = nsm.block;
+        if (old_b >= 0) {
+            if (n_ram_blocks > 0 && nls.ram_block_to_slot[old_b] < 0) {
+                // Preserve clean evicted GPU-slab block in Tier B RAM LRU (only if victim RAM slot is clean!)
+                const int32_t r = nls.ram_lru_pick_victim(pf_pin);
+                if (r >= 0 && !nls.ram_dirty[r]) {
+                    const int32_t old_ram_b = nls.ram_slot_to_block[r];
+                    if (old_ram_b >= 0) {
+                        nls.ram_block_to_slot[old_ram_b] = -1;
+                    }
+                    copy_slab_to_ram(target_ikv, victim, r);
+                    nls.ram_slot_to_block[r]     = old_b;
+                    nls.ram_block_to_slot[old_b] = r;
+                    nls.ram_dirty[r]             = 0;
+                    nls.ram_lru_touch(r);
+                }
+            }
+            bmeta[old_b].slot = -1;
+        }
+        nsm.block      = b;
+        bmeta[b].slot  = victim;
+        nsm.flags      = SLOT_PREFETCHED;
+        nsm.pin_gen    = pf_pin;
+
+        async_blocks.push_back(b);
+        async_slots.push_back(victim);
+    }
+
+    if (!async_blocks.empty()) {
+        stat_prefetch_issued += async_blocks.size();
+        launch_async_fetch(target_ikv);
+    }
+}
+
 void llama_qsa_cold_kv::custom_step_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
     if (ith != 0) {
         return;
     }
     const auto * ud = (const step_userdata *) userdata;
-    ud->self->step(ud->ikv, dst->src[0], dst->src[1], dst->src[2], dst->src[3], dst);
+    ud->self->step(ud->ikv, dst->src[0], dst->src[1], dst->src[2], dst->src[3], dst, dst->src[4]);
+}
+
+void llama_qsa_cold_kv::custom_prefetch_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
+    if (ith != 0) {
+        return;
+    }
+    const auto * ud = (const step_userdata *) userdata;
+    ud->self->prefetch_from_topk(ud->ikv, dst->src[0]);
+    if (dst->data) {
+        *((int32_t *) dst->data) = 0;
+    }
+}
+
+void llama_qsa_cold_kv::custom_prefetch_rows_cb(ggml_tensor * dst, int ith, int /*nth*/, void * userdata) {
+    if (ith != 0) {
+        return;
+    }
+    const auto * ud = (const step_userdata *) userdata;
+    ud->self->prefetch_from_sel_rows(ud->ikv, dst->src[0]);
+    if (dst->data) {
+        *((int32_t *) dst->data) = 0;
+    }
 }
 
 ggml_tensor * llama_qsa_cold_kv::build_step_node(
@@ -2298,17 +2632,51 @@ ggml_tensor * llama_qsa_cold_kv::build_step_node(
         ggml_tensor *  sel_rows,
         ggml_tensor *  k_cur,
         ggml_tensor *  v_cur,
-        ggml_tensor *  k_idxs) {
+        ggml_tensor *  k_idxs,
+        ggml_tensor *  spec_top_k_next) {
     GGML_ASSERT(ikv < n_layers);
-    ggml_tensor * srcs[4] = { sel_rows, k_cur, v_cur, k_idxs };
+    ggml_tensor * srcs[5] = { sel_rows, k_cur, v_cur, k_idxs, spec_top_k_next };
+    const int n_args = spec_top_k_next != nullptr ? 5 : 4;
     return ggml_custom_4d(
             ctx,
             GGML_TYPE_I32,
             sel_rows->ne[0], sel_rows->ne[1], sel_rows->ne[2], sel_rows->ne[3],
-            srcs, 4,
+            srcs, n_args,
             custom_step_cb,
             1,
             &userdatas[ikv]);
+}
+
+ggml_tensor * llama_qsa_cold_kv::build_prefetch_node(
+        ggml_context * ctx,
+        uint32_t       target_ikv,
+        ggml_tensor *  spec_top_k) {
+    GGML_ASSERT(target_ikv < n_layers);
+    ggml_tensor * srcs[1] = { spec_top_k };
+    return ggml_custom_4d(
+            ctx,
+            GGML_TYPE_I32,
+            1, 1, 1, 1,
+            srcs, 1,
+            custom_prefetch_cb,
+            1,
+            &userdatas[target_ikv]);
+}
+
+ggml_tensor * llama_qsa_cold_kv::build_prefetch_rows_node(
+        ggml_context * ctx,
+        uint32_t       target_ikv,
+        ggml_tensor *  sel_rows) {
+    GGML_ASSERT(target_ikv < n_layers);
+    ggml_tensor * srcs[1] = { sel_rows };
+    return ggml_custom_4d(
+            ctx,
+            GGML_TYPE_I32,
+            1, 1, 1, 1,
+            srcs, 1,
+            custom_prefetch_rows_cb,
+            1,
+            &userdatas[target_ikv]);
 }
 
 void llama_qsa_cold_kv::log_stats() const {

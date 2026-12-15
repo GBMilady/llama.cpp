@@ -3182,7 +3182,8 @@ struct llama_model_qwen4exp : public llama_model_base {
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+                    ggml_tensor * spec_top_k_next = nullptr);
 
         // dense self-attention over the cells the QSA mask keeps, or over the per-token lists of sel_rows
         ggml_tensor * build_attn_qsa(
@@ -3194,7 +3195,16 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * sel_rows,
                         int64_t   n_sel,
                           float   kq_scale,
-                            int   il);
+                            int   il,
+                    ggml_tensor * spec_top_k_next = nullptr);
+
+        // speculative read-only cross-layer QSA pre-indexer for next_il (Patch 0039)
+        ggml_tensor * build_qsa_spec_top_k(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * res_hc,
+                    ggml_tensor * inp_pos,
+                            int   target_il);
 
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);

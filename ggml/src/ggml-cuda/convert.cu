@@ -703,9 +703,127 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
     }
 }
 
+// Patch 0049: 1-warp-per-row compact gather-dequantize kernels for Q8_0 and Q4_0 -> contiguous FP16 staging!
+// Eliminates O(K->ne[1]) staging buffer (3.58 GiB -> 16 MiB at 33.55M) and indirect kv_rows gather inside MMA_F16.
+static __global__ void dequantize_block_q8_0_f16_rows_compact_kernel(
+        const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+    const int64_t dst_r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (dst_r >= n_rows) {
+        return;
+    }
+    const int lane = threadIdx.x; // 0..31
+    const int32_t src_r = rows[dst_r];
+    const int64_t n_blk = ne00 / QK8_0;
+    half * y_row = y + dst_r * ne00;
+
+    if (src_r < 0 || src_r >= ne01) {
+        half2 * y2 = (half2 *) y_row;
+        const half2 z = make_half2(__float2half(0.0f), __float2half(0.0f));
+        for (int64_t i = lane; i < ne00 / 2; i += 32) {
+            y2[i] = z;
+        }
+        return;
+    }
+
+    const block_q8_0 * x_row = (const block_q8_0 *) vx + (int64_t) src_r * n_blk;
+    for (int64_t b = 0; b < n_blk; ++b) {
+        const block_q8_0 * blk = x_row + b;
+        const half d = blk->d;
+        const half v = __hmul(__int2half_rn((int) blk->qs[lane]), d);
+        y_row[b * QK8_0 + lane] = v;
+    }
+#else
+    GGML_UNUSED_VARS(vx, y, ne00, ne01, rows, n_rows);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static __global__ void dequantize_block_q4_0_f16_rows_compact_kernel(
+        const void * __restrict__ vx, half * __restrict__ y,
+        const int64_t ne00, const int64_t ne01,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL
+    const int64_t dst_r = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (dst_r >= n_rows) {
+        return;
+    }
+    const int lane = threadIdx.x; // 0..31
+    const int32_t src_r = rows[dst_r];
+    const int64_t n_blk = ne00 / QK4_0;
+    half * y_row = y + dst_r * ne00;
+
+    if (src_r < 0 || src_r >= ne01) {
+        half2 * y2 = (half2 *) y_row;
+        const half2 z = make_half2(__float2half(0.0f), __float2half(0.0f));
+        for (int64_t i = lane; i < ne00 / 2; i += 32) {
+            y2[i] = z;
+        }
+        return;
+    }
+
+    const block_q4_0 * x_row = (const block_q4_0 *) vx + (int64_t) src_r * n_blk;
+    const bool is_hi = (lane >= 16);
+    const int  q_idx = lane & 15;
+    for (int64_t b = 0; b < n_blk; ++b) {
+        const block_q4_0 * blk = x_row + b;
+        const float d = __half2float(blk->d);
+        const uint8_t byte = blk->qs[q_idx];
+        const int q = is_hi ? ((int) (byte >> 4) - 8) : ((int) (byte & 0x0F) - 8);
+        y_row[b * QK4_0 + lane] = __float2half(d * (float) q);
+    }
+#else
+    GGML_UNUSED_VARS(vx, y, ne00, ne01, rows, n_rows);
+    NO_DEVICE_CODE;
+#endif
+}
+
+static void dequantize_block_q8_0_f16_rows_compact_cuda(
+        const void * vx, half * y, int64_t ne00, int64_t ne01,
+        const int32_t * rows, int64_t n_rows, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK8_0 == 0);
+    if (n_rows <= 0) {
+        return;
+    }
+    constexpr int WARPS = 8;
+    const dim3 block_dims(32, WARPS, 1);
+    const dim3 grid_dims((unsigned) ((n_rows + WARPS - 1) / WARPS), 1, 1);
+    dequantize_block_q8_0_f16_rows_compact_kernel<<<grid_dims, block_dims, 0, stream>>>(
+            vx, y, ne00, ne01, rows, n_rows);
+}
+
+static void dequantize_block_q4_0_f16_rows_compact_cuda(
+        const void * vx, half * y, int64_t ne00, int64_t ne01,
+        const int32_t * rows, int64_t n_rows, cudaStream_t stream) {
+    GGML_ASSERT(ne00 % QK4_0 == 0);
+    if (n_rows <= 0) {
+        return;
+    }
+    constexpr int WARPS = 8;
+    const dim3 block_dims(32, WARPS, 1);
+    const dim3 grid_dims((unsigned) ((n_rows + WARPS - 1) / WARPS), 1, 1);
+    dequantize_block_q4_0_f16_rows_compact_kernel<<<grid_dims, block_dims, 0, stream>>>(
+            vx, y, ne00, ne01, rows, n_rows);
+}
+
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
+    }
+    return nullptr;
+}
+
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_compact_cuda(ggml_type type) {
+    if (!fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
+        return nullptr;
+    }
+    if (type == GGML_TYPE_Q8_0) {
+        return dequantize_block_q8_0_f16_rows_compact_cuda;
+    }
+    if (type == GGML_TYPE_Q4_0) {
+        return dequantize_block_q4_0_f16_rows_compact_cuda;
     }
     return nullptr;
 }

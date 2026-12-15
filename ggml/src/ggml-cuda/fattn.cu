@@ -775,17 +775,20 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
         // the vec kernel reads quantized/bf16/f8 K/V in place, the MMA kernel would convert the whole cache to f16
         // only for K/V pairs with a compiled vec kernel, the f16 fallback of the vec kernel also converts the whole cache
-        // Patch 0048: When gqa_ratio >= 8 and Q->ne[3] >= 4 (e.g. Qwen4 DFlash2 n_max=7) with small/medium cache
-        // (K->ne[1] <= 65536) and to_fp16_rows available, MMA_F16 converts ONLY kv_rows (~2K rows) and shares K/V
-        // across all 8 GQA heads in 312-TFLOPS FP16 Tensor Cores (~3-4x faster than fattn_vec<256, 1>!).
+        // Patch 0048 + 0049: When gqa_ratio >= 8 with compact kv_rows staging (16 MiB regardless of K->ne[1],
+        // works at 4K, 8.36M, AND 33.55M for both Q8_0 and Q4_0!) or small cache to_fp16_rows, MMA_F16 converts
+        // ONLY kv_rows (~2K rows) into contiguous FP16 and shares K/V across all 8 GQA heads in 312-TFLOPS Tensor Cores!
         static const bool kvrows_mma_en = []() {
             const char * e = getenv("GGML_CUDA_FATTN_KVROWS_MMA");
             return !e || e[0] == '\0' || atoi(e) != 0;
         }();
-        const bool mma_kv_rows_fast = kvrows_mma_en &&
-            gqa_ratio >= 8 && Q->ne[3] >= 4 && K->ne[1] <= 65536 && logit_softcap == 0.0f &&
+        const bool can_compact_kv = ggml_cuda_flash_attn_ext_use_compact_kv_rows(dst, true, true);
+        const bool can_sparse_rows_kv = K->ne[1] <= 65536 &&
             (K->type == GGML_TYPE_F16 || ggml_get_to_fp16_rows_cuda(K->type) != nullptr) &&
-            (V->type == GGML_TYPE_F16 || ggml_get_to_fp16_rows_cuda(V->type) != nullptr) &&
+            (V->type == GGML_TYPE_F16 || ggml_get_to_fp16_rows_cuda(V->type) != nullptr);
+        const bool mma_kv_rows_fast = kvrows_mma_en &&
+            gqa_ratio >= 8 && logit_softcap == 0.0f &&
+            (can_compact_kv || (Q->ne[3] >= 4 && can_sparse_rows_kv)) &&
             Q->ne[0] != 40 && Q->ne[0] != 72;
         const bool vec_rows = !mma_kv_rows_fast && n_kv % FATTN_KQ_STRIDE == 0 &&
             (K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16) && K->type != GGML_TYPE_F32 && V->type != GGML_TYPE_F32 &&

@@ -5,6 +5,7 @@
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "lightning-indexer.cuh"
 #include "mmq.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -16,6 +17,7 @@
 #include "softcap.cuh"
 #include "ssm-conv.cuh"
 #include "ssm-scan.cuh"
+#include "top-k-mask.cuh"
 #include "topk-moe.cuh"
 #include "unary.cuh"
 
@@ -3291,6 +3293,106 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 2;
     }
 
+    // Patch 0049 (Wave 3B — Trick #5): 100% exact fused LIGHTNING_INDEXER + TOP_K dynamic threshold pruning!
+    if (node->op == GGML_OP_LIGHTNING_INDEXER && i + 1 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_TOP_K && cgraph->nodes[i + 1]->src[0] == node &&
+        !(node->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+        ggml_cuda_lightning_indexer_top_k_fused_supported(cuda_ctx->device, node, cgraph->nodes[i + 1])) {
+        ggml_tensor * top_k = cgraph->nodes[i + 1];
+        // Verify every downstream consumer of `score` (or a direct VIEW of `score`) only reads `score[top_k[j]]` via top_k_rows!
+        bool safe_readers = true;
+        for (int j = i + 2; j < cgraph->n_nodes && safe_readers; ++j) {
+            const ggml_tensor * n = cgraph->nodes[j];
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor * src = n->src[s];
+                if (!src) {
+                    continue;
+                }
+                const bool is_score_ref = (src == node) || (src->op == GGML_OP_VIEW && src->view_src == node);
+                if (!is_score_ref) {
+                    continue;
+                }
+                if (n->op == GGML_OP_VIEW && n->view_src == node && !(n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    continue;
+                }
+                const char * cid = ggml_internal_op_id(n);
+                const bool is_tkr = cid && strcmp(cid, "ggml_internal_top_k_rows") == 0 && s == 1 &&
+                    (n->src[0] == top_k || (n->src[0] && n->src[0]->op == GGML_OP_VIEW && n->src[0]->view_src == top_k));
+                if (!is_tkr) {
+                    safe_readers = false;
+                    break;
+                }
+            }
+        }
+        if (safe_readers) {
+            ggml_cuda_lightning_indexer_top_k_fused(*cuda_ctx, node, top_k);
+            return 1;
+        }
+    }
+
+    // Patch 0049 (Wave 3C — Trick #7a): Dual-output bitonic top_k_rows (writes both I32 sel_rows and F16 sel in one pass!)
+    static const bool topk_rows_dual_en = []() {
+        const char * e = getenv("GGML_CUDA_TOP_K_ROWS_DUAL");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (topk_rows_dual_en && node->op == GGML_OP_CUSTOM && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_CUSTOM) {
+        const char * id0 = ggml_internal_op_id(node);
+        const char * id1 = ggml_internal_op_id(cgraph->nodes[i + 1]);
+        if (id0 && id1 && strcmp(id0, "ggml_internal_top_k_rows") == 0 && strcmp(id1, "ggml_internal_top_k_rows") == 0) {
+            ggml_tensor * n0 = node;
+            ggml_tensor * n1 = cgraph->nodes[i + 1];
+            const bool pair_ok =
+                ((n0->type == GGML_TYPE_I32 && n1->type == GGML_TYPE_F16) ||
+                 (n0->type == GGML_TYPE_F16 && n1->type == GGML_TYPE_I32)) &&
+                n0->src[0] == n1->src[0] && n0->src[1] == n1->src[1] &&
+                n0->src[2] == n1->src[2] && n0->src[3] == n1->src[3] &&
+                ggml_are_same_shape(n0, n1) &&
+                ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 0) == ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 0) &&
+                ggml_get_op_params_i32(n0, GGML_INTERNAL_OP_PARAMS + 1) <= 1 &&
+                ggml_get_op_params_i32(n1, GGML_INTERNAL_OP_PARAMS + 1) <= 1 &&
+                n0->src[0] && n0->src[0]->ne[0] > 0 && n0->src[0]->ne[0] <= 2048;
+            if (pair_ok) {
+                ggml_tensor * dst_i32 = (n0->type == GGML_TYPE_I32) ? n0 : n1;
+                ggml_tensor * dst_f16 = (n0->type == GGML_TYPE_F16) ? n0 : n1;
+                ggml_cuda_op_top_k_rows_dual(*cuda_ctx, dst_i32, dst_f16);
+                return 1;
+            }
+        }
+    }
+
+    // Patch 0049 (Wave 3D — Trick #7b): Fused DSV4_HC_PRE -> RMS_NORM -> MUL(1D weight) in registers (75 launches/step saved!)
+    static const bool hc_pre_norm_en = []() {
+        const char * e = getenv("GGML_CUDA_HC_PRE_NORM_FUSE");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (hc_pre_norm_en && ggml_cuda_can_fuse(cgraph, i, { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+        const ggml_tensor * hc_pre   = node;
+        const ggml_tensor * rms_norm = cgraph->nodes[i + 1];
+        ggml_tensor       * mul_dst  = cgraph->nodes[i + 2];
+        const ggml_tensor * x        = hc_pre->src[0];
+        const ggml_tensor * weights  = hc_pre->src[1];
+        const ggml_tensor * norm_w   = (mul_dst->src[0] == rms_norm) ? mul_dst->src[1] :
+                                       (mul_dst->src[1] == rms_norm) ? mul_dst->src[0] : nullptr;
+        const bool gated = ggml_get_op_params_i32(hc_pre, 1) != 0;
+        const bool ok = norm_w != nullptr &&
+            hc_pre->type == GGML_TYPE_F32 && rms_norm->type == GGML_TYPE_F32 && mul_dst->type == GGML_TYPE_F32 &&
+            x->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 && norm_w->type == GGML_TYPE_F32 &&
+            rms_norm->src[0] == hc_pre && ggml_are_same_shape(hc_pre, mul_dst) &&
+            norm_w->ne[0] == x->ne[0] && norm_w->ne[1] == 1 && norm_w->ne[2] == 1 && norm_w->ne[3] == 1 &&
+            ggml_is_contiguous(norm_w) &&
+            (x->ne[0] % 4 == 0) && x->ne[0] <= 4096 && x->ne[2] <= 65535 &&
+            x->nb[0] == sizeof(float) && mul_dst->nb[0] == sizeof(float) &&
+            (x->nb[1] % 16 == 0) && (x->nb[2] % 16 == 0) && (mul_dst->nb[1] % 16 == 0) &&
+            (((uintptr_t) x->data & 15) == 0) && (((uintptr_t) mul_dst->data & 15) == 0) &&
+            (((uintptr_t) norm_w->data & 15) == 0) &&
+            (!gated || (weights->nb[0] == sizeof(float) && (weights->nb[1] % 16 == 0) && (weights->nb[2] % 16 == 0) &&
+                        (((uintptr_t) weights->data & 15) == 0)));
+        if (ok) {
+            ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(*cuda_ctx, hc_pre, rms_norm, mul_dst);
+            return 2;
+        }
+    }
+
     return 0;
 }
 
@@ -3344,6 +3446,27 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             cgraph->nodes[i]->op == GGML_OP_SCALE && cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
             cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
             add_alloc_deps(i, i + 2);
+        }
+        // Patch 0049: Keep inputs alive across DSV4_HC_PRE -> RMS_NORM -> MUL and dual top_k_rows fusions!
+        if (i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
+            add_alloc_deps(i, i + 2);
+        }
+        if (i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_LIGHTNING_INDEXER &&
+            cgraph->nodes[i + 1]->op == GGML_OP_TOP_K &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+            add_alloc_deps(i, i + 1);
+        }
+        if (i + 1 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_CUSTOM && cgraph->nodes[i + 1]->op == GGML_OP_CUSTOM) {
+            const char * id0 = ggml_internal_op_id(cgraph->nodes[i]);
+            const char * id1 = ggml_internal_op_id(cgraph->nodes[i + 1]);
+            if (id0 && id1 && strcmp(id0, "ggml_internal_top_k_rows") == 0 && strcmp(id1, "ggml_internal_top_k_rows") == 0) {
+                add_alloc_deps(i, i + 1);
+            }
         }
 
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).

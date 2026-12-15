@@ -37,6 +37,10 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// Patch 0049: Gather-compact rows[0..n_rows) directly into contiguous y[0..n_rows * ne00) (negative/oob rows zeroed).
+// Shrinks MMA_F16 staging from full K/V cache (3.58 GiB at 33.55M!) to ~16 MiB and eliminates indirect gather in attention!
+to_fp16_rows_cuda_t ggml_get_to_fp16_rows_compact_cuda(ggml_type type);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

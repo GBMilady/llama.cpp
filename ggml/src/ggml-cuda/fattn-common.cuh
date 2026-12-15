@@ -81,17 +81,63 @@ struct ggml_cuda_flash_attn_ext_f16_extra_data {
     uintptr_t end;
 };
 
+// Patch 0049: Check if kv_rows can use compact contiguous FP16 gather staging (16 MiB instead of full K/V cache!)
+static inline bool ggml_cuda_flash_attn_ext_use_compact_kv_rows(
+        const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
+    static const bool compact_en = []() {
+        const char * e = getenv("GGML_CUDA_FATTN_KVROWS_COMPACT");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (!compact_en || !need_f16_K || !need_f16_V) {
+        return false;
+    }
+    const ggml_tensor * Q       = dst->src[0];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
+    if (!kv_rows || !Q || !K || !V) {
+        return false;
+    }
+    if (K->type == GGML_TYPE_F16 || V->type == GGML_TYPE_F16) {
+        return false;
+    }
+    if (!ggml_is_contiguously_allocated(K) || !ggml_is_contiguously_allocated(V) || !ggml_is_contiguous(kv_rows)) {
+        return false;
+    }
+    if (kv_rows->ne[1] != 1 || kv_rows->ne[2] != 1 || kv_rows->ne[3] != Q->ne[3]) {
+        return false;
+    }
+    const int64_t n_rows = ggml_nelements(kv_rows);
+    if (n_rows <= 0 || n_rows > 262144) {
+        return false;
+    }
+    if (!ggml_get_to_fp16_rows_compact_cuda(K->type) || !ggml_get_to_fp16_rows_compact_cuda(V->type)) {
+        return false;
+    }
+    const size_t bsK = ggml_blck_size(K->type), tsK = ggml_type_size(K->type);
+    const size_t bsV = ggml_blck_size(V->type), tsV = ggml_type_size(V->type);
+    if (K->nb[2]*bsK != (size_t) K->ne[0]*tsK || K->nb[1] != (size_t) K->ne[2]*K->nb[2]) {
+        return false;
+    }
+    if (V->nb[2]*bsV != (size_t) V->ne[0]*tsV || V->nb[1] != (size_t) V->ne[2]*V->nb[2]) {
+        return false;
+    }
+    return true;
+}
+
 static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_get_f16_extra_data(
         const ggml_tensor * dst, const bool need_f16_K, const bool need_f16_V) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
-    const ggml_tensor * K = dst->src[1];
-    const ggml_tensor * V = dst->src[2];
+    const ggml_tensor * K       = dst->src[1];
+    const ggml_tensor * V       = dst->src[2];
+    const ggml_tensor * kv_rows = dst->src[5];
 
     GGML_ASSERT(K != nullptr);
     GGML_ASSERT(V != nullptr);
 
     const bool V_is_K_view = V->view_src && (V->view_src == K || (V->view_src == K->view_src && V->view_offs == K->view_offs));
+    const bool compact_kv  = ggml_cuda_flash_attn_ext_use_compact_kv_rows(dst, need_f16_K, need_f16_V);
 
     ggml_cuda_flash_attn_ext_f16_extra_data data = {};
     data.end = (uintptr_t) dst->data + ggml_nbytes(dst);
@@ -99,7 +145,8 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         data.end = GGML_PAD(data.end, 128);
         data.K   = data.end;
-        data.end += ggml_nelements(K)*ggml_type_size(GGML_TYPE_F16);
+        const int64_t ne_K = compact_kv ? ggml_nelements(kv_rows) * K->ne[0] * K->ne[2] : ggml_nelements(K);
+        data.end += ne_K*ggml_type_size(GGML_TYPE_F16);
     }
 
     if (need_f16_V && V->type != GGML_TYPE_F16) {
@@ -108,7 +155,8 @@ static inline ggml_cuda_flash_attn_ext_f16_extra_data ggml_cuda_flash_attn_ext_g
         } else {
             data.end = GGML_PAD(data.end, 128);
             data.V   = data.end;
-            data.end += ggml_nelements(V)*ggml_type_size(GGML_TYPE_F16);
+            const int64_t ne_V = compact_kv ? ggml_nelements(kv_rows) * V->ne[0] * V->ne[2] : ggml_nelements(V);
+            data.end += ne_V*ggml_type_size(GGML_TYPE_F16);
         }
     }
 
@@ -1384,6 +1432,7 @@ void launch_fattn(
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : use_sparse ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : use_sparse ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
+    const bool compact_kv  = ggml_cuda_flash_attn_ext_use_compact_kv_rows(KQV, need_f16_K, need_f16_V);
 
     if (need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
@@ -1391,7 +1440,13 @@ void launch_fattn(
 
         GGML_ASSERT(f16_extra.K != 0);
         half * K_f16 = (half *) f16_extra.K;
-        if (ggml_is_contiguously_allocated(K)) {
+        if (compact_kv) {
+            to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(K->type);
+            to_fp16_rows_compact(K_data, K_f16, K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, main_stream);
+            nb12 = K->ne[0] * sizeof(half);
+            nb11 = K->ne[2] * nb12;
+            nb13 = n_kv_cols * nb11;
+        } else if (ggml_is_contiguously_allocated(K)) {
             // the row lists index one K/V stream: with several streams (separate slots) convert all of it
             const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || K->ne[3] == 1) && nb12*bs == K->ne[0]*ts && nb11 == K->ne[2]*nb12 ?
                 ggml_get_to_fp16_rows_cuda(K->type) : nullptr;
@@ -1432,7 +1487,13 @@ void launch_fattn(
 
             GGML_ASSERT(f16_extra.V != 0);
             half * V_f16 = (half *) f16_extra.V;
-            if (ggml_is_contiguously_allocated(V)) {
+            if (compact_kv) {
+                to_fp16_rows_cuda_t to_fp16_rows_compact = ggml_get_to_fp16_rows_compact_cuda(V->type);
+                to_fp16_rows_compact(V_data, V_f16, V->ne[0]*V->ne[2], V->ne[1], rows, n_rows, main_stream);
+                nb22 = V->ne[0] * sizeof(half);
+                nb21 = V->ne[2] * nb22;
+                nb23 = n_kv_cols * nb21;
+            } else if (ggml_is_contiguously_allocated(V)) {
                 const to_fp16_rows_cuda_t to_fp16_rows = rows && (kv_rows || V->ne[3] == 1) && nb22*bs == V->ne[0]*ts && nb21 == V->ne[2]*nb22 ?
                     ggml_get_to_fp16_rows_cuda(V->type) : nullptr;
                 if (to_fp16_rows) {
@@ -1498,8 +1559,8 @@ void launch_fattn(
         CUDA_CHECK(cudaGetLastError());
     }
 
-    // K/V are shared by all slices when read through kv_rows
-    if (kv_rows) {
+    // K/V are shared by all slices when read through kv_rows (unless compact_kv already gathered per-slice contiguous K/V!)
+    if (kv_rows && !compact_kv) {
         nb13 = 0;
         nb23 = 0;
     }
@@ -1627,12 +1688,12 @@ void launch_fattn(
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
         KV_max.ptr,
-        kv_rows ? (const int *) kv_rows->data : nullptr,
+        (kv_rows && !compact_kv) ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1, n_head_log2, logit_softcap,
         Q->ne[0], ne01, Q->ne[2], Q->ne[3],
         int32_t(Q->nb[1] / sizeof(float2)), int32_t(Q->nb[2] / sizeof(float2)), int32_t(Q->nb[3] / sizeof(float2)),
-        K->ne[0], n_kv, K->ne[2], K->ne[3],
+        K->ne[0], n_kv, K->ne[2], compact_kv ? kv_rows->ne[3] : K->ne[3],
         int32_t(nb11 / sizeof(T_K_stride)), int32_t(nb12 / sizeof(T_K_stride)), int64_t(nb13 / sizeof(T_K_stride)),
         int32_t(nb21 / sizeof(T_V_stride)), int32_t(nb22 / sizeof(T_V_stride)), int64_t(nb23 / sizeof(T_V_stride)),
         mask ? mask->ne[1] : 0, mask ? mask->ne[2] : 0, mask ? mask->ne[3] : 0,

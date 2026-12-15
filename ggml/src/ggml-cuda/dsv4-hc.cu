@@ -482,6 +482,143 @@ static void dsv4_hc_pre_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
             scale);
 }
 
+// Patch 0049: Fused DSV4_HC_PRE -> RMS_NORM -> MUL(norm_weight) in registers (1 CTA per token, 256 threads, VPT <= 4 -> n_embd <= 4096)
+template <bool gated>
+static __global__ void dsv4_hc_pre_rms_norm_mul_f32_vec4(
+        const float4 * __restrict__ x,
+        const float  * __restrict__ weights,
+        const float4 * __restrict__ norm_w,
+        float4       * __restrict__ dst,
+        int64_t n_embd4,
+        int64_t hc,
+        int64_t sx1_4,
+        int64_t sx2_4,
+        int64_t sw0,
+        int64_t sw1,
+        int64_t sw2,
+        int64_t sd1_4,
+        float   hc_scale,
+        float   eps) {
+    ggml_cuda_pdl_lc();
+    const int tid = threadIdx.x; // 0..255
+    const int64_t it = (int64_t) blockIdx.x;
+    ggml_cuda_pdl_sync();
+
+    constexpr int BLOCK = 256;
+    constexpr int VPT_MAX = 4; // covers n_embd4 <= 1024 (n_embd <= 4096)
+    float4 xs[VPT_MAX];
+    float sum_sq = 0.0f;
+
+    const float4 * x_it = x + it * sx2_4;
+#pragma unroll
+    for (int k = 0; k < VPT_MAX; ++k) {
+        const int64_t i4 = tid + k * BLOCK;
+        if (i4 < n_embd4) {
+            float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const float4 * x_ptr = x_it + i4;
+            if constexpr (gated) {
+                const float4 * w_it = ((const float4 *) weights) + it * (sw2 >> 2) + i4;
+                const int64_t sw1_4 = sw1 >> 2;
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const float4 xv = x_ptr[ih * sx1_4];
+                    const float4 wv = w_it[ih * sw1_4];
+                    s.x += xv.x / (1.0f + __expf(-wv.x));
+                    s.y += xv.y / (1.0f + __expf(-wv.y));
+                    s.z += xv.z / (1.0f + __expf(-wv.z));
+                    s.w += xv.w / (1.0f + __expf(-wv.w));
+                }
+            } else {
+                const float * w_it = weights + it * sw1;
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const float4 xv = x_ptr[ih * sx1_4];
+                    const float  wv = w_it[ih * sw0];
+                    s.x = fmaf(xv.x, wv, s.x);
+                    s.y = fmaf(xv.y, wv, s.y);
+                    s.z = fmaf(xv.z, wv, s.z);
+                    s.w = fmaf(xv.w, wv, s.w);
+                }
+            }
+            s.x *= hc_scale;
+            s.y *= hc_scale;
+            s.z *= hc_scale;
+            s.w *= hc_scale;
+            xs[k] = s;
+            sum_sq += s.x*s.x + s.y*s.y + s.z*s.z + s.w*s.w;
+        }
+    }
+
+    // Block-wide sum reduction (8 warps)
+    __shared__ float warp_sums[BLOCK / 32];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        sum_sq += __shfl_xor_sync(0xFFFFFFFFu, sum_sq, off);
+    }
+    if (lane == 0) {
+        warp_sums[warp] = sum_sq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < (BLOCK / 32)) ? warp_sums[lane] : 0.0f;
+#pragma unroll
+        for (int off = (BLOCK / 64); off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) {
+            warp_sums[0] = rsqrtf(v / (float) (n_embd4 * 4) + eps);
+        }
+    }
+    __syncthreads();
+    const float rms_scale = warp_sums[0];
+
+    float4 * dst_it = dst + it * sd1_4;
+#pragma unroll
+    for (int k = 0; k < VPT_MAX; ++k) {
+        const int64_t i4 = tid + k * BLOCK;
+        if (i4 < n_embd4) {
+            const float4 m = norm_w[i4];
+            dst_it[i4] = make_float4(
+                xs[k].x * rms_scale * m.x,
+                xs[k].y * rms_scale * m.y,
+                xs[k].z * rms_scale * m.z,
+                xs[k].w * rms_scale * m.w);
+        }
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hc_pre, const ggml_tensor * rms_norm, ggml_tensor * mul_dst) {
+    const ggml_tensor * x       = hc_pre->src[0];
+    const ggml_tensor * weights = hc_pre->src[1];
+    const ggml_tensor * norm_w  = (mul_dst->src[0] == rms_norm) ? mul_dst->src[1] : mul_dst->src[0];
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+
+    const float hc_scale = ggml_get_op_params_f32(hc_pre, 0);
+    const bool  gated    = ggml_get_op_params_i32(hc_pre, 1) != 0;
+    const float eps      = ggml_get_op_params_f32(rms_norm, 0);
+
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+    const int64_t sx2 = x->nb[2] / sizeof(float);
+    const int64_t sw0 = weights->nb[0] / sizeof(float);
+    const int64_t sw1 = weights->nb[1] / sizeof(float);
+    const int64_t sw2 = weights->nb[2] / sizeof(float);
+    const int64_t sd1 = mul_dst->nb[1] / sizeof(float);
+
+    const dim3 block_dims(256, 1, 1);
+    const dim3 grid_dims((unsigned) n_tokens, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(grid_dims, block_dims, 0, ctx.stream());
+    auto kernel = gated ? dsv4_hc_pre_rms_norm_mul_f32_vec4<true> : dsv4_hc_pre_rms_norm_mul_f32_vec4<false>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+            (const float4 *) x->data, (const float *) weights->data,
+            (const float4 *) norm_w->data, (float4 *) mul_dst->data,
+            n_embd >> 2, hc, sx1 >> 2, sx2 >> 2, sw0, sw1, sw2, sd1 >> 2,
+            hc_scale, eps);
+}
+
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_F32:

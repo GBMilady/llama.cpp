@@ -668,6 +668,129 @@ static void top_k_rows_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
             extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
 }
 
+// Patch 0049: Dual-output bitonic top_k_rows (writes both I32 sel_rows AND F16 sel mask in ONE sort + ONE score scan!)
+template <int block_size>
+static __global__ void top_k_rows_bitonic_dual_kernel(
+        const int32_t * top_k, const float * score, const int32_t * blocks, const int32_t * extra,
+        int32_t * dst_i32, half * dst_f16,
+        const int64_t n_res, const int64_t ne1, const int64_t ne2, const int32_t n_kv,
+        const int64_t n_top, const int64_t n_pick, const int64_t n_blk, const int64_t n_extra,
+        const int n_pad, const bool blocks_identity,
+        const int64_t sdi1, const int64_t sdi2, const int64_t sdi3,
+        const int64_t sdf1, const int64_t sdf2, const int64_t sdf3,
+        const int64_t sk0, const int64_t sk1, const int64_t sk2, const int64_t sk3,
+        const int64_t ss0, const int64_t ss1, const int64_t ss2, const int64_t ss3,
+        const int64_t sb0, const int64_t sb1,
+        const int64_t se0, const int64_t se1, const int64_t se2, const int64_t se3) {
+    ggml_cuda_pdl_lc();
+
+    const int64_t ir = blockIdx.x;
+    const int64_t i1 = ir % ne1;
+    const int64_t i2 = (ir / ne1) % ne2;
+    const int64_t i3 = ir / (ne1*ne2);
+
+    int32_t       * dst_i32_row = dst_i32 + i1*sdi1 + i2*sdi2 + i3*sdi3;
+    half          * dst_f16_row = dst_f16 + i1*sdf1 + i2*sdf2 + i3*sdf3;
+    const int32_t * top_k_row   = top_k   + i1*sk1  + i2*sk2  + i3*sk3;
+
+    ggml_cuda_pdl_sync();
+
+    __shared__ int32_t picks[2048];
+    for (int j = threadIdx.x; j < n_pad; j += block_size) {
+        picks[j] = (j < (int) n_top) ? top_k_row[j*sk0] : INT32_MAX;
+    }
+    __syncthreads();
+
+    for (int k_sz = 2; k_sz <= n_pad; k_sz <<= 1) {
+        for (int j_sz = k_sz >> 1; j_sz > 0; j_sz >>= 1) {
+            for (int idx = threadIdx.x; idx < (n_pad >> 1); idx += block_size) {
+                const int lo  = idx & (j_sz - 1);
+                const int i   = ((idx - lo) << 1) | lo;
+                const int ixj = i | j_sz;
+                const bool asc = ((i & k_sz) == 0);
+                const int32_t a = picks[i];
+                const int32_t b = picks[ixj];
+                if ((a > b) == asc) {
+                    picks[i]   = b;
+                    picks[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int32_t id_n_pool = blocks_identity ? blocks[0] : 0;
+    const int64_t n_top_blk = n_top * n_blk;
+    const half h_zero = ggml_cuda_cast<half>(0.0f);
+    const half h_ninf = ggml_cuda_cast<half>(-INFINITY);
+    for (int64_t e = threadIdx.x; e < n_res; e += block_size) {
+        int32_t c = -1;
+        if (e < n_top_blk) {
+            const int32_t p = picks[e / n_blk];
+            bool live = p >= 0 && p < n_pick;
+            if (live && score) {
+                live = score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY;
+            }
+            if (live) {
+                if (blocks_identity) {
+                    c = (p < id_n_pool) ? (int32_t) (p*n_blk + (e % n_blk)) : -1;
+                } else {
+                    c = blocks ? blocks[(e % n_blk)*sb0 + p*sb1] : p;
+                }
+            }
+        } else if (e < n_top_blk + n_extra) {
+            c = extra[(e - n_top_blk)*se0 + i1*se1 + i2*se2 + i3*se3];
+        }
+        if (c < 0 || c >= n_kv) {
+            c = -1;
+        }
+        dst_i32_row[e] = c;
+        dst_f16_row[e] = (c >= 0) ? h_zero : h_ninf;
+    }
+}
+
+void ggml_cuda_op_top_k_rows_dual(ggml_backend_cuda_context & ctx, ggml_tensor * dst_i32, ggml_tensor * dst_f16) {
+    GGML_ASSERT(dst_i32->type == GGML_TYPE_I32 && dst_f16->type == GGML_TYPE_F16);
+    const ggml_tensor * top_k  = dst_i32->src[0];
+    const ggml_tensor * score  = dst_i32->src[1];
+    const ggml_tensor * blocks = dst_i32->src[2];
+    const ggml_tensor * extra  = dst_i32->src[3];
+
+    const int32_t n_kv  = ggml_get_op_params_i32(dst_i32, GGML_INTERNAL_OP_PARAMS + 0);
+    const int64_t n_res = dst_i32->ne[0];
+
+    const bool    blocks_identity = blocks && score && blocks->ne[1] == 1 && score->ne[0] > 1;
+    const int64_t n_pick = blocks_identity ? score->ne[0] : (blocks ? blocks->ne[1] : score ? score->ne[0] : n_kv);
+
+    const size_t si = sizeof(int32_t);
+    const size_t sf = sizeof(float);
+    const size_t sh = sizeof(half);
+
+    constexpr int block_size = 256;
+    int n_pad = 1;
+    while (n_pad < (int) top_k->ne[0]) {
+        n_pad <<= 1;
+    }
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims(ggml_nrows(dst_i32), 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+    ggml_cuda_kernel_launch(top_k_rows_bitonic_dual_kernel<block_size>, launch_params,
+            (const int32_t *) top_k->data,
+            score  ? (const float   *) score->data  : nullptr,
+            blocks ? (const int32_t *) blocks->data : nullptr,
+            extra  ? (const int32_t *) extra->data  : nullptr,
+            (int32_t *) dst_i32->data, (half *) dst_f16->data,
+            n_res, dst_i32->ne[1], dst_i32->ne[2], n_kv,
+            top_k->ne[0], n_pick, blocks ? blocks->ne[0] : 1, extra ? extra->ne[0] : 0,
+            n_pad, blocks_identity,
+            dst_i32->nb[1]/si, dst_i32->nb[2]/si, dst_i32->nb[3]/si,
+            dst_f16->nb[1]/sh, dst_f16->nb[2]/sh, dst_f16->nb[3]/sh,
+            top_k->nb[0]/si, top_k->nb[1]/si, top_k->nb[2]/si, top_k->nb[3]/si,
+            score  ? score->nb[0]/sf  : 0, score ? score->nb[1]/sf : 0, score ? score->nb[2]/sf : 0, score ? score->nb[3]/sf : 0,
+            blocks ? blocks->nb[0]/si : 0, blocks ? blocks->nb[1]/si : 0,
+            extra  ? extra->nb[0]/si  : 0, extra ? extra->nb[1]/si : 0, extra ? extra->nb[2]/si : 0, extra ? extra->nb[3]/si : 0);
+}
+
 void ggml_cuda_op_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     switch (dst->type) {
         case GGML_TYPE_I32:

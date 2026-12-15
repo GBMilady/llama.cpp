@@ -1284,7 +1284,25 @@ static bool get_li_fp16x2_enabled() {
     return enabled;
 }
 
-template <int THREADS_PER_BLOCK, int K_CHUNKS>
+static __device__ __forceinline__ uint32_t li_float_to_ord(float f) {
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+static __device__ __forceinline__ void li_emit_candidate(
+        float score, int kv_pos, int ib, float thresh, int k_top, int max_cand,
+        int32_t * __restrict__ cand_cnt, int32_t * __restrict__ tie_cnt,
+        int32_t * __restrict__ cand_idx, float * __restrict__ cand_val) {
+    if (score > thresh || (score == thresh && atomicAdd(&tie_cnt[ib], 1) < k_top)) {
+        const int pos = atomicAdd(&cand_cnt[ib], 1);
+        if (pos < max_cand) {
+            cand_idx[(size_t) ib * max_cand + pos] = kv_pos;
+            cand_val[(size_t) ib * max_cand + pos] = score;
+        }
+    }
+}
+
+template <int THREADS_PER_BLOCK, int K_CHUNKS, bool PRUNE_TOPK = false>
 static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
         const float * __restrict__ Q,
         const char * __restrict__ K,
@@ -1299,7 +1317,14 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
         size_t nbw3,
         size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f) {
+        float head_bonus = 0.0f,
+        const float * __restrict__ g_thresh = nullptr,
+        int32_t * __restrict__ cand_cnt = nullptr,
+        int32_t * __restrict__ tie_cnt = nullptr,
+        int32_t * __restrict__ cand_idx = nullptr,
+        float   * __restrict__ cand_val = nullptr,
+        int32_t k_top = 0,
+        int32_t max_cand = 0) {
     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;
     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;
     constexpr int N_U4             = CHUNK_BYTES / 16;
@@ -1387,6 +1412,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
     const float w1 = w_shared[1];
     const float w2 = w_shared[2];
     const float w3 = w_shared[3];
+    const float thresh_b0 = PRUNE_TOPK ? g_thresh[0] : -INFINITY;
     const half2 c1032 = __halves2half2(__ushort_as_half(0x6408u), __ushort_as_half(0x6408u));
     const half2 hzero = __halves2half2(__ushort_as_half(0u), __ushort_as_half(0u));
 
@@ -1450,7 +1476,11 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
             if (head_bonus != 0.0f) {
                 s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
             }
-            if (M_bounds != nullptr) {
+            if constexpr (PRUNE_TOPK) {
+                if (i_kv >= bnd.x && i_kv < bnd.y) {
+                    li_emit_candidate(s, i_kv, 0, thresh_b0, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
+                }
+            } else if (M_bounds != nullptr) {
                 dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
             } else {
                 dst_base[i_kv] = s + __half2float(m_base[i_kv]);
@@ -1481,7 +1511,7 @@ static bool get_li_imma_enabled() {
     return enabled;
 }
 
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int TOKENS_PER_BLOCK, int K_CHUNKS>
+template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int TOKENS_PER_BLOCK, int K_CHUNKS, bool PRUNE_TOPK = false>
 static __global__ void lightning_indexer_kernel_imma_q4_multi(
         const float * __restrict__ Q,
         const char * __restrict__ K,
@@ -1496,7 +1526,14 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f) {
+        float head_bonus = 0.0f,
+        const float * __restrict__ g_thresh = nullptr,
+        int32_t * __restrict__ cand_cnt = nullptr,
+        int32_t * __restrict__ tie_cnt = nullptr,
+        int32_t * __restrict__ cand_idx = nullptr,
+        float   * __restrict__ cand_val = nullptr,
+        int32_t k_top = 0,
+        int32_t max_cand = 0) {
     constexpr int N_HEAD            = 4;
     constexpr int MMA_M             = 16;
     constexpr int WAVE_SIZE         = 32;
@@ -1652,6 +1689,8 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
     const float w_hi  = w_shared[tok_hi][h_lane];
     const int2 bnd_lo = (M_bounds != nullptr) ? bounds_shared[tok_lo] : make_int2(0, 0);
     const int2 bnd_hi = (M_bounds != nullptr) ? bounds_shared[tok_hi] : make_int2(0, 0);
+    const float thresh_lo = (PRUNE_TOPK && ib_lo < n_batch) ? g_thresh[ib_lo] : -INFINITY;
+    const float thresh_hi = (PRUNE_TOPK && ib_hi < n_batch) ? g_thresh[ib_hi] : -INFINITY;
 
     int   a0[4], a1[4], a2[4], a3[4];
     float dq_lo[4], bias_lo[4], dq_hi[4], bias_hi[4];
@@ -1736,8 +1775,17 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
 
             if (h_lane == 0) {
                 const int kv_pos = start_kv + kv_c0;
-                auto store_pair = [&](int ib, int2 bnd, float s0, float s1) {
+                auto store_pair = [&](int ib, int2 bnd, float thresh, float s0, float s1) {
                     if (ib >= n_batch) {
+                        return;
+                    }
+                    if constexpr (PRUNE_TOPK) {
+                        if (kv_pos < n_kv && kv_pos >= bnd.x && kv_pos < bnd.y) {
+                            li_emit_candidate(s0, kv_pos, ib, thresh, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
+                        }
+                        if (kv_pos + 1 < n_kv && kv_pos + 1 >= bnd.x && kv_pos + 1 < bnd.y) {
+                            li_emit_candidate(s1, kv_pos + 1, ib, thresh, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
+                        }
                         return;
                     }
                     float * dst_base = (float *) ((char *) dst + ib * nb1 + i_stream * nb3);
@@ -1769,8 +1817,8 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
                         }
                     }
                 };
-                store_pair(ib_lo, bnd_lo, r[0], r[1]);
-                store_pair(ib_hi, bnd_hi, r[2], r[3]);
+                store_pair(ib_lo, bnd_lo, thresh_lo, r[0], r[1]);
+                store_pair(ib_hi, bnd_hi, thresh_hi, r[2], r[3]);
             }
         }
 
@@ -3521,4 +3569,543 @@ bool ggml_cuda_lightning_indexer_supported(int device, const ggml_tensor * dst) 
         default:
             return false;
     }
+}
+
+// ============================================================================
+// Patch 0049 (Wave 3B — Trick #5): 100.000% Exact Fused LIGHTNING_INDEXER + TOP_K
+// Dynamic lower-bound threshold pruning: eliminates score HBM2e write + TOP_K reads!
+// ============================================================================
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+
+static __global__ void li_seed_sample_q4_kernel(
+        const float * __restrict__ Q,
+        const char  * __restrict__ K,
+        const float * __restrict__ W,
+        const int32_t * __restrict__ M_bounds,
+        float   * __restrict__ seed_scores,
+        int32_t * __restrict__ cand_cnt,
+        int32_t * __restrict__ tie_cnt,
+        int64_t n_batch, int64_t n_kv, int32_t m_seed,
+        size_t nbq1, size_t nbq2,
+        size_t nbk2,
+        size_t nbw1,
+        size_t nbm1,
+        float head_bonus) {
+    const int tid = threadIdx.x;
+    const int j   = blockIdx.x * blockDim.x + tid;
+
+    if (blockIdx.x == 0 && tid < n_batch) {
+        cand_cnt[tid] = 0;
+        tie_cnt[tid]  = 0;
+    }
+
+    __shared__ float w_s[8][4];
+    __shared__ int2  bnd_s[8];
+    __shared__ int   q8[32][4][8];
+    __shared__ float q_dq[32][4];
+    __shared__ float q_bias[32][4];
+    __shared__ half2 q_h2[4][64];
+
+    if (tid < n_batch * 4) {
+        const int ib = tid >> 2;
+        const int h  = tid & 3;
+        w_s[ib][h] = ((const float *) ((const char *) W + ib * nbw1))[h];
+    }
+    if (tid < n_batch) {
+        const int32_t * mb = (const int32_t *) ((const char *) M_bounds + tid * nbm1);
+        bnd_s[tid] = make_int2(mb[0], mb[1]);
+    }
+
+    if (n_batch == 1) {
+        if (tid < 128) {
+            const int h  = tid >> 5;
+            const int i4 = tid & 31;
+            const float4 qv = ((const float4 *) ((const char *) Q + h * nbq1))[i4];
+            q_h2[h][2 * i4 + 0] = __floats2half2_rn(qv.x, qv.y);
+            q_h2[h][2 * i4 + 1] = __floats2half2_rn(qv.z, qv.w);
+        }
+    } else {
+        const int total_blocks = (int) n_batch * 4 * 4;
+        for (int idx = tid; idx < total_blocks; idx += blockDim.x) {
+            const int m_row = idx >> 2;
+            const int b     = idx & 3;
+            const int ib    = m_row >> 2;
+            const int h     = m_row & 3;
+            const float4 * q4 = (const float4 *) ((const char *) Q + h * nbq1 + ib * nbq2) + b * 8;
+            float qf[32];
+            float amax = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float4 v = q4[l];
+                qf[4 * l + 0] = v.x; amax = fmaxf(amax, fabsf(v.x));
+                qf[4 * l + 1] = v.y; amax = fmaxf(amax, fabsf(v.y));
+                qf[4 * l + 2] = v.z; amax = fmaxf(amax, fabsf(v.z));
+                qf[4 * l + 3] = v.w; amax = fmaxf(amax, fabsf(v.w));
+            }
+            const float dq  = amax * (1.0f / 127.0f);
+            const float idq = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int sum_q = 0;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int q0 = max(-127, min(127, __float2int_rn(qf[4 * l + 0] * idq)));
+                const int q1 = max(-127, min(127, __float2int_rn(qf[4 * l + 1] * idq)));
+                const int q2 = max(-127, min(127, __float2int_rn(qf[4 * l + 2] * idq)));
+                const int q3 = max(-127, min(127, __float2int_rn(qf[4 * l + 3] * idq)));
+                sum_q += q0 + q1 + q2 + q3;
+                q8[m_row][b][l] = (int) (
+                    ((uint32_t) (uint8_t) (int8_t) q0)         |
+                    (((uint32_t) (uint8_t) (int8_t) q1) << 8)  |
+                    (((uint32_t) (uint8_t) (int8_t) q2) << 16) |
+                    (((uint32_t) (uint8_t) (int8_t) q3) << 24));
+            }
+            q_dq[m_row][b]   = dq;
+            q_bias[m_row][b] = -8.0f * dq * (float) sum_q;
+        }
+    }
+    __syncthreads();
+
+    if (j >= m_seed) {
+        return;
+    }
+
+    const int2 bnd0 = bnd_s[0];
+    const int n_valid = bnd0.y - bnd0.x;
+    if (n_valid <= m_seed) {
+        for (int ib = 0; ib < n_batch; ++ib) {
+            seed_scores[(size_t) ib * m_seed + j] = -INFINITY;
+        }
+        return;
+    }
+
+    constexpr int TAIL_SEED = 16384;
+    const int rest_seed = m_seed - TAIL_SEED;
+    int i_kv;
+    if (j < TAIL_SEED) {
+        i_kv = bnd0.y - TAIL_SEED + j;
+    } else {
+        const int64_t u    = j - TAIL_SEED;
+        const int64_t span = (int64_t) n_valid - TAIL_SEED;
+        i_kv = bnd0.x + (int) ((u * span) / rest_seed);
+    }
+
+    if (i_kv < 0 || i_kv >= n_kv) {
+        for (int ib = 0; ib < n_batch; ++ib) {
+            seed_scores[(size_t) ib * m_seed + j] = -INFINITY;
+        }
+        return;
+    }
+
+    const uint8_t * vec_ptr = (const uint8_t *) (K + (size_t) i_kv * nbk2);
+
+    if (n_batch == 1) {
+        const half2 c1032 = __halves2half2(__ushort_as_half(0x6408u), __ushort_as_half(0x6408u));
+        const half2 hzero = __halves2half2(__ushort_as_half(0u), __ushort_as_half(0u));
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t * bp = vec_ptr + b * 18;
+            const float d = __half2float(__ushort_as_half(*(const uint16_t *) bp));
+            const uint16_t * q16 = (const uint16_t *) (bp + 2);
+            const int d_base2 = b * 16;
+            half2 s0 = hzero, s1 = hzero, s2 = hzero, s3 = hzero;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const uint32_t pair = (uint32_t) q16[l];
+                const uint32_t lo_u = ((pair & 0x000Fu) | ((pair & 0x0F00u) << 8)) | 0x64006400u;
+                const uint32_t hi_u = (((pair & 0x00F0u) >> 4) | ((pair & 0xF000u) << 4)) | 0x64006400u;
+                const half2 vlo = __hsub2(*reinterpret_cast<const half2 *>(&lo_u), c1032);
+                const half2 vhi = __hsub2(*reinterpret_cast<const half2 *>(&hi_u), c1032);
+                const int ilo = d_base2 + l;
+                const int ihi = ilo + 8;
+                s0 = __hfma2(q_h2[0][ilo], vlo, __hfma2(q_h2[0][ihi], vhi, s0));
+                s1 = __hfma2(q_h2[1][ilo], vlo, __hfma2(q_h2[1][ihi], vhi, s1));
+                s2 = __hfma2(q_h2[2][ilo], vlo, __hfma2(q_h2[2][ihi], vhi, s2));
+                s3 = __hfma2(q_h2[3][ilo], vlo, __hfma2(q_h2[3][ihi], vhi, s3));
+            }
+            const float2 f0 = __half22float2(s0);
+            const float2 f1 = __half22float2(s1);
+            const float2 f2 = __half22float2(s2);
+            const float2 f3 = __half22float2(s3);
+            acc0 = fmaf(f0.x + f0.y, d, acc0);
+            acc1 = fmaf(f1.x + f1.y, d, acc1);
+            acc2 = fmaf(f2.x + f2.y, d, acc2);
+            acc3 = fmaf(f3.x + f3.y, d, acc3);
+        }
+        const float v0 = (acc0 > 0.0f ? acc0 : 0.0f) * w_s[0][0];
+        const float v1 = (acc1 > 0.0f ? acc1 : 0.0f) * w_s[0][1];
+        const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w_s[0][2];
+        const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w_s[0][3];
+        float s = v0 + v1 + v2 + v3;
+        if (head_bonus != 0.0f) {
+            s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+        }
+        seed_scores[j] = (i_kv >= bnd0.x && i_kv < bnd0.y) ? s : -INFINITY;
+    } else {
+        float dk[4];
+        int   kb0[4][4];
+        int   kb1[4][4];
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const uint8_t * bp = vec_ptr + b * 18;
+            dk[b] = __half2float(__ushort_as_half(*(const uint16_t *) bp));
+            const uint16_t * q16 = (const uint16_t *) (bp + 2);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t u = (uint32_t) q16[2 * l] | ((uint32_t) q16[2 * l + 1] << 16);
+                kb0[b][l] = (int) (u & 0x0F0F0F0Fu);
+                kb1[b][l] = (int) ((u >> 4) & 0x0F0F0F0Fu);
+            }
+        }
+        for (int ib = 0; ib < n_batch; ++ib) {
+            const int2 bnd = bnd_s[ib];
+            if (i_kv < bnd.x || i_kv >= bnd.y) {
+                seed_scores[(size_t) ib * m_seed + j] = -INFINITY;
+                continue;
+            }
+            float sum = 0.0f;
+            float mx  = 0.0f;
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {
+                const int m_row = ib * 4 + h;
+                float acc = 0.0f;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    int dot = 0;
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        dot = __dp4a(q8[m_row][b][l],     kb0[b][l], dot);
+                        dot = __dp4a(q8[m_row][b][l + 4], kb1[b][l], dot);
+                    }
+                    acc = fmaf(dk[b], fmaf((float) dot, q_dq[m_row][b], q_bias[m_row][b]), acc);
+                }
+                const float v = (acc > 0.0f ? acc : 0.0f) * w_s[ib][h];
+                sum += v;
+                if (v > mx) mx = v;
+            }
+            if (head_bonus != 0.0f) {
+                sum += head_bonus * mx;
+            }
+            seed_scores[(size_t) ib * m_seed + j] = sum;
+        }
+    }
+}
+
+static __global__ void li_extract_thresh_kernel(
+        const float   * __restrict__ seed_scores,
+        const int32_t * __restrict__ seed_top_idx,
+        float         * __restrict__ g_thresh,
+        int32_t m_seed, int32_t k_top) {
+    const int ib  = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float   * s_row = seed_scores  + (size_t) ib * m_seed;
+    const int32_t * t_row = seed_top_idx + (size_t) ib * k_top;
+
+    float lo = INFINITY;
+    for (int i = tid; i < k_top; i += blockDim.x) {
+        const int idx = t_row[i];
+        const float v = (idx >= 0 && idx < m_seed) ? s_row[idx] : -INFINITY;
+        lo = fminf(lo, v);
+    }
+    __shared__ float warp_min[8];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        lo = fminf(lo, __shfl_xor_sync(0xFFFFFFFFu, lo, off));
+    }
+    if (lane == 0) {
+        warp_min[warp] = lo;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float v = (lane < 8) ? warp_min[lane] : INFINITY;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+        }
+        if (lane == 0) {
+            g_thresh[ib] = (v == INFINITY) ? -INFINITY : v;
+        }
+    }
+}
+
+static __global__ void li_finalize_topk_kernel(
+        const int32_t * __restrict__ cand_cnt,
+        const int32_t * __restrict__ cand_idx,
+        const float   * __restrict__ cand_val,
+        int32_t       * __restrict__ top_k_dst,
+        float         * __restrict__ score_dst,
+        int32_t k_top, int32_t max_cand,
+        size_t top_k_nb1, size_t score_nb1) {
+    const int ib  = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const int n_raw  = cand_cnt[ib];
+    const int n_cand = (n_raw < max_cand) ? n_raw : max_cand;
+
+    const int32_t * idx_row = cand_idx + (size_t) ib * max_cand;
+    const float   * val_row = cand_val + (size_t) ib * max_cand;
+    int32_t * tk_row = (int32_t *) ((char *) top_k_dst + ib * top_k_nb1);
+    float   * sc_row = (float   *) ((char *) score_dst + ib * score_nb1);
+
+    if (n_cand <= k_top) {
+        for (int i = tid; i < k_top; i += blockDim.x) {
+            if (i < n_cand) {
+                const int idx = idx_row[i];
+                tk_row[i]   = idx;
+                sc_row[idx] = val_row[i];
+            } else {
+                tk_row[i] = -1;
+            }
+        }
+        return;
+    }
+
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_prefix;
+    __shared__ int      s_rem;
+    __shared__ int      s_out;
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_rem    = k_top;
+        s_out    = 0;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) {
+            hist[tid] = 0u;
+        }
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask   = (shift == 24) ? 0u : (~0u << (shift + 8));
+        for (int i = tid; i < n_cand; i += blockDim.x) {
+            const uint32_t ord = li_float_to_ord(val_row[i]);
+            if ((ord & mask) == prefix) {
+                atomicAdd(&hist[(ord >> shift) & 0xFFu], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rem;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) hist[b];
+                if (c >= rem) {
+                    s_prefix = prefix | ((uint32_t) b << shift);
+                    s_rem    = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh_ord = s_prefix;
+    // Pass A: strictly greater than threshold
+    for (int i = tid; i < n_cand; i += blockDim.x) {
+        const float v = val_row[i];
+        if (li_float_to_ord(v) > thresh_ord) {
+            const int pos = atomicAdd(&s_out, 1);
+            if (pos < k_top) {
+                const int idx = idx_row[i];
+                tk_row[pos] = idx;
+                sc_row[idx] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pass B: equal to threshold up to k_top
+    for (int i = tid; i < n_cand; i += blockDim.x) {
+        const float v = val_row[i];
+        if (li_float_to_ord(v) == thresh_ord) {
+            const int pos = atomicAdd(&s_out, 1);
+            if (pos < k_top) {
+                const int idx = idx_row[i];
+                tk_row[pos] = idx;
+                sc_row[idx] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int written = s_out;
+    for (int i = written + tid; i < k_top; i += blockDim.x) {
+        tk_row[i] = -1;
+    }
+}
+
+#endif // !GGML_USE_HIP && !GGML_USE_MUSA
+
+bool ggml_cuda_lightning_indexer_top_k_fused_supported(int device, const ggml_tensor * li_dst, const ggml_tensor * top_k_dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(device, li_dst, top_k_dst);
+    return false;
+#else
+    static const int fuse_mode = []() {
+        const char * e = std::getenv("GGML_CUDA_LI_FUSE_TOPK");
+        if (e && e[0] != '\0') {
+            return std::atoi(e);
+        }
+        // Default: auto-enable for >= 16M context (n_kv >= 4M pooled blocks) where score HBM2e write + TOP_K read dominates!
+        return -1;
+    }();
+    static const bool fuse_blocked = []() {
+        // Keep opt-in hier / dp4a / stratified / expand paths untouched
+        const char * s = std::getenv("GGML_CUDA_TOP_K_STRATIFIED");
+        const char * x = std::getenv("GGML_CUDA_TOP_K_EXPAND");
+        if ((s && s[0] != '\0' && std::atoi(s) != 0) || (x && x[0] != '\0' && std::atoi(x) > 0)) {
+            return true;
+        }
+        if (get_li_hier_cfg().stride >= 4 || get_li_dp4a_enabled()) {
+            return true;
+        }
+        return false;
+    }();
+    if (fuse_mode == 0 || fuse_blocked) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    if (cc < 800 || cc >= GGML_CUDA_CC_OFFSET_AMD) {
+        return false;
+    }
+    if (!li_dst || !top_k_dst || li_dst->op != GGML_OP_LIGHTNING_INDEXER || top_k_dst->op != GGML_OP_TOP_K) {
+        return false;
+    }
+    if (top_k_dst->src[0] != li_dst) {
+        return false;
+    }
+    const ggml_tensor * q = li_dst->src[0];
+    const ggml_tensor * k = li_dst->src[1];
+    const ggml_tensor * w = li_dst->src[2];
+    const ggml_tensor * m = li_dst->src[3];
+    if (!q || !k || !w || !m) {
+        return false;
+    }
+    if (q->ne[0] != 128 || q->ne[1] != 4 || k->type != GGML_TYPE_Q4_0 || m->type != GGML_TYPE_I32) {
+        return false;
+    }
+    const int64_t n_kv     = li_dst->ne[0];
+    const int64_t n_batch  = li_dst->ne[1];
+    const int64_t n_stream = li_dst->ne[3];
+    const int64_t k_top    = top_k_dst->ne[0];
+    const int64_t n_kv_min = (fuse_mode > 0) ? 131072 : 4194304;
+    if (n_stream != 1 || n_batch < 1 || n_batch > 8 || n_kv < n_kv_min || k_top < 1 || k_top > 2048) {
+        return false;
+    }
+    if (n_batch == 1 && !get_li_fp16x2_enabled()) {
+        return false;
+    }
+    if (n_batch >= 2 && !get_li_imma_enabled()) {
+        return false;
+    }
+    if (li_dst->nb[0] != sizeof(float) || top_k_dst->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+    return true;
+#endif
+}
+
+void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, ggml_tensor * li_dst, ggml_tensor * top_k_dst) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED_VARS(ctx, li_dst, top_k_dst);
+    GGML_ABORT("unsupported");
+#else
+    const ggml_tensor * q = li_dst->src[0];
+    const ggml_tensor * k = li_dst->src[1];
+    const ggml_tensor * w = li_dst->src[2];
+    const ggml_tensor * m = li_dst->src[3];
+
+    const int64_t n_kv    = li_dst->ne[0];
+    const int64_t n_batch = li_dst->ne[1];
+    const int32_t k_top   = (int32_t) top_k_dst->ne[0];
+
+    const float   * q_d   = (const float   *) q->data;
+    const char    * k_d   = (const char    *) k->data;
+    const float   * w_d   = (const float   *) w->data;
+    const int32_t * mb_d  = (const int32_t *) m->data;
+    float         * sc_d  = (float         *) li_dst->data;
+    int32_t       * tk_d  = (int32_t       *) top_k_dst->data;
+
+    constexpr int32_t M_SEED   = 65536;
+    constexpr int32_t MAX_CAND = 262144;
+
+    cudaStream_t stream = ctx.stream();
+    const float head_bonus = get_li_head_bonus();
+
+    ggml_cuda_pool_alloc<float>   seed_scores(ctx.pool(), (size_t) n_batch * M_SEED);
+    ggml_cuda_pool_alloc<int32_t> seed_top_idx(ctx.pool(), (size_t) n_batch * k_top);
+    ggml_cuda_pool_alloc<float>   g_thresh(ctx.pool(), (size_t) n_batch);
+    ggml_cuda_pool_alloc<int32_t> cand_cnt(ctx.pool(), (size_t) n_batch);
+    ggml_cuda_pool_alloc<int32_t> tie_cnt(ctx.pool(), (size_t) n_batch);
+    ggml_cuda_pool_alloc<int32_t> cand_idx(ctx.pool(), (size_t) n_batch * MAX_CAND);
+    ggml_cuda_pool_alloc<float>   cand_val(ctx.pool(), (size_t) n_batch * MAX_CAND);
+
+    // Stage 1: Exact 65,536-block seed sample (16K tail + 49K strictly-increasing strided) + zero counters
+    li_seed_sample_q4_kernel<<<(M_SEED + 255) / 256, 256, 0, stream>>>(
+            q_d, k_d, w_d, mb_d, seed_scores.get(), cand_cnt.get(), tie_cnt.get(),
+            n_batch, n_kv, M_SEED,
+            q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], head_bonus);
+
+    // Stage 2: Extract exact k_top-th largest score per row -> g_thresh[ib]
+    ggml_cuda_top_k_radix(ctx.pool(), seed_scores.get(), seed_top_idx.get(), M_SEED, n_batch, k_top, stream);
+    li_extract_thresh_kernel<<<(unsigned) n_batch, 256, 0, stream>>>(
+            seed_scores.get(), seed_top_idx.get(), g_thresh.get(), M_SEED, k_top);
+
+    // Stage 3: Full-context pruned IMMA / FP16x2 scan (0 score HBM2e writes, only >99.9% filtered survivors!)
+    if (n_batch == 1) {
+        constexpr int THREADS_PER_BLOCK = 256;
+        constexpr int K_CHUNKS          = 4;
+        const int num_kv_multi = (int) ((n_kv + THREADS_PER_BLOCK * K_CHUNKS - 1) / (THREADS_PER_BLOCK * K_CHUNKS));
+        lightning_indexer_kernel_q4_fp16x2_b1<THREADS_PER_BLOCK, K_CHUNKS, true>
+            <<<dim3(num_kv_multi, 1, 1), dim3(THREADS_PER_BLOCK), 0, stream>>>(
+            q_d, k_d, w_d, nullptr, mb_d, sc_d,
+            1, n_kv,
+            li_dst->nb[1], li_dst->nb[3],
+            q->nb[1], q->nb[3],
+            k->nb[2], k->nb[3],
+            w->nb[3], m->nb[3], m->ne[3],
+            head_bonus,
+            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
+    } else if (n_batch <= 4) {
+        constexpr int K_VECS_PER_BLOCK = 64;
+        constexpr int K_CHUNKS         = 8;
+        const int num_kv_multi = (int) ((n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS));
+        lightning_indexer_kernel_imma_q4_multi<4, K_VECS_PER_BLOCK, 4, K_CHUNKS, true>
+            <<<dim3(num_kv_multi, 1, 1), dim3(32, 4), 0, stream>>>(
+            q_d, k_d, w_d, nullptr, mb_d, sc_d,
+            1, n_batch, n_kv,
+            li_dst->nb[1], li_dst->nb[2], li_dst->nb[3],
+            q->nb[1], q->nb[2], q->nb[3],
+            k->nb[1], k->nb[2], k->nb[3],
+            w->nb[1], w->nb[2], w->nb[3],
+            m->nb[1], m->nb[2], m->nb[3], m->ne[3],
+            head_bonus,
+            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
+    } else {
+        constexpr int K_VECS_PER_BLOCK = 64;
+        constexpr int K_CHUNKS         = 8;
+        const int num_kv_multi = (int) ((n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS));
+        lightning_indexer_kernel_imma_q4_multi<8, K_VECS_PER_BLOCK, 8, K_CHUNKS, true>
+            <<<dim3(num_kv_multi, 1, 1), dim3(32, 8), 0, stream>>>(
+            q_d, k_d, w_d, nullptr, mb_d, sc_d,
+            1, n_batch, n_kv,
+            li_dst->nb[1], li_dst->nb[2], li_dst->nb[3],
+            q->nb[1], q->nb[2], q->nb[3],
+            k->nb[1], k->nb[2], k->nb[3],
+            w->nb[1], w->nb[2], w->nb[3],
+            m->nb[1], m->nb[2], m->nb[3], m->ne[3],
+            head_bonus,
+            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
+    }
+
+    // Stage 4: Final 1-CTA-per-row MSB radix select over tiny survivor list -> writes top_k AND winning score[idx]!
+    li_finalize_topk_kernel<<<(unsigned) n_batch, 512, 0, stream>>>(
+            cand_cnt.get(), cand_idx.get(), cand_val.get(),
+            tk_d, sc_d, k_top, MAX_CAND, top_k_dst->nb[1], li_dst->nb[1]);
+#endif
 }

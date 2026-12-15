@@ -1600,6 +1600,17 @@ int ggml_metal_op_diag(ggml_metal_op_t ctx, int idx) {
     return 1;
 }
 
+// Forward declarations for Patch 0051/0057 TOP_K post-processing (EXPAND=W)
+struct ggml_metal_top_k_post_cfg;
+static ggml_metal_top_k_post_cfg ggml_metal_get_top_k_post_cfg();
+static bool ggml_metal_top_k_post_active(const ggml_tensor * op, const ggml_metal_top_k_post_cfg & cfg);
+
+struct ggml_metal_top_k_post_cfg {
+    int expand_win = 0; // GGML_METAL_TOP_K_EXPAND (fallback GGML_CUDA_TOP_K_EXPAND): 2..32
+    int n_strata   = 0; // GGML_METAL_TOP_K_STRATIFIED (fallback GGML_CUDA_TOP_K_STRATIFIED): "S:W"
+    int strat_win  = 0;
+};
+
 int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -1629,6 +1640,169 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
 
     GGML_ASSERT(q->ne[0] == OP_LIGHTNING_INDEXER_DK);
 
+    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
+
+    // Patch 0057: Fused LIGHTNING_INDEXER + TOP_K (+ optional 10us in-place EXPAND + exact causal score marking)
+    int n_f = 0;
+    const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_f);
+    if (fusion && ggml_metal_fusion_get_id(fusion) == GGML_METAL_FUSION_LIGHTNING_INDEXER_TOP_K &&
+        props_dev->has_simdgroup_mm) {
+        ggml_tensor * top_k_op = ctx->node(idx + 1);
+        const int32_t n_kv     = (int32_t) k->ne[2];
+        const int32_t n_batch  = (int32_t) q->ne[2];
+        const int32_t k_top    = (int32_t) top_k_op->ne[0];
+
+        // Adaptive seed size: ~3-6% of n_kv keeps Stage 1 read tiny AND survivors ~8K-16K!
+        const int32_t m_seed   = (n_kv >= 2097152) ? 65536 : ((n_kv >= 524288) ? 32768 : 16384);
+        const int32_t max_cand = 262144;
+
+        ggml_metal_li_fuse_buffers sb;
+        if (ggml_metal_device_li_fuse_acquire(ctx->dev, 8, 131072, (uint32_t) max_cand, &sb)) {
+            ctx->count_fusions(fusion);
+
+            const char * tname = ggml_type_name(k->type);
+            const int rt = (n_batch + 1) / 2; // 1..4 (2, 4, 6, 8 tokens)
+            constexpr int nsg      = 4;
+            constexpr int k_chunks = 4;
+            constexpr int nkptg    = nsg * 8 * k_chunks; // 128 keys/TG
+
+            ggml_metal_kargs_li_fuse fargs = {
+                /*.n_kv     =*/ n_kv,
+                /*.n_batch  =*/ n_batch,
+                /*.mask_ne3 =*/ (int32_t) m->ne[3],
+                /*.m_seed   =*/ m_seed,
+                /*.k_top    =*/ k_top,
+                /*.max_cand =*/ max_cand,
+                /*.nb1      =*/ op->nb[1],
+                /*.nb_tk1   =*/ top_k_op->nb[1],
+                /*.nbq1     =*/ q->nb[1],
+                /*.nbq2     =*/ q->nb[2],
+                /*.nbk2     =*/ k->nb[2],
+                /*.nbw1     =*/ w->nb[1],
+                /*.nbm1     =*/ m->nb[1],
+            };
+
+            const ggml_metal_buffer_id bid_q   = ggml_metal_get_buffer_id(q);
+            const ggml_metal_buffer_id bid_k   = ggml_metal_get_buffer_id(k);
+            const ggml_metal_buffer_id bid_w   = ggml_metal_get_buffer_id(w);
+            const ggml_metal_buffer_id bid_m   = ggml_metal_get_buffer_id(m);
+            const ggml_metal_buffer_id bid_sc  = ggml_metal_get_buffer_id(op);
+            const ggml_metal_buffer_id bid_tk  = ggml_metal_get_buffer_id(top_k_op);
+
+            // Stage 1: Exact Apple9 MMA 8-key coalesced seed sample
+            {
+                char pname[128];
+                snprintf(pname, sizeof(pname), "kernel_li_seed_sample_mma_%s_rt%d_kc4", tname, rt);
+                auto p = ggml_metal_library_get_pipeline_li_fuse(ctx->lib, pname);
+                ggml_metal_encoder_set_pipeline(enc, p);
+                ggml_metal_encoder_set_bytes   (enc, &fargs, sizeof(fargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_q,          1);
+                ggml_metal_encoder_set_buffer  (enc, bid_k,          2);
+                ggml_metal_encoder_set_buffer  (enc, bid_w,          3);
+                ggml_metal_encoder_set_buffer  (enc, bid_m,          4);
+                ggml_metal_encoder_set_buffer  (enc, sb.seed_scores, 5);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (m_seed + nkptg - 1) / nkptg, 1, 1, 32, nsg, 1);
+            }
+
+            // Stage 2: 1-TG/row MSB radix threshold extraction + counter zeroing
+            ggml_metal_op_concurrency_reset(ctx);
+            {
+                auto p = ggml_metal_library_get_pipeline_li_fuse(ctx->lib, "kernel_li_seed_select_thresh");
+                ggml_metal_encoder_set_pipeline(enc, p);
+                ggml_metal_encoder_set_bytes   (enc, &fargs, sizeof(fargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, sb.seed_scores, 1);
+                ggml_metal_encoder_set_buffer  (enc, sb.g_thresh,    2);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_cnt,    3);
+                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,     4);
+                ggml_metal_encoder_dispatch_threadgroups(enc, n_batch, 1, 1, 512, 1, 1);
+            }
+
+            // Stage 3: Full-context pruned Apple9 MMA scan (0 score DRAM writes!)
+            ggml_metal_op_concurrency_reset(ctx);
+            {
+                char pname[128];
+                snprintf(pname, sizeof(pname), "kernel_lightning_indexer_mma_%s_pruned_rt%d_kc4", tname, rt);
+                auto p = ggml_metal_library_get_pipeline_li_fuse(ctx->lib, pname);
+                ggml_metal_encoder_set_pipeline(enc, p);
+                ggml_metal_encoder_set_bytes   (enc, &fargs, sizeof(fargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_q,       1);
+                ggml_metal_encoder_set_buffer  (enc, bid_k,       2);
+                ggml_metal_encoder_set_buffer  (enc, bid_w,       3);
+                ggml_metal_encoder_set_buffer  (enc, bid_m,       4);
+                ggml_metal_encoder_set_buffer  (enc, sb.g_thresh, 5);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_cnt, 6);
+                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,  7);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_idx, 8);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_val, 9);
+                ggml_metal_encoder_dispatch_threadgroups(enc, (n_kv + nkptg - 1) / nkptg, 1, 1, 32, nsg, 1);
+            }
+
+            // Stage 4: 1-TG/row MSB radix finalize -> writes top_k_dst AND winning score_dst[idx]!
+            ggml_metal_op_concurrency_reset(ctx);
+            {
+                auto p = ggml_metal_library_get_pipeline_li_fuse(ctx->lib, "kernel_li_finalize_topk");
+                ggml_metal_encoder_set_pipeline(enc, p);
+                ggml_metal_encoder_set_bytes   (enc, &fargs, sizeof(fargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_cnt, 1);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_idx, 2);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_val, 3);
+                ggml_metal_encoder_set_buffer  (enc, bid_tk,      4);
+                ggml_metal_encoder_set_buffer  (enc, bid_sc,      5);
+                ggml_metal_encoder_dispatch_threadgroups(enc, n_batch, 1, 1, 512, 1, 1);
+            }
+
+            // Stage 5: Optional 10-us in-place Global-Hit Window Expansion (EXPAND=W) + exact causal score marking!
+            const ggml_metal_top_k_post_cfg pcfg = ggml_metal_get_top_k_post_cfg();
+            if (pcfg.expand_win >= 2 && pcfg.n_strata == 0 && ggml_metal_top_k_post_active(top_k_op, pcfg)) {
+                ggml_metal_kargs_top_k_post pargs = {
+                    /*.ne00               =*/ (int32_t) op->ne[0],
+                    /*.ne01               =*/ (int32_t) op->ne[1],
+                    /*.ne02               =*/ (int32_t) op->ne[2],
+                    /*.ne03               =*/ (int32_t) op->ne[3],
+                    /*.nb01               =*/ op->nb[1],
+                    /*.nb02               =*/ op->nb[2],
+                    /*.nb03               =*/ op->nb[3],
+                    /*.k                  =*/ k_top,
+                    /*.k_global           =*/ k_top,
+                    /*.win_blocks         =*/ pcfg.expand_win,
+                    /*.n_strata           =*/ 0,
+                    /*.chunks_per_stratum =*/ 8,
+                    /*.nms_radius         =*/ 8,
+                    /*.strat_win          =*/ 0,
+                };
+                ggml_metal_op_concurrency_reset(ctx);
+                {
+                    auto p = ggml_metal_library_get_pipeline_top_k_pradix(ctx->lib, "kernel_top_k_global_window_expand");
+                    ggml_metal_encoder_set_pipeline(enc, p);
+                    ggml_metal_encoder_set_bytes   (enc, &pargs, sizeof(pargs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_sc, 1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_tk, 2);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, op->ne[1], op->ne[2], op->ne[3], 256, 1, 1);
+                }
+
+                ggml_metal_kargs_top_k_mark margs = {
+                    /*.ncols  =*/ n_kv,
+                    /*.k      =*/ k_top,
+                    /*.nb_sc1 =*/ op->nb[1],
+                    /*.nb_tk1 =*/ top_k_op->nb[1],
+                    /*.nb_m1  =*/ m->nb[1],
+                };
+                ggml_metal_op_concurrency_reset(ctx);
+                {
+                    auto p = ggml_metal_library_get_pipeline_li_fuse(ctx->lib, "kernel_top_k_mark_expanded_scores");
+                    ggml_metal_encoder_set_pipeline(enc, p);
+                    ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
+                    ggml_metal_encoder_set_buffer  (enc, bid_tk, 1);
+                    ggml_metal_encoder_set_buffer  (enc, bid_sc, 2);
+                    ggml_metal_encoder_set_buffer  (enc, bid_m,  3);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, n_batch, 1, 1, 256, 1, 1);
+                }
+            }
+
+            return 2;
+        }
+    }
+
     ggml_metal_kargs_lightning_indexer args = {
         /*.n_kv         =*/ (int32_t) k->ne[2],
         /*.n_batch      =*/ (int32_t) q->ne[2],
@@ -1653,7 +1827,6 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m),  4);
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op), 5);
 
-    const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ctx->dev);
     if (props_dev->has_simdgroup_mm && (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) && q->ne[0] == 128 && q->ne[1] == 4) {
         constexpr int nsg = 4;
         if (q->ne[2] <= 8) {
@@ -7748,12 +7921,6 @@ bool ggml_metal_op_top_k_use_radix(const ggml_tensor * op) {
 
     return ncols > ggml_metal_op_top_k_bitonic_ncols_thold();
 }
-
-struct ggml_metal_top_k_post_cfg {
-    int expand_win = 0; // GGML_METAL_TOP_K_EXPAND (fallback GGML_CUDA_TOP_K_EXPAND): 2..32
-    int n_strata   = 0; // GGML_METAL_TOP_K_STRATIFIED (fallback GGML_CUDA_TOP_K_STRATIFIED): "S:W"
-    int strat_win  = 0;
-};
 
 static ggml_metal_top_k_post_cfg ggml_metal_get_top_k_post_cfg() {
     static const ggml_metal_top_k_post_cfg cfg = []() {

@@ -2166,3 +2166,28 @@ kernel void kernel_top_k_stratified_window_fill(
         }
     }
 }
+
+// Patch 0057: Exact causal score marking after EXPAND on fused LIGHTNING_INDEXER + TOP_K
+// Marks score[c] = (c >= lo && c < hi) ? 0.0f : -INFINITY for all k entries in top_k_dst
+// so downstream top_k_rows_bitonic_dual never reads uninitialized score slots from skipped DRAM writes!
+kernel void kernel_top_k_mark_expanded_scores(
+        constant ggml_metal_kargs_top_k_mark & args,
+        device const int32_t * top_k,
+        device       char    * score,
+        device const char    * m_bounds,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    const int row = (int) tgpig.x;
+    device const int32_t * mb      = (device const int32_t *) (m_bounds + (size_t) row * args.nb_m1);
+    const int lo = mb[0];
+    const int hi = mb[1];
+    device const int32_t * row_dst = (device const int32_t *) ((device const char *) top_k + (size_t) row * args.nb_tk1);
+    device       float   * row_sc  = (device       float   *) (score + (size_t) row * args.nb_sc1);
+
+    for (int i = (int) tiitg; i < args.k; i += 256) {
+        const int c = row_dst[i];
+        if (c >= 0 && c < args.ncols) {
+            row_sc[c] = (c >= lo && c < hi) ? 0.0f : -INFINITY;
+        }
+    }
+}

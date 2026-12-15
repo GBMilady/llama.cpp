@@ -944,6 +944,12 @@ static void ggml_metal_bp_q8_0_cache_release_buffers(struct ggml_metal_bp_q8_0_c
     c->K         = 0;
 }
 
+struct ggml_metal_li_fuse_cache {
+    NSLock * lock;
+    id<MTLBuffer> buf;
+    size_t        size;
+};
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -963,6 +969,9 @@ struct ggml_metal_device {
 
     // cached sidecar + scratch buffers for exact 2-stage bit-plane Q8_0 LM head
     struct ggml_metal_bp_q8_0_cache * bp_cache;
+
+    // lazy private scratch buffer for fused LIGHTNING_INDEXER + TOP_K
+    struct ggml_metal_li_fuse_cache * li_fuse_cache;
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -1465,6 +1474,9 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->bp_cache = calloc(1, sizeof(struct ggml_metal_bp_q8_0_cache));
                 dev->bp_cache->lock = [[NSLock alloc] init];
 
+                dev->li_fuse_cache = calloc(1, sizeof(struct ggml_metal_li_fuse_cache));
+                dev->li_fuse_cache->lock = [[NSLock alloc] init];
+
                 dev->library = ggml_metal_library_init(dev);
                 if (!dev->library) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
@@ -1539,6 +1551,19 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
             [dev->bp_cache->lock release];
             free(dev->bp_cache);
             dev->bp_cache = NULL;
+        }
+
+        if (dev->li_fuse_cache) {
+            [dev->li_fuse_cache->lock lock];
+            if (dev->li_fuse_cache->buf) {
+                [dev->li_fuse_cache->buf release];
+                dev->li_fuse_cache->buf = nil;
+                dev->li_fuse_cache->size = 0;
+            }
+            [dev->li_fuse_cache->lock unlock];
+            [dev->li_fuse_cache->lock release];
+            free(dev->li_fuse_cache);
+            dev->li_fuse_cache = NULL;
         }
 
         ggml_metal_fusion_info_free(dev->finfo);
@@ -1660,6 +1685,57 @@ bool ggml_metal_device_bp_q8_0_acquire(
     out->n_surv       = (struct ggml_metal_buffer_id) { c->n_surv,    0 };
     out->surv_ids     = (struct ggml_metal_buffer_id) { c->surv_ids,  0 };
     out->needs_repack = needs_repack;
+
+    [c->lock unlock];
+    return true;
+}
+
+bool ggml_metal_device_li_fuse_acquire(
+        ggml_metal_device_t dev,
+        uint32_t max_batch,
+        uint32_t max_seed,
+        uint32_t max_cand,
+        struct ggml_metal_li_fuse_buffers * out) {
+    if (!dev || !dev->li_fuse_cache || !out || max_batch == 0 || max_seed == 0 || max_cand == 0) {
+        return false;
+    }
+
+    const size_t align = 256;
+    const size_t sz_seed_scores = ((size_t) max_batch * (size_t) max_seed * sizeof(float)   + align - 1) & ~(align - 1);
+    const size_t sz_g_thresh    = ((size_t) max_batch * sizeof(float)                       + align - 1) & ~(align - 1);
+    const size_t sz_cand_cnt    = ((size_t) max_batch * sizeof(int32_t)                     + align - 1) & ~(align - 1);
+    const size_t sz_tie_cnt     = ((size_t) max_batch * sizeof(int32_t)                     + align - 1) & ~(align - 1);
+    const size_t sz_cand_idx    = ((size_t) max_batch * (size_t) max_cand * sizeof(int32_t) + align - 1) & ~(align - 1);
+    const size_t sz_cand_val    = ((size_t) max_batch * (size_t) max_cand * sizeof(float)   + align - 1) & ~(align - 1);
+    const size_t total          = sz_seed_scores + sz_g_thresh + sz_cand_cnt + sz_tie_cnt + sz_cand_idx + sz_cand_val;
+
+    struct ggml_metal_li_fuse_cache * c = dev->li_fuse_cache;
+    [c->lock lock];
+
+    if (c->buf == nil || c->size < total) {
+        if (c->buf) {
+            [c->buf release];
+            c->buf  = nil;
+            c->size = 0;
+        }
+        c->buf = [dev->mtl_device newBufferWithLength:total options:MTLResourceStorageModePrivate];
+        if (!c->buf) {
+            GGML_LOG_WARN("%s: failed to allocate %.1f MiB fused LI+TOP_K scratch\n", __func__, (double) total / (1024.0 * 1024.0));
+            [c->lock unlock];
+            return false;
+        }
+        c->size = total;
+        GGML_LOG_INFO("%s: fused LIGHTNING_INDEXER+TOP_K scratch allocated (%.1f MiB, batch<=%u, seed<=%u, cand<=%u)\n",
+                      __func__, (double) total / (1024.0 * 1024.0), max_batch, max_seed, max_cand);
+    }
+
+    size_t offs = 0;
+    out->seed_scores = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_seed_scores;
+    out->g_thresh    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_g_thresh;
+    out->cand_cnt    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_cand_cnt;
+    out->tie_cnt     = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_tie_cnt;
+    out->cand_idx    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_cand_idx;
+    out->cand_val    = (struct ggml_metal_buffer_id) { c->buf, offs };
 
     [c->lock unlock];
     return true;

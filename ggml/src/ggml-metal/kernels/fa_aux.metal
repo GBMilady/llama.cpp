@@ -858,22 +858,27 @@ kernel void kernel_lightning_indexer_mma_q8_0(
                 mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
             }
 
-            // Read sq[][] directly on demand inside s (saves 4*RT half2 = 32 half regs at RT=4!)
-            FOR_UNROLL (short s = 0; s < 4; ++s) {
-                const half2 h = li_q8_frag(q_prep, s);
-                simdgroup_half8x8 ma;
-                ma.thread_elements()[0] = h.x;
-                ma.thread_elements()[1] = h.y;
-                const short q_idx = (s >= 2) ? q_idx1 : q_idx0;
+            FOR_UNROLL (short p = 0; p < 2; ++p) {
+                const short q_idx = (p == 0) ? q_idx0 : q_idx1;
+                const half2 ha0 = li_q8_frag(q_prep, 2 * p + 0);
+                const half2 ha1 = li_q8_frag(q_prep, 2 * p + 1);
+                simdgroup_half8x8 ma0, ma1;
+                ma0.thread_elements()[0] = ha0.x;
+                ma0.thread_elements()[1] = ha0.y;
+                ma1.thread_elements()[0] = ha1.x;
+                ma1.thread_elements()[1] = ha1.y;
 
                 FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
                     const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
                     const half2 v0 = sq[r0][q_idx];
                     const half2 v1 = sq[r0 + 1][q_idx];
-                    simdgroup_half8x8 mb;
-                    mb.thread_elements()[0] = ((s & 1) != 0) ? v0.y : v0.x;
-                    mb.thread_elements()[1] = ((s & 1) != 0) ? v1.y : v1.x;
-                    simdgroup_multiply_accumulate(mp[rt], ma, mb, mp[rt]);
+                    simdgroup_half8x8 mb0, mb1;
+                    mb0.thread_elements()[0] = v0.x;
+                    mb0.thread_elements()[1] = v1.x;
+                    mb1.thread_elements()[0] = v0.y;
+                    mb1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(mp[rt], ma0, mb0, mp[rt]);
+                    simdgroup_multiply_accumulate(mp[rt], ma1, mb1, mp[rt]);
                 }
             }
 
@@ -1148,8 +1153,10 @@ kernel void kernel_lightning_indexer_mma_q4_0(
     const int64_t m_stream_off = (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
     const int64_t d_stream_off = (int64_t) i_stream * args.nb3;
 
-    // Stage Q[2*RT*4][64] as half2 ONCE for all K_CHUNKS (<= 8 KB!)
+    // Stage Q[2*RT*4][64] as half2 + per-token weights/bounds ONCE for all K_CHUNKS (frees regs!)
     threadgroup half2 sq[2 * RT * 4][64];
+    threadgroup float sw[2 * RT][4];
+    threadgroup int2  smb[2 * RT];
     constexpr ushort total_q4 = 2 * RT * 4 * 32;
     for (ushort i = tiitg; i < total_q4; i += NSG * 32) {
         const ushort row = i >> 5;
@@ -1159,6 +1166,20 @@ kernel void kernel_lightning_indexer_mma_q4_0(
         const float4 qv = ((device const float4 *) (q + (int64_t) ib * args.nbq2 + (int64_t) h * args.nbq1 + q_stream_off))[c4];
         sq[row][2 * c4 + 0] = half2(qv.x, qv.y);
         sq[row][2 * c4 + 1] = half2(qv.z, qv.w);
+    }
+    if (tiitg < 2 * RT) {
+        const int ib = min(i_batch_0 + (int) tiitg, args.n_batch - 1);
+        device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
+        sw[tiitg][0] = pw[0];
+        sw[tiitg][1] = pw[1];
+        sw[tiitg][2] = pw[2];
+        sw[tiitg][3] = pw[3];
+        if (args.mask_compact) {
+            device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
+            smb[tiitg] = int2(mb[0], mb[1]);
+        } else {
+            smb[tiitg] = int2(0, args.n_kv);
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1170,30 +1191,6 @@ kernel void kernel_lightning_indexer_mma_q4_0(
     const short  a_off       = 1 + 2 * (fn & 2);
     const ushort nib_shift   = (ushort) (fn & 4);
     const short  b_off2      = (8 * (fm >> 1) + 2 * (fm & 1)) >> 1;
-
-    int   ib_real[RT];
-    float w0[RT];
-    float w1[RT];
-    int   mb_p0[RT];
-    int   mb_p1[RT];
-
-    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
-        ib_real[rt] = i_batch_0 + 2 * rt + tok_in_tile;
-        const int ib = min(ib_real[rt], args.n_batch - 1);
-
-        device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
-        w0[rt] = pw[h0];
-        w1[rt] = pw[h1];
-
-        if (args.mask_compact) {
-            device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
-            mb_p0[rt] = mb[0];
-            mb_p1[rt] = mb[1];
-        } else {
-            mb_p0[rt] = 0;
-            mb_p1[rt] = args.n_kv;
-        }
-    }
 
     for (short c = 0; c < K_CHUNKS; ++c) {
         const int ik0 = i_kv_tg + (c * NSG + (int) sgitg) * 8;
@@ -1228,21 +1225,27 @@ kernel void kernel_lightning_indexer_mma_q4_0(
                 mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
             }
 
-            FOR_UNROLL (short s = 0; s < 4; ++s) {
-                const half2 h = li_q4_frag(q_nib, s);
-                simdgroup_half8x8 ma;
-                ma.thread_elements()[0] = h.x;
-                ma.thread_elements()[1] = h.y;
-                const short q_idx = (s >= 2) ? q_idx1 : q_idx0;
+            FOR_UNROLL (short p = 0; p < 2; ++p) {
+                const short q_idx = (p == 0) ? q_idx0 : q_idx1;
+                const half2 ha0 = li_q4_frag(q_nib, 2 * p + 0);
+                const half2 ha1 = li_q4_frag(q_nib, 2 * p + 1);
+                simdgroup_half8x8 ma0, ma1;
+                ma0.thread_elements()[0] = ha0.x;
+                ma0.thread_elements()[1] = ha0.y;
+                ma1.thread_elements()[0] = ha1.x;
+                ma1.thread_elements()[1] = ha1.y;
 
                 FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
                     const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
                     const half2 v0 = sq[r0][q_idx];
                     const half2 v1 = sq[r0 + 1][q_idx];
-                    simdgroup_half8x8 mb;
-                    mb.thread_elements()[0] = ((s & 1) != 0) ? v0.y : v0.x;
-                    mb.thread_elements()[1] = ((s & 1) != 0) ? v1.y : v1.x;
-                    simdgroup_multiply_accumulate(mp[rt], ma, mb, mp[rt]);
+                    simdgroup_half8x8 mb0, mb1;
+                    mb0.thread_elements()[0] = v0.x;
+                    mb0.thread_elements()[1] = v1.x;
+                    mb1.thread_elements()[0] = v0.y;
+                    mb1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(mp[rt], ma0, mb0, mp[rt]);
+                    simdgroup_multiply_accumulate(mp[rt], ma1, mb1, mp[rt]);
                 }
             }
 
@@ -1253,15 +1256,18 @@ kernel void kernel_lightning_indexer_mma_q4_0(
         }
 
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
-            float score = max(acc[rt][0], 0.0f) * w0[rt] + max(acc[rt][1], 0.0f) * w1[rt];
+            const short loc_t = 2 * rt + tok_in_tile;
+            const int   ib_r  = i_batch_0 + (int) loc_t;
+            float score = max(acc[rt][0], 0.0f) * sw[loc_t][h0] + max(acc[rt][1], 0.0f) * sw[loc_t][h1];
             score += simd_shuffle_xor(score, 1);
 
-            if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_real[rt] < args.n_batch) {
-                device float * pd = (device float *) (dst + (int64_t) ib_real[rt] * args.nb1 + d_stream_off);
+            if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
+                device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
                 if (args.mask_compact) {
-                    pd[ik_real] = (ik_real >= mb_p0[rt] && ik_real < mb_p1[rt]) ? score : -INFINITY;
+                    const int2 bnd = smb[loc_t];
+                    pd[ik_real] = (ik_real >= bnd.x && ik_real < bnd.y) ? score : -INFINITY;
                 } else {
-                    device const half * pm = (device const half *) (m + (int64_t) ib_real[rt] * args.nbm1 + m_stream_off);
+                    device const half * pm = (device const half *) (m + (int64_t) ib_r * args.nbm1 + m_stream_off);
                     pd[ik_real] = score + (float) pm[ik_real];
                 }
             }
@@ -1477,3 +1483,569 @@ template [[host_name("kernel_lightning_indexer_mma_q4_0_rt1_kc4")]] kernel kerne
 template [[host_name("kernel_lightning_indexer_mma_q4_0_rt2_kc4")]] kernel kernel_lightning_indexer_mma_q4_0_t kernel_lightning_indexer_mma_q4_0<2, 4>;
 template [[host_name("kernel_lightning_indexer_mma_q4_0_rt3_kc4")]] kernel kernel_lightning_indexer_mma_q4_0_t kernel_lightning_indexer_mma_q4_0<3, 4>;
 template [[host_name("kernel_lightning_indexer_mma_q4_0_rt4_kc4")]] kernel kernel_lightning_indexer_mma_q4_0_t kernel_lightning_indexer_mma_q4_0<4, 4>;
+
+// ============================================================================
+// Patch 0057: Fused LIGHTNING_INDEXER + TOP_K (+ optional EXPAND) — Wave 8 Metal Port
+// Eliminates full-context score-tensor LPDDR5 write + TOP_K read traffic (168..1342 MB/step @ 1M..8.39M!)
+// Stage 1: Exact Apple9 simdgroup_matrix MMA seed sample (8-key coalesced, bit-identical score to Stage 3!)
+// Stage 2: 1-TG/row 4-pass MSB radix select -> exact lower-bound g_thresh[ib] + zero counters
+// Stage 3: Full-context pruned Apple9 MMA scan -> register threshold filter + simd_ballot append (0 score DRAM writes!)
+// Stage 4: 1-TG/row 4-pass MSB radix finalize over tiny survivor list -> writes top_k_dst AND winning score_dst[idx]!
+// ============================================================================
+
+static inline uint32_t li_float_to_ord(float f) {
+    uint32_t u = as_type<uint32_t>(f);
+    if (u == 0x80000000u) {
+        u = 0u;
+    }
+    const uint32_t mask = (u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+static inline float li_ord_to_float(uint32_t ord) {
+    const uint32_t mask = (ord & 0x80000000u) ? 0x80000000u : 0xFFFFFFFFu;
+    return as_type<float>(ord ^ mask);
+}
+
+// Stage 1: Coalesced 8-key seed sample using exact Apple9 simdgroup_matrix MMA (bit-exact with Stage 3!)
+template<short RT, short K_CHUNKS, bool IS_Q4>
+kernel void kernel_li_seed_sample_mma(
+        constant ggml_metal_kargs_li_fuse & args,
+        device const char  * q,
+        device const char  * k,
+        device const char  * w,
+        device const char  * m,
+        device       float * seed_scores,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG    = 4;
+    constexpr short NK     = NSG * 8; // 32 keys/chunk
+    constexpr short US_BLK = IS_Q4 ? 9 : 17;
+
+    if (args.n_kv <= 0 || args.n_batch <= 0 || args.m_seed <= 0) {
+        return;
+    }
+
+    const int i_seed_tg = (int) tgpig.x * (NK * K_CHUNKS);
+
+    // Stage Q[2*RT*4][64] as half2 + per-token weights/bounds ONCE for all K_CHUNKS
+    threadgroup half2 sq[2 * RT * 4][64];
+    threadgroup float sw[8][4];
+    threadgroup int2  smb[8];
+    constexpr ushort total_q4 = 2 * RT * 4 * 32;
+    for (ushort i = tiitg; i < total_q4; i += NSG * 32) {
+        const ushort row = i >> 5;
+        const ushort c4  = i & 31;
+        const int ib = min((int) (row >> 2), args.n_batch - 1);
+        const int h  = (int) (row & 3);
+        const float4 qv = ((device const float4 *) (q + (int64_t) ib * args.nbq2 + (int64_t) h * args.nbq1))[c4];
+        sq[row][2 * c4 + 0] = half2(qv.x, qv.y);
+        sq[row][2 * c4 + 1] = half2(qv.z, qv.w);
+    }
+    if (tiitg < 8) {
+        const int ib = min((int) tiitg, args.n_batch - 1);
+        device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
+        sw[tiitg][0] = pw[0];
+        sw[tiitg][1] = pw[1];
+        sw[tiitg][2] = pw[2];
+        sw[tiitg][3] = pw[3];
+        device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
+        smb[tiitg] = int2(mb[0], mb[1]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short  fm          = li_mma_lane_fm(tiisg);
+    const short  fn          = li_mma_lane_fn(tiisg);
+    const short  tok_in_tile = fn >> 2;
+    const short  h0          = fn & 2;
+    const short  h1          = h0 + 1;
+    const short  a_off       = IS_Q4 ? (1 + 2 * (fn & 2)) : (1 + 2 * fn);
+    const ushort nib_shift   = (ushort) (fn & 4);
+    const short  b_off2      = (8 * (fm >> 1) + 2 * (fm & 1)) >> 1;
+
+    const int bnd0_lo = smb[0].x;
+    const int bnd0_hi = smb[0].y;
+    const int n_valid = bnd0_hi - bnd0_lo;
+    const int tail_seed = (args.m_seed >> 2) & ~7;
+    const int n_chunks  = (args.m_seed - tail_seed) >> 3;
+    const int span_chunks = (n_valid > tail_seed) ? ((n_valid - tail_seed) >> 3) : 0;
+
+    for (short c = 0; c < K_CHUNKS; ++c) {
+        const int j0 = i_seed_tg + (c * NSG + (int) sgitg) * 8;
+        if (j0 >= args.m_seed) {
+            break;
+        }
+
+        const int j_real = j0 + (int) fm;
+
+        if (n_valid <= args.m_seed) {
+            if ((tiisg & 1) == 0 && j_real < args.m_seed) {
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    const int ib_r = 2 * rt + tok_in_tile;
+                    if (ib_r < args.n_batch) {
+                        seed_scores[(size_t) ib_r * (size_t) args.m_seed + (size_t) j_real] = -INFINITY;
+                    }
+                }
+            }
+            continue;
+        }
+
+        int ik_real;
+        if (j_real < tail_seed) {
+            ik_real = bnd0_hi - tail_seed + j_real;
+        } else {
+            const int u     = j_real - tail_seed;
+            const int chunk = u >> 3;
+            const int lane  = u & 7;
+            ik_real = bnd0_lo + (int) (((int64_t) chunk * (int64_t) span_chunks) / (int64_t) n_chunks) * 8 + lane;
+        }
+        const int ik_clamped = clamp(ik_real, 0, args.n_kv - 1);
+        device const ushort * k_u16 = (device const ushort *) (k + (int64_t) ik_clamped * args.nbk2) + a_off;
+
+        float acc[RT][2] = {};
+
+        ushort4 q_cur = ushort4(*(device const packed_ushort4 *) k_u16);
+        float   d_cur = (float) as_type<half>(*(k_u16 - a_off));
+
+        FOR_UNROLL (short ib = 0; ib < 4; ++ib) {
+            const ushort4 q_prep = IS_Q4 ? (q_cur >> nib_shift) : (q_cur ^ ushort4(0x8080u));
+            const float   d_k    = d_cur;
+
+            if (ib + 1 < 4) {
+                device const ushort * qs_n = k_u16 + (ib + 1) * US_BLK;
+                q_cur = ushort4(*(device const packed_ushort4 *) qs_n);
+                d_cur = (float) as_type<half>(*(qs_n - a_off));
+            }
+
+            const short q_idx0 = ib * 16 + b_off2;
+            const short q_idx1 = q_idx0 + 2;
+
+            simdgroup_float8x8 mp[RT];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            FOR_UNROLL (short p = 0; p < 2; ++p) {
+                const short q_idx = (p == 0) ? q_idx0 : q_idx1;
+                const half2 ha0 = IS_Q4 ? li_q4_frag(q_prep, 2 * p + 0) : li_q8_frag(q_prep, 2 * p + 0);
+                const half2 ha1 = IS_Q4 ? li_q4_frag(q_prep, 2 * p + 1) : li_q8_frag(q_prep, 2 * p + 1);
+                simdgroup_half8x8 ma0, ma1;
+                ma0.thread_elements()[0] = ha0.x;
+                ma0.thread_elements()[1] = ha0.y;
+                ma1.thread_elements()[0] = ha1.x;
+                ma1.thread_elements()[1] = ha1.y;
+
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
+                    const half2 v0 = sq[r0][q_idx];
+                    const half2 v1 = sq[r0 + 1][q_idx];
+                    simdgroup_half8x8 mb0, mb1;
+                    mb0.thread_elements()[0] = v0.x;
+                    mb0.thread_elements()[1] = v1.x;
+                    mb1.thread_elements()[0] = v0.y;
+                    mb1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(mp[rt], ma0, mb0, mp[rt]);
+                    simdgroup_multiply_accumulate(mp[rt], ma1, mb1, mp[rt]);
+                }
+            }
+
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                acc[rt][0] = fma(d_k, mp[rt].thread_elements()[0], acc[rt][0]);
+                acc[rt][1] = fma(d_k, mp[rt].thread_elements()[1], acc[rt][1]);
+            }
+        }
+
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            const int ib_r = 2 * rt + tok_in_tile;
+            float score = max(acc[rt][0], 0.0f) * sw[ib_r][h0] + max(acc[rt][1], 0.0f) * sw[ib_r][h1];
+            score += simd_shuffle_xor(score, 1);
+
+            if ((tiisg & 1) == 0 && j_real < args.m_seed && ib_r < args.n_batch) {
+                const int2 bnd = smb[ib_r];
+                seed_scores[(size_t) ib_r * (size_t) args.m_seed + (size_t) j_real] =
+                    (ik_real >= bnd.x && ik_real < bnd.y) ? score : -INFINITY;
+            }
+        }
+    }
+}
+
+// Stage 2: 1-TG-per-row 4-pass MSB radix select on seed_scores -> exact k_top-th lower bound g_thresh[ib] + zero counters
+kernel void kernel_li_seed_select_thresh(
+        constant ggml_metal_kargs_li_fuse & args,
+        device const float   * seed_scores,
+        device       float   * g_thresh,
+        device       int32_t * cand_cnt,
+        device       int32_t * tie_cnt,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 512;
+    const int ib = (int) tgpig.x;
+
+    device const float * s_row = seed_scores + (size_t) ib * (size_t) args.m_seed;
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint32_t    s_prefix;
+    threadgroup int         s_rem;
+
+    if (tiitg == 0) {
+        s_prefix     = 0u;
+        s_rem        = args.k_top;
+        cand_cnt[ib] = 0;
+        tie_cnt[ib]  = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tiitg < 256) {
+            atomic_store_explicit(&hist[tiitg], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask   = (shift == 24) ? 0u : (~0u << (shift + 8));
+        for (int i = (int) tiitg; i < args.m_seed; i += BLOCK_SIZE) {
+            const uint32_t ord = li_float_to_ord(s_row[i]);
+            if ((ord & mask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(ord >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiitg == 0) {
+            int rem = s_rem;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (c >= rem) {
+                    s_prefix = prefix | ((uint32_t) b << shift);
+                    s_rem    = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tiitg == 0) {
+        g_thresh[ib] = li_ord_to_float(s_prefix);
+    }
+}
+
+// Stage 3: Full-context pruned Apple9 simdgroup_matrix MMA scan — ZERO score DRAM writes!
+template<short RT, short K_CHUNKS, bool IS_Q4>
+kernel void kernel_lightning_indexer_mma_pruned(
+        constant ggml_metal_kargs_li_fuse & args,
+        device const char       * q,
+        device const char       * k,
+        device const char       * w,
+        device const char       * m,
+        device const float      * g_thresh,
+        device       atomic_int * cand_cnt,
+        device       atomic_int * tie_cnt,
+        device       int32_t    * cand_idx,
+        device       float      * cand_val,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG    = 4;
+    constexpr short NK     = NSG * 8; // 32 keys/chunk
+    constexpr short US_BLK = IS_Q4 ? 9 : 17;
+
+    if (args.n_kv <= 0 || args.n_batch <= 0) {
+        return;
+    }
+
+    const int i_kv_tg = (int) tgpig.x * (NK * K_CHUNKS);
+
+    // Stage Q[2*RT*4][64] as half2 + weights/bounds/thresh ONCE for all K_CHUNKS (frees 24 regs/lane!)
+    threadgroup half2 sq[2 * RT * 4][64];
+    threadgroup float sw[8][4];
+    threadgroup int2  smb[8];
+    threadgroup float sth[8];
+    constexpr ushort total_q4 = 2 * RT * 4 * 32;
+    for (ushort i = tiitg; i < total_q4; i += NSG * 32) {
+        const ushort row = i >> 5;
+        const ushort c4  = i & 31;
+        const int ib = min((int) (row >> 2), args.n_batch - 1);
+        const int h  = (int) (row & 3);
+        const float4 qv = ((device const float4 *) (q + (int64_t) ib * args.nbq2 + (int64_t) h * args.nbq1))[c4];
+        sq[row][2 * c4 + 0] = half2(qv.x, qv.y);
+        sq[row][2 * c4 + 1] = half2(qv.z, qv.w);
+    }
+    if (tiitg < 8) {
+        const int ib = min((int) tiitg, args.n_batch - 1);
+        device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
+        sw[tiitg][0] = pw[0];
+        sw[tiitg][1] = pw[1];
+        sw[tiitg][2] = pw[2];
+        sw[tiitg][3] = pw[3];
+        device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
+        smb[tiitg] = int2(mb[0], mb[1]);
+        sth[tiitg] = g_thresh[ib];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short  fm          = li_mma_lane_fm(tiisg);
+    const short  fn          = li_mma_lane_fn(tiisg);
+    const short  tok_in_tile = fn >> 2;
+    const short  h0          = fn & 2;
+    const short  h1          = h0 + 1;
+    const short  a_off       = IS_Q4 ? (1 + 2 * (fn & 2)) : (1 + 2 * fn);
+    const ushort nib_shift   = (ushort) (fn & 4);
+    const short  b_off2      = (8 * (fm >> 1) + 2 * (fm & 1)) >> 1;
+
+    for (short c = 0; c < K_CHUNKS; ++c) {
+        const int ik0 = i_kv_tg + (c * NSG + (int) sgitg) * 8;
+        if (ik0 >= args.n_kv) {
+            break;
+        }
+
+        const int ik_real    = ik0 + (int) fm;
+        const int ik_clamped = min(ik_real, args.n_kv - 1);
+        device const ushort * k_u16 = (device const ushort *) (k + (int64_t) ik_clamped * args.nbk2) + a_off;
+
+        float acc[RT][2] = {};
+
+        ushort4 q_cur = ushort4(*(device const packed_ushort4 *) k_u16);
+        float   d_cur = (float) as_type<half>(*(k_u16 - a_off));
+
+        FOR_UNROLL (short ib = 0; ib < 4; ++ib) {
+            const ushort4 q_prep = IS_Q4 ? (q_cur >> nib_shift) : (q_cur ^ ushort4(0x8080u));
+            const float   d_k    = d_cur;
+
+            if (ib + 1 < 4) {
+                device const ushort * qs_n = k_u16 + (ib + 1) * US_BLK;
+                q_cur = ushort4(*(device const packed_ushort4 *) qs_n);
+                d_cur = (float) as_type<half>(*(qs_n - a_off));
+            }
+
+            const short q_idx0 = ib * 16 + b_off2;
+            const short q_idx1 = q_idx0 + 2;
+
+            simdgroup_float8x8 mp[RT];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            FOR_UNROLL (short p = 0; p < 2; ++p) {
+                const short q_idx = (p == 0) ? q_idx0 : q_idx1;
+                const half2 ha0 = IS_Q4 ? li_q4_frag(q_prep, 2 * p + 0) : li_q8_frag(q_prep, 2 * p + 0);
+                const half2 ha1 = IS_Q4 ? li_q4_frag(q_prep, 2 * p + 1) : li_q8_frag(q_prep, 2 * p + 1);
+                simdgroup_half8x8 ma0, ma1;
+                ma0.thread_elements()[0] = ha0.x;
+                ma0.thread_elements()[1] = ha0.y;
+                ma1.thread_elements()[0] = ha1.x;
+                ma1.thread_elements()[1] = ha1.y;
+
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
+                    const half2 v0 = sq[r0][q_idx];
+                    const half2 v1 = sq[r0 + 1][q_idx];
+                    simdgroup_half8x8 mb0, mb1;
+                    mb0.thread_elements()[0] = v0.x;
+                    mb0.thread_elements()[1] = v1.x;
+                    mb1.thread_elements()[0] = v0.y;
+                    mb1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(mp[rt], ma0, mb0, mp[rt]);
+                    simdgroup_multiply_accumulate(mp[rt], ma1, mb1, mp[rt]);
+                }
+            }
+
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                acc[rt][0] = fma(d_k, mp[rt].thread_elements()[0], acc[rt][0]);
+                acc[rt][1] = fma(d_k, mp[rt].thread_elements()[1], acc[rt][1]);
+            }
+        }
+
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            const int ib_r = 2 * rt + tok_in_tile;
+            float score = max(acc[rt][0], 0.0f) * sw[ib_r][h0] + max(acc[rt][1], 0.0f) * sw[ib_r][h1];
+            score += simd_shuffle_xor(score, 1);
+
+            const bool valid_lane = ((tiisg & 1) == 0) && (ik_real < args.n_kv) && (ib_r < args.n_batch);
+            const int2 bnd        = smb[ib_r];
+            const float s_masked  = (ik_real >= bnd.x && ik_real < bnd.y) ? score : -INFINITY;
+
+            bool keep = false;
+            if (valid_lane) {
+                const float th = sth[ib_r];
+                if (s_masked > th) {
+                    keep = true;
+                } else if (s_masked == th) {
+                    if (atomic_fetch_add_explicit(&tie_cnt[ib_r], 1, memory_order_relaxed) < args.k_top) {
+                        keep = true;
+                    }
+                }
+            }
+
+            // Coalesced per-token simd_ballot append (uniform across all 32 lanes!)
+            const uint32_t m0 = (uint32_t) (uint64_t) simd_ballot(keep && (tok_in_tile == 0));
+            const uint32_t m1 = (uint32_t) (uint64_t) simd_ballot(keep && (tok_in_tile == 1));
+            if ((m0 | m1) != 0u) {
+                const ushort l0 = (ushort) (ctz(m0) & 31u);
+                const ushort l1 = (ushort) (ctz(m1) & 31u);
+                int base0 = 0;
+                int base1 = 0;
+                if (m0 != 0u && tiisg == l0) {
+                    base0 = atomic_fetch_add_explicit(&cand_cnt[ib_r], (int) popcount(m0), memory_order_relaxed);
+                }
+                if (m1 != 0u && tiisg == l1) {
+                    base1 = atomic_fetch_add_explicit(&cand_cnt[ib_r], (int) popcount(m1), memory_order_relaxed);
+                }
+                base0 = simd_broadcast(base0, l0);
+                base1 = simd_broadcast(base1, l1);
+                if (keep) {
+                    const uint32_t my_m = (tok_in_tile == 0) ? m0 : m1;
+                    const int      my_b = (tok_in_tile == 0) ? base0 : base1;
+                    const uint32_t rank = popcount(my_m & ((1u << tiisg) - 1u));
+                    const int      pos  = my_b + (int) rank;
+                    if (pos < args.max_cand) {
+                        const size_t off = (size_t) ib_r * (size_t) args.max_cand + (size_t) pos;
+                        cand_idx[off] = ik_real;
+                        cand_val[off] = s_masked;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Stage 4: 1-TG-per-row 4-pass MSB radix select over tiny survivor list -> writes top_k_dst AND winning score_dst[idx]!
+kernel void kernel_li_finalize_topk(
+        constant ggml_metal_kargs_li_fuse & args,
+        device const int32_t * cand_cnt,
+        device const int32_t * cand_idx,
+        device const float   * cand_val,
+        device       char    * top_k_dst,
+        device       char    * score_dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 512;
+    const int ib = (int) tgpig.x;
+
+    const int n_raw  = cand_cnt[ib];
+    const int n_cand = min(n_raw, args.max_cand);
+    const int k_top  = args.k_top;
+
+    device const int32_t * idx_row = cand_idx + (size_t) ib * (size_t) args.max_cand;
+    device const float   * val_row = cand_val + (size_t) ib * (size_t) args.max_cand;
+    device       int32_t * tk_row  = (device int32_t *) (top_k_dst + (size_t) ib * args.nb_tk1);
+    device       float   * sc_row  = (device float   *) (score_dst + (size_t) ib * args.nb1);
+
+    if (n_cand <= k_top) {
+        for (int i = (int) tiitg; i < k_top; i += BLOCK_SIZE) {
+            if (i < n_cand) {
+                const int idx = idx_row[i];
+                tk_row[i]   = idx;
+                sc_row[idx] = val_row[i];
+            } else {
+                tk_row[i] = -1;
+            }
+        }
+        return;
+    }
+
+    threadgroup atomic_uint hist[256];
+    threadgroup uint32_t    s_prefix;
+    threadgroup int         s_rem;
+    threadgroup atomic_int  s_out;
+
+    if (tiitg == 0) {
+        s_prefix = 0u;
+        s_rem    = k_top;
+        atomic_store_explicit(&s_out, 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tiitg < 256) {
+            atomic_store_explicit(&hist[tiitg], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask   = (shift == 24) ? 0u : (~0u << (shift + 8));
+        for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
+            const uint32_t ord = li_float_to_ord(val_row[i]);
+            if ((ord & mask) == prefix) {
+                atomic_fetch_add_explicit(&hist[(ord >> shift) & 0xFFu], 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiitg == 0) {
+            int rem = s_rem;
+            for (int b = 255; b >= 0; --b) {
+                const int c = (int) atomic_load_explicit(&hist[b], memory_order_relaxed);
+                if (c >= rem) {
+                    s_prefix = prefix | ((uint32_t) b << shift);
+                    s_rem    = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint32_t thresh_ord = s_prefix;
+
+    // Pass A: strictly greater than threshold
+    for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
+        const float v = val_row[i];
+        if (li_float_to_ord(v) > thresh_ord) {
+            const int pos = atomic_fetch_add_explicit(&s_out, 1, memory_order_relaxed);
+            if (pos < k_top) {
+                const int idx = idx_row[i];
+                tk_row[pos] = idx;
+                sc_row[idx] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Pass B: equal to threshold up to k_top
+    for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
+        const float v = val_row[i];
+        if (li_float_to_ord(v) == thresh_ord) {
+            const int pos = atomic_fetch_add_explicit(&s_out, 1, memory_order_relaxed);
+            if (pos < k_top) {
+                const int idx = idx_row[i];
+                tk_row[pos] = idx;
+                sc_row[idx] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int written = atomic_load_explicit(&s_out, memory_order_relaxed);
+    for (int i = written + (int) tiitg; i < k_top; i += BLOCK_SIZE) {
+        tk_row[i] = -1;
+    }
+}
+
+typedef decltype(kernel_li_seed_sample_mma<1, 4, true>)         kernel_li_seed_sample_mma_t;
+typedef decltype(kernel_lightning_indexer_mma_pruned<1, 4, true>) kernel_lightning_indexer_mma_pruned_t;
+
+template [[host_name("kernel_li_seed_sample_mma_q4_0_rt1_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<1, 4, true>;
+template [[host_name("kernel_li_seed_sample_mma_q4_0_rt2_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<2, 4, true>;
+template [[host_name("kernel_li_seed_sample_mma_q4_0_rt3_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<3, 4, true>;
+template [[host_name("kernel_li_seed_sample_mma_q4_0_rt4_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<4, 4, true>;
+
+template [[host_name("kernel_li_seed_sample_mma_q8_0_rt1_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<1, 4, false>;
+template [[host_name("kernel_li_seed_sample_mma_q8_0_rt2_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<2, 4, false>;
+template [[host_name("kernel_li_seed_sample_mma_q8_0_rt3_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<3, 4, false>;
+template [[host_name("kernel_li_seed_sample_mma_q8_0_rt4_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<4, 4, false>;
+
+template [[host_name("kernel_lightning_indexer_mma_q4_0_pruned_rt1_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<1, 4, true>;
+template [[host_name("kernel_lightning_indexer_mma_q4_0_pruned_rt2_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<2, 4, true>;
+template [[host_name("kernel_lightning_indexer_mma_q4_0_pruned_rt3_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<3, 4, true>;
+template [[host_name("kernel_lightning_indexer_mma_q4_0_pruned_rt4_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<4, 4, true>;
+
+template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt1_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<1, 4, false>;
+template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt2_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<2, 4, false>;
+template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt3_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<3, 4, false>;
+template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt4_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<4, 4, false>;

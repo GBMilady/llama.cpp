@@ -130,6 +130,7 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_soft_max 
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer_vec (ggml_metal_library_t lib, const struct ggml_tensor * op);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer_mma(ggml_metal_library_t lib, enum ggml_type k_type, int rt, bool prefill);
+struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_li_fuse(ggml_metal_library_t lib, const char * name);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_mask        (ggml_metal_library_t lib, const struct ggml_tensor * op, bool fill, bool has_score, bool has_blocks, bool has_extra, bool vec);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows        (ggml_metal_library_t lib, const struct ggml_tensor * op, int variant, bool has_score, bool has_blocks, bool has_extra);
 struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows_dual   (ggml_metal_library_t lib, bool has_score, bool has_blocks, bool has_extra);
@@ -416,6 +417,23 @@ bool ggml_metal_device_bp_q8_0_acquire(
         uint32_t V,
         uint32_t K,
         struct ggml_metal_bp_q8_0_buffers * out);
+
+// Patch 0057: Fused LIGHTNING_INDEXER + TOP_K + EXPAND device scratch (lazy, private)
+struct ggml_metal_li_fuse_buffers {
+    struct ggml_metal_buffer_id seed_scores; // [max_batch * max_seed] float
+    struct ggml_metal_buffer_id g_thresh;    // [max_batch] float
+    struct ggml_metal_buffer_id cand_cnt;    // [max_batch] int32
+    struct ggml_metal_buffer_id tie_cnt;     // [max_batch] int32
+    struct ggml_metal_buffer_id cand_idx;    // [max_batch * max_cand] int32
+    struct ggml_metal_buffer_id cand_val;    // [max_batch * max_cand] float
+};
+
+bool ggml_metal_device_li_fuse_acquire(
+        ggml_metal_device_t dev,
+        uint32_t max_batch,
+        uint32_t max_seed,
+        uint32_t max_cand,
+        struct ggml_metal_li_fuse_buffers * out);
 
 //
 // device buffers

@@ -1871,6 +1871,103 @@ static bool ggml_metal_fusion_check_dsv4_hc_pre_rms_norm_mul(
     return true;
 }
 
+// Patch 0057: Fused LIGHTNING_INDEXER + TOP_K (+ optional in-place EXPAND + exact causal score marking)
+static bool ggml_metal_fusion_check_lightning_indexer_top_k(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(gf);
+    GGML_UNUSED(node_idxs);
+    GGML_UNUSED(idx);
+
+    static const int fuse_mode = []() {
+        const char * e = getenv("GGML_METAL_LI_FUSE_TOPK");
+        if (e && e[0] != '\0') {
+            return atoi(e);
+        }
+        // Default: auto-enable on long context (>= 1M tokens -> n_kv >= 262,144 pooled blocks, >= 168 MB score DRAM traffic)
+        return -1;
+    }();
+    static const bool fuse_blocked = []() {
+        // STRATIFIED scans the full score array across strata, so keep it on the unfused path.
+        // EXPAND=W IS composed in-place post-finalize with exact causal score marking!
+        const char * s = getenv("GGML_METAL_TOP_K_STRATIFIED");
+        if (!s || s[0] == '\0') {
+            s = getenv("GGML_CUDA_TOP_K_STRATIFIED");
+        }
+        return s && s[0] != '\0' && atoi(s) != 0;
+    }();
+    if (fuse_mode == 0 || fuse_blocked) {
+        return false;
+    }
+
+    const ggml_tensor * li_dst    = nodes[0];
+    const ggml_tensor * top_k_dst = nodes[1];
+    if (!li_dst || !top_k_dst || top_k_dst->src[0] != li_dst) {
+        return false;
+    }
+
+    const ggml_tensor * q = li_dst->src[0];
+    const ggml_tensor * k = li_dst->src[1];
+    const ggml_tensor * w = li_dst->src[2];
+    const ggml_tensor * m = li_dst->src[3];
+    if (!q || !k || !w || !m) {
+        return false;
+    }
+    if (q->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 ||
+        li_dst->type != GGML_TYPE_F32 || top_k_dst->type != GGML_TYPE_I32) {
+        return false;
+    }
+    if (q->ne[0] != 128 || q->ne[1] != 4) {
+        return false;
+    }
+    if (k->type != GGML_TYPE_Q4_0 && k->type != GGML_TYPE_Q8_0) {
+        return false;
+    }
+    if (m->type != GGML_TYPE_I32 || m->ne[0] != 2) {
+        return false;
+    }
+    if (li_dst->nb[0] != sizeof(float) || top_k_dst->nb[0] != sizeof(int32_t)) {
+        return false;
+    }
+
+    const int64_t n_kv     = li_dst->ne[0];
+    const int64_t n_batch  = li_dst->ne[1];
+    const int64_t n_stream = li_dst->ne[3];
+    const int64_t k_top    = top_k_dst->ne[0];
+    if (n_stream != 1 || li_dst->ne[2] != 1 || top_k_dst->ne[2] != 1 || top_k_dst->ne[3] != 1) {
+        return false;
+    }
+    if (n_batch < 1 || n_batch > 8 || top_k_dst->ne[1] != n_batch) {
+        return false;
+    }
+    // Apple9 24 MB SLC law: auto-enable when score_dst = n_kv * n_batch * 4 B >= 16 MiB
+    // (B=8 @ >=2.1M, B=4 @ >=4.19M, B=2 @ >=8.39M); force from n_kv >= 65536 with GGML_METAL_LI_FUSE_TOPK=1.
+    const bool size_ok = (fuse_mode > 0)
+        ? (n_kv >= 65536)
+        : (n_kv >= 524288 && n_kv * n_batch >= 4194304);
+    if (!size_ok || k_top < 1 || k_top > 2048) {
+        return false;
+    }
+
+    if (mode == GGML_METAL_FUSION_FULL) {
+        if (ggml_metal_fusion_overlap(li_dst, top_k_dst)) {
+            return false;
+        }
+        for (int s = 0; s < 4; ++s) {
+            if (ggml_metal_fusion_overlap(top_k_dst, li_dst->src[s]) ||
+                ggml_metal_fusion_overlap(li_dst,    li_dst->src[s])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // ---- patterns ------------------------------------------------------------
 
 static const std::vector<ggml_op> ops_norm_mul         = { GGML_OP_NORM, GGML_OP_MUL };
@@ -1942,6 +2039,7 @@ static const std::vector<ggml_op> ops_mul_mat_hc_pre_r1           = { GGML_OP_MU
 static const std::vector<ggml_op> ops_mul_mat_hc_pre              = { GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
 static const std::vector<ggml_op> ops_top_k_rows_dual             = { GGML_OP_CUSTOM, GGML_OP_CUSTOM };
 static const std::vector<ggml_op> ops_dsv4_hc_pre_rms_norm_mul    = { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+static const std::vector<ggml_op> ops_lightning_indexer_top_k     = { GGML_OP_LIGHTNING_INDEXER, GGML_OP_TOP_K };
 
 static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_NORM_MUL,     ops_norm_mul,         {}, false, ggml_metal_fusion_check_norm },
@@ -2015,6 +2113,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_MUL_MAT_DSV4_HC_PRE_GATED,   ops_mul_mat_hc_pre,              {}, true, ggml_metal_fusion_check_mul_mat_dsv4_hc_pre_gated },
     { GGML_METAL_FUSION_TOP_K_ROWS_DUAL,             ops_top_k_rows_dual,             {0}, true, ggml_metal_fusion_check_top_k_rows_dual },
     { GGML_METAL_FUSION_DSV4_HC_PRE_RMS_NORM_MUL,    ops_dsv4_hc_pre_rms_norm_mul,    {},  true, ggml_metal_fusion_check_dsv4_hc_pre_rms_norm_mul },
+    { GGML_METAL_FUSION_LIGHTNING_INDEXER_TOP_K,     ops_lightning_indexer_top_k,     {0}, true, ggml_metal_fusion_check_lightning_indexer_top_k },
 };
 
 // ---- alloc deps -----------------------------------------------------------

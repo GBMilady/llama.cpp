@@ -59,6 +59,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_Q8_0_GATE_UP_SWIGLU, // MUL_MAT(q8_0/q4_K gate) + MUL_MAT(q8_0/q4_K up) + GLU(swiglu)
     GGML_METAL_FUSION_TOP_K_ROWS_DUAL,             // CUSTOM(top_k_rows I32) + CUSTOM(top_k_rows F16) in 1 bitonic sort
     GGML_METAL_FUSION_DSV4_HC_PRE_RMS_NORM_MUL,    // DSV4_HC_PRE + RMS_NORM + MUL(1D weight) in registers
+    GGML_METAL_FUSION_LIGHTNING_INDEXER_TOP_K,     // LIGHTNING_INDEXER + TOP_K (+ optional EXPAND + causal score mark)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

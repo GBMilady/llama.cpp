@@ -1375,7 +1375,7 @@ static __global__ void top_k_stratified_peak_pass1(
     const int c_hi = s_lo + (int) (((int64_t) (c + 1) * s_len) / chunks_per_stratum);
 
     // Filter global winners whose NMS radius overlaps [c_lo, c_hi)
-    __shared__ int excl_cols[512];
+    __shared__ int excl_cols[1024];
     __shared__ int n_excl;
     if (tid == 0) {
         n_excl = 0;
@@ -1386,14 +1386,14 @@ static __global__ void top_k_stratified_peak_pass1(
         const int g = row_glb[i];
         if (g + nms_radius >= c_lo && g - nms_radius < c_hi) {
             const int slot = atomicAdd(&n_excl, 1);
-            if (slot < 512) {
+            if (slot < 1024) {
                 excl_cols[slot] = g;
             }
         }
     }
     __syncthreads();
 
-    const int excl_cnt = min(n_excl, 512);
+    const int excl_cnt = min(n_excl, 1024);
 
     float best_v = -INFINITY;
     int   best_c = -1;
@@ -1588,8 +1588,8 @@ static __global__ void top_k_global_window_expand(
     const int   * row_glb = global_dst + (size_t) row * k;
     int         * row_dst = dst + (size_t) row * k;
 
-    // Power-of-2 bitonic sort size (512 for k=512, 1024 for k<=1024)
-    const int n_pad = (k <= 512) ? 512 : 1024;
+    // Power-of-2 bitonic sort size (512, 1024, or 2048)
+    const int n_pad = (k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048);
 
     __shared__ float s_val[MAX_K];
     __shared__ int   s_col[MAX_K];
@@ -1717,29 +1717,68 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
-    // Patch 0036v3b + Patch 0039: Zero-extra-bandwidth Global-Hit Window Expansion (uniform W or tiered W1:W2:W3)
-    // Only engages on long-context indexer TOP_K (k >= 256 && k <= 1024 && ncols > 262144).
+    // Patch 0036v2/v3b + Patch 0039 + Patch 0046:
+    // Global-Hit Window Expansion (GGML_CUDA_TOP_K_EXPAND), Temporal Stratification (GGML_CUDA_TOP_K_STRATIFIED),
+    // OR Composed EXPAND + STRATIFIED (expands global hits into contiguous sentence windows AND guarantees
+    // every temporal stratum its own contiguous sentence window around its strongest non-global peak!).
+    // Only engages on long-context indexer TOP_K (k >= 256 && k <= 2048 && ncols > 262144).
     {
-        const top_k_expand_cfg exp_cfg = get_top_k_expand_cfg();
-        if (exp_cfg.w1 >= 2 && k >= 256 && k <= 1024 && ncols > 262144) {
+        const top_k_expand_cfg     exp_cfg     = get_top_k_expand_cfg();
+        const top_k_stratified_cfg scfg        = get_top_k_stratified_cfg();
+        const int                  total_strat = scfg.n_strata * scfg.win_blocks;
+        const bool                 do_expand   = (exp_cfg.w1 >= 2 && k >= 256 && k <= 2048 && ncols > 262144);
+        const bool                 do_strat    = (total_strat > 0 && k >= 256 && total_strat < k && ncols > 262144 &&
+                                                  ncols >= (int64_t) total_strat * 4);
+
+        auto launch_expand = [&](const int * glb_in, int * glb_out, int k_exp) {
+            constexpr int EXP_BLOCK = 256;
+            if (k_exp <= 1024) {
+                top_k_global_window_expand<EXP_BLOCK, 1024><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
+                        src0_d, glb_in, glb_out, (int) ncols, k_exp,
+                        exp_cfg.w1, exp_cfg.w2, exp_cfg.w3, exp_cfg.ratio);
+            } else {
+                top_k_global_window_expand<EXP_BLOCK, 2048><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
+                        src0_d, glb_in, glb_out, (int) ncols, k_exp,
+                        exp_cfg.w1, exp_cfg.w2, exp_cfg.w3, exp_cfg.ratio);
+            }
+        };
+
+        if (do_expand && do_strat) {
+            const int k_global = (int) k - total_strat;
+            constexpr int STRAT_BLOCK = 256;
+            constexpr int CHUNKS_PER_STRATUM = 8;
+            const int nms_radius = std::max(8, scfg.win_blocks);
+
+            ggml_cuda_pool_alloc<int>   glb_raw_alloc(pool, (size_t) nrows * k_global);
+            ggml_cuda_pool_alloc<int>   glb_exp_alloc(pool, (size_t) nrows * k_global);
+            ggml_cuda_pool_alloc<float> pval_alloc(pool, (size_t) nrows * scfg.n_strata * CHUNKS_PER_STRATUM);
+            ggml_cuda_pool_alloc<int>   pcol_alloc(pool, (size_t) nrows * scfg.n_strata * CHUNKS_PER_STRATUM);
+            int   * glb_raw_d = glb_raw_alloc.get();
+            int   * glb_exp_d = glb_exp_alloc.get();
+            float * pval_d    = pval_alloc.get();
+            int   * pcol_d    = pcol_alloc.get();
+
+            top_k_radix_cuda(pool, src0_d, glb_raw_d, (int) ncols, nrows, k_global, stream);
+            launch_expand(glb_raw_d, glb_exp_d, k_global);
+
+            const dim3 grid1(scfg.n_strata * CHUNKS_PER_STRATUM, (unsigned) nrows);
+            top_k_stratified_peak_pass1<STRAT_BLOCK><<<grid1, STRAT_BLOCK, 0, stream>>>(
+                    src0_d, glb_exp_d, pval_d, pcol_d, (int) ncols, k_global, scfg.n_strata, CHUNKS_PER_STRATUM, nms_radius);
+
+            top_k_stratified_window_fill<<<(unsigned) nrows, STRAT_BLOCK, 0, stream>>>(
+                    glb_exp_d, pval_d, pcol_d, dst_d, (int) ncols, (int) k, k_global, scfg.n_strata, CHUNKS_PER_STRATUM, scfg.win_blocks);
+            return;
+        }
+
+        if (do_expand) {
             ggml_cuda_pool_alloc<int> glb_alloc(pool, (size_t) nrows * k);
             int * glb_d = glb_alloc.get();
             top_k_radix_cuda(pool, src0_d, glb_d, (int) ncols, nrows, (int) k, stream);
-            constexpr int EXP_BLOCK = 256;
-            top_k_global_window_expand<EXP_BLOCK, 1024><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
-                    src0_d, glb_d, dst_d, (int) ncols, (int) k,
-                    exp_cfg.w1, exp_cfg.w2, exp_cfg.w3, exp_cfg.ratio);
+            launch_expand(glb_d, dst_d, (int) k);
             return;
         }
-    }
 
-    // Patch 0036v2: Windowed Stratified Temporal-Diversity TOP_K (only engages on long-context indexer TOP_K:
-    // k >= 256 & ncols > 262144, leaving MoE router k=8 & DFlash2 logits ncols=248320 untouched!)
-    {
-        const top_k_stratified_cfg scfg = get_top_k_stratified_cfg();
-        const int total_strat = scfg.n_strata * scfg.win_blocks;
-        if (total_strat > 0 && k >= 256 && total_strat < k && ncols > 262144 &&
-            ncols >= (int64_t) total_strat * 4) {
+        if (do_strat) {
             const int k_global = (int) k - total_strat;
             constexpr int STRAT_BLOCK = 256;
             constexpr int CHUNKS_PER_STRATUM = 8; // 16 * 8 = 128 CTAs/row -> saturates all 108 A100 SMs!

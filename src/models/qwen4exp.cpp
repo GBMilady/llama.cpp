@@ -78,6 +78,17 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
         throw std::runtime_error(format("QSA needs a compress ratio above 1 that divides the budget, got %u and %u",
                                         hparams.indexer_kpool, hparams.indexer_top_k));
     }
+    // Patch 0046: Opt-in QSA retrieval budget override in pooled blocks (e.g. LLAMA_QSA_TOP_K_BLOCKS=1024 -> 4096 KV rows).
+    // Preserves KV/indexer cache layout and state-file compatibility.
+    if (const char * env_tkb = getenv("LLAMA_QSA_TOP_K_BLOCKS"); env_tkb && env_tkb[0] != '\0') {
+        const long v = std::strtol(env_tkb, nullptr, 10);
+        if (v >= 64 && v <= 4096 && hparams.indexer_kpool > 0) {
+            const uint32_t new_top_k = (uint32_t) v * hparams.indexer_kpool;
+            LLAMA_LOG_INFO("%s: LLAMA_QSA_TOP_K_BLOCKS=%ld -> overriding indexer_top_k %u -> %u KV rows\n",
+                           __func__, v, hparams.indexer_top_k, new_top_k);
+            hparams.indexer_top_k = new_top_k;
+        }
+    }
     // the reference groups the visible tokens in cache order and always keeps the tail
     hparams.indexer_kpool_row         = 2; // raw key | pooled key
     hparams.indexer_kpool_by_order    = true;

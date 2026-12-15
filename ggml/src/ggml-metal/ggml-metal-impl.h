@@ -1593,4 +1593,68 @@ typedef struct {
     int64_t ne_total;
 } ggml_metal_kargs_sigmoid_mul;
 
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    float    eps;
+    uint64_t nb_x1;
+    uint64_t nb_r1;
+    uint64_t nb_r2;
+    uint64_t nb_p0;
+    uint64_t nb_p1;
+    uint64_t nb_w1;
+    uint64_t nb_dp1;
+    uint64_t nb_dp2;
+    uint64_t nb_dn1;
+    uint64_t nb_dn2;
+} ggml_metal_kargs_dsv4_hc_post_rms_norm;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    float    scale;
+    uint64_t nb01;
+    uint64_t nb11;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_d1;
+} ggml_metal_kargs_mul_mv_hc_pre;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne11;
+    int32_t  ne0_silu;
+    float    scale;
+    uint64_t nb01;
+    uint64_t nb11;
+} ggml_metal_kargs_mul_mv_hc_scale_silu;
+
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    uint64_t nb00;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb11;
+    int32_t  ne1;
+    int32_t  ne2;
+    uint64_t nb1;
+    uint64_t nb2;
+    int32_t  n_q_heads;
+    int32_t  n_k_heads;
+    float    eps_q;
+    float    scale_q;
+    float    eps_k;
+    float    scale_k;
+    uint64_t nb_q1;
+    uint64_t nb_q2;
+    uint64_t nb_q3;
+    uint64_t nb_k1;
+    uint64_t nb_k2;
+    uint64_t nb_k3;
+} ggml_metal_kargs_ssm_conv_qk_l2;
+
 #endif // GGML_METAL_IMPL

@@ -105,6 +105,14 @@ struct ggml_metal {
     // error state - set when a command buffer fails during synchronize
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
+
+    // UMA zero-blit deferred get_tensor_async queue (flushed on synchronize after GPU completes)
+    struct {
+        void       * dst;
+        const void * src;
+        size_t       size;
+    } pending_gets[64];
+    int n_pending_gets;
 };
 
 ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
@@ -293,6 +301,14 @@ void ggml_metal_synchronize(ggml_metal_t ctx) {
         ctx->cmd_buf_last = nil;
     }
 
+    // flush UMA zero-blit deferred get_tensor_async copies before releasing buf_refs
+    for (int i = 0; i < ctx->n_pending_gets; ++i) {
+        if (ctx->pending_gets[i].size > 0) {
+            memcpy(ctx->pending_gets[i].dst, ctx->pending_gets[i].src, ctx->pending_gets[i].size);
+        }
+    }
+    ctx->n_pending_gets = 0;
+
     // check status of all command buffers
     {
         const int n_cb = ctx->n_cb;
@@ -364,6 +380,27 @@ static struct ggml_metal_buffer_id ggml_metal_get_buffer_id(const struct ggml_te
 }
 
 void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    if (ctx->n_pending_gets > 0) {
+        ggml_metal_synchronize(ctx);
+    }
+
+    struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
+    if (bid_dst.metal == nil) {
+        GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
+    }
+
+    // Apple Silicon UMA fast path: if this context has no in-flight GPU work and the destination
+    // is CPU-visible Shared memory, write directly via memcpy (0 MTLBuffer allocs, 0 blit CBs!).
+    id<MTLBuffer> mtl_dst = (__bridge id<MTLBuffer>) bid_dst.metal;
+    if ([mtl_dst storageMode] == MTLResourceStorageModeShared &&
+        [mtl_dst contents] != NULL &&
+        (ctx->cmd_buf_last == nil || [ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted)) {
+        if (size > 0) {
+            memcpy((uint8_t *)[mtl_dst contents] + bid_dst.offs + offset, data, size);
+        }
+        return;
+    }
+
     @autoreleasepool {
         // wrap the source data into a Metal buffer
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
@@ -372,11 +409,6 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
                                                    options:MTLResourceStorageModeShared];
 
         GGML_ASSERT(buf_src);
-
-        struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
-        if (bid_dst.metal == nil) {
-            GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
-        }
 
         bid_dst.offs += offset;
 
@@ -410,6 +442,32 @@ void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, 
 }
 
 void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
+    if (bid_src.metal == nil) {
+        GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
+    }
+
+    // Apple Silicon UMA fast path: skip newBufferWithBytesNoCopy + trailing blit CB completely!
+    // If GPU is already done, memcpy immediately; otherwise defer copy to ggml_metal_synchronize.
+    id<MTLBuffer> mtl_src = (__bridge id<MTLBuffer>) bid_src.metal;
+    if ([mtl_src storageMode] == MTLResourceStorageModeShared &&
+        [mtl_src contents] != NULL &&
+        ctx->n_pending_gets < 64) {
+        const void * src_ptr = (const uint8_t *)[mtl_src contents] + bid_src.offs + offset;
+        if (ctx->cmd_buf_last == nil || [ctx->cmd_buf_last status] == MTLCommandBufferStatusCompleted) {
+            if (size > 0) {
+                memcpy(data, src_ptr, size);
+            }
+            return;
+        }
+        [ctx->buf_refs addObject:mtl_src];
+        ctx->pending_gets[ctx->n_pending_gets].dst  = data;
+        ctx->pending_gets[ctx->n_pending_gets].src  = src_ptr;
+        ctx->pending_gets[ctx->n_pending_gets].size = size;
+        ctx->n_pending_gets++;
+        return;
+    }
+
     @autoreleasepool {
         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
@@ -418,11 +476,6 @@ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * te
                                                      deallocator:nil];
 
         GGML_ASSERT(buf_dst);
-
-        struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
-        if (bid_src.metal == nil) {
-            GGML_ABORT("%s: failed to find buffer for tensor '%s'\n", __func__, tensor->name);
-        }
 
         bid_src.offs += offset;
 
@@ -521,11 +574,17 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         return GGML_STATUS_SUCCESS;
     }
 
-    // number of nodes encoded by the main thread (empirically determined)
-    const int n_main = MAX(64, 0.1*gf->n_nodes);
+    if (ctx->n_pending_gets > 0) {
+        ggml_metal_synchronize(ctx);
+    }
 
-    // number of threads in addition to the main thread
-    const int n_cb = ctx->n_cb;
+    // Small/chunked graphs (DFlash2 INJECT=59, DRAFTER=271, and QSA 1M/2M per-layer chunks=~672 nodes)
+    // encode in <0.25ms on 1 thread: skip GCD dispatch_apply and extra MTLCommandBuffer transitions!
+    // Large full graphs (0K Target=6,889 nodes) commit CB0 early (4% of nodes) for overlapped encoding.
+    const bool single_cb_fast = (ctx->n_cb == 0 || gf->n_nodes <= 800);
+    const int n_cb_active = single_cb_fast ? 0 : ctx->n_cb;
+    const int n_cb        = ctx->n_cb;
+    const int n_main      = single_cb_fast ? gf->n_nodes : MAX(64, (int) (0.04 * gf->n_nodes));
 
     // keep the memory wired and guard against concurrent keep-alive IOGPU submissions
     ggml_metal_device_rsets_keep_alive(ctx->dev);
@@ -548,18 +607,28 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
         // into and the encoders fuse the same nodes as with a single command buffer
         {
-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
-
-            int i = 0;
-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
-                while (i < target) {
-                    i += ggml_metal_fusion_max(gf, i);
+            if (n_cb_active == 0) {
+                ctx->cb_start[0] = gf->n_nodes;
+                for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+                    if (ctx->cmd_bufs[cb_idx].obj) {
+                        [ctx->cmd_bufs[cb_idx].obj release];
+                        ctx->cmd_bufs[cb_idx].obj = nil;
+                    }
                 }
-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+            } else {
+                const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+                const int n_per_cb = (n_rest + n_cb_active - 1) / n_cb_active;
+
+                int i = 0;
+                for (int cb_idx = 0; cb_idx < n_cb_active; ++cb_idx) {
+                    const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+                    while (i < target) {
+                        i += ggml_metal_fusion_max(gf, i);
+                    }
+                    ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+                }
+                ctx->cb_start[n_cb_active] = gf->n_nodes;
             }
-            ctx->cb_start[n_cb] = gf->n_nodes;
         }
 
         if (ctx->capture_compute >= 0) {
@@ -680,7 +749,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     i0++;
                 }
 
-                if (n_batch == 32 || i0 >= gf->n_nodes) {
+                if (n_batch == 32) {
                     [batch_cbs[n_batch - 1] waitUntilCompleted];
                     for (int b = 0; b < n_batch; ++b) {
                         double dt_us = ([batch_cbs[b] GPUEndTime] - [batch_cbs[b] GPUStartTime]) * 1e6;
@@ -706,6 +775,32 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     }
                     n_batch = 0;
                 }
+            }
+            if (n_batch > 0) {
+                [batch_cbs[n_batch - 1] waitUntilCompleted];
+                for (int b = 0; b < n_batch; ++b) {
+                    double dt_us = ([batch_cbs[b] GPUEndTime] - [batch_cbs[b] GPUStartTime]) * 1e6;
+                    if (dt_us > 0.0 && dt_us < 1e7) {
+                        total_gpu_us += dt_us;
+                        int found = -1;
+                        for (int k = 0; k < n_buckets; ++k) {
+                            if (strcmp(buckets[k].key, batch_keys[b]) == 0) { found = k; break; }
+                        }
+                        if (found < 0 && n_buckets < 2048) {
+                            found = n_buckets++;
+                            strncpy(buckets[found].key, batch_keys[b], 127);
+                            buckets[found].key[127] = 0;
+                            buckets[found].count = 0;
+                            buckets[found].us = 0.0;
+                        }
+                        if (found >= 0) {
+                            buckets[found].count++;
+                            buckets[found].us += dt_us;
+                        }
+                    }
+                    [batch_cbs[b] release];
+                }
+                n_batch = 0;
             }
 
             // Sort buckets descending by total us
@@ -793,28 +888,30 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         ctx->cmd_buf_last = ctx->cmd_bufs[n_cb].obj;
 
         // prepare the rest of the command buffers asynchronously (optional)
-        // cmd_buf[0.. n_cb)
-        for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
-            id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
-            [cmd_buf retain];
+        // cmd_buf[0.. n_cb_active)
+        if (n_cb_active > 0) {
+            for (int cb_idx = 0; cb_idx < n_cb_active; ++cb_idx) {
+                id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                [cmd_buf retain];
 
-            if (ctx->cmd_bufs[cb_idx].obj) {
-                [ctx->cmd_bufs[cb_idx].obj release];
+                if (ctx->cmd_bufs[cb_idx].obj) {
+                    [ctx->cmd_bufs[cb_idx].obj release];
+                }
+                ctx->cmd_bufs[cb_idx].obj = cmd_buf;
+
+                // always enqueue the first two command buffers
+                // enqueue all of the command buffers if we don't need to abort
+                if (cb_idx < 2 || ctx->abort_callback == NULL) {
+                    [cmd_buf enqueue];
+
+                    // update the pointer to the last queued command buffer
+                    // this is needed to implement synchronize()
+                    ctx->cmd_buf_last = cmd_buf;
+                }
             }
-            ctx->cmd_bufs[cb_idx].obj = cmd_buf;
 
-            // always enqueue the first two command buffers
-            // enqueue all of the command buffers if we don't need to abort
-            if (cb_idx < 2 || ctx->abort_callback == NULL) {
-                [cmd_buf enqueue];
-
-                // update the pointer to the last queued command buffer
-                // this is needed to implement synchronize()
-                ctx->cmd_buf_last = cmd_buf;
-            }
+            dispatch_apply(n_cb_active, ctx->d_queue, ctx->encode_async);
         }
-
-        dispatch_apply(n_cb, ctx->d_queue, ctx->encode_async);
 
         // for debugging: block until graph is computed
         //[ctx->cmd_buf_last waitUntilCompleted];
@@ -918,6 +1015,11 @@ void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
 }
 
 void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
+    // All contexts on the same ggml_metal_device share one strictly-FIFO MTLCommandQueue:
+    // device-side ordering is already guaranteed without allocating & committing an empty CB!
+    if (ggml_metal_event_same_device(ev, ctx->dev)) {
+        return;
+    }
     @autoreleasepool {
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
         id<MTLCommandBuffer> cmd_buf = [queue commandBuffer];

@@ -480,3 +480,96 @@ kernel void kernel_ssm_scan_ssd_mma_f32(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
+
+// Fused CONT(transpose) + SSM_CONV(nc=4) + SILU: reads channel-major [channels, n_cols, n_seqs]
+// directly with coalesced float4 loads across channels, eliminating CONT transpose dispatches & buffers!
+kernel void kernel_ssm_conv_transposed_silu_f32(
+        constant ggml_metal_kargs_ssm_conv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3 tgpig[[threadgroup_position_in_grid]],
+        uint3 tpitg[[thread_position_in_threadgroup]],
+        uint3   ntg[[threads_per_threadgroup]]) {
+    const int64_t ir4 = ((int64_t) tgpig.x * ntg.x + tpitg.x) * 4;
+    if (ir4 >= args.ne01) {
+        return;
+    }
+    const int64_t i2 = tgpig.y; // token index [0 .. ne1-1]
+    const int64_t i3 = tgpig.z; // seq index   [0 .. ne2-1]
+
+    device const char * s_base = src0 + i3 * args.nb02 + ir4 * sizeof(float);
+    const float4 x0 = *(device const float4 *) (s_base + (i2 + 0) * args.nb00);
+    const float4 x1 = *(device const float4 *) (s_base + (i2 + 1) * args.nb00);
+    const float4 x2 = *(device const float4 *) (s_base + (i2 + 2) * args.nb00);
+    const float4 x3 = *(device const float4 *) (s_base + (i2 + 3) * args.nb00);
+
+    // c is [4, channels] contiguous F32: row (ir4 + k) holds 4 tap weights for channel (ir4 + k)
+    const float4 c0 = *(device const float4 *) (src1 + (ir4 + 0) * args.nb11);
+    const float4 c1 = *(device const float4 *) (src1 + (ir4 + 1) * args.nb11);
+    const float4 c2 = *(device const float4 *) (src1 + (ir4 + 2) * args.nb11);
+    const float4 c3 = *(device const float4 *) (src1 + (ir4 + 3) * args.nb11);
+
+    const float4 w0 = float4(c0.x, c1.x, c2.x, c3.x);
+    const float4 w1 = float4(c0.y, c1.y, c2.y, c3.y);
+    const float4 w2 = float4(c0.z, c1.z, c2.z, c3.z);
+    const float4 w3 = float4(c0.w, c1.w, c2.w, c3.w);
+
+    const float4 sum = fma(x3, w3, fma(x2, w2, fma(x1, w1, x0 * w0)));
+    const float4 out = sum / (float4(1.0f) + exp(-sum));
+
+    *(device float4 *) (dst + i3 * args.nb2 + i2 * args.nb1 + ir4 * sizeof(float)) = out;
+}
+
+// 7-op fused CONT(transpose) + SSM_CONV(nc=4) + SiLU + Q/K head-128 L2_NORM (30x GDN layers!):
+// 1 SIMDgroup (32 threads x float4 = 128 channels = 1 exact GDN head) normalizes Q/K in 1 simd_sum
+// (zero barriers, zero smem) and writes dst_q / dst_k directly without writing/reading conv_output_silu[0..4095]!
+kernel void kernel_ssm_conv_transposed_silu_qk_l2_f32(
+        constant ggml_metal_kargs_ssm_conv_qk_l2 & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst_conv,
+        device       char * dst_q,
+        device       char * dst_k,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiisg [[thread_index_in_simdgroup]]) {
+    const int head = (int) tgpig.x;
+    const int64_t ir4 = ((int64_t) head * 32 + (int64_t) tiisg) * 4;
+    if (ir4 >= args.ne01) {
+        return;
+    }
+    const int64_t i2 = tgpig.y;
+    const int64_t i3 = tgpig.z;
+
+    device const char * s_base = src0 + i3 * args.nb02 + ir4 * sizeof(float);
+    const float4 x0 = *(device const float4 *) (s_base + (i2 + 0) * args.nb00);
+    const float4 x1 = *(device const float4 *) (s_base + (i2 + 1) * args.nb00);
+    const float4 x2 = *(device const float4 *) (s_base + (i2 + 2) * args.nb00);
+    const float4 x3 = *(device const float4 *) (s_base + (i2 + 3) * args.nb00);
+
+    const float4 c0 = *(device const float4 *) (src1 + (ir4 + 0) * args.nb11);
+    const float4 c1 = *(device const float4 *) (src1 + (ir4 + 1) * args.nb11);
+    const float4 c2 = *(device const float4 *) (src1 + (ir4 + 2) * args.nb11);
+    const float4 c3 = *(device const float4 *) (src1 + (ir4 + 3) * args.nb11);
+
+    const float4 w0 = float4(c0.x, c1.x, c2.x, c3.x);
+    const float4 w1 = float4(c0.y, c1.y, c2.y, c3.y);
+    const float4 w2 = float4(c0.z, c1.z, c2.z, c3.z);
+    const float4 w3 = float4(c0.w, c1.w, c2.w, c3.w);
+
+    const float4 sum = fma(x3, w3, fma(x2, w2, fma(x1, w1, x0 * w0)));
+    const float4 out = sum / (float4(1.0f) + exp(-sum));
+
+    if (head < args.n_q_heads) {
+        const float ss = simd_sum(dot(out, out));
+        const float sc = 1.0f / sqrt(ss / 128.0f + args.eps_q);
+        *(device float4 *) (dst_q + i3 * args.nb_q3 + i2 * args.nb_q2 + (int64_t) head * args.nb_q1 + (int64_t) tiisg * 16) = (out * sc) * args.scale_q;
+    } else if (head < args.n_q_heads + args.n_k_heads) {
+        const int kh = head - args.n_q_heads;
+        const float ss = simd_sum(dot(out, out));
+        const float sc = 1.0f / sqrt(ss / 128.0f + args.eps_k);
+        *(device float4 *) (dst_k + i3 * args.nb_k3 + i2 * args.nb_k2 + (int64_t) kh * args.nb_k1 + (int64_t) tiisg * 16) = (out * sc) * args.scale_k;
+    } else {
+        *(device float4 *) (dst_conv + i3 * args.nb2 + i2 * args.nb1 + ir4 * sizeof(float)) = out;
+    }
+}

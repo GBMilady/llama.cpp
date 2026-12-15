@@ -49,6 +49,14 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_HC_SCALE_SILU,   // SCALE (+ optional VIEW) + UNARY (silu) (HC low-rank split)
     GGML_METAL_FUSION_RMS_NORM_MUL_SIGMOID_MUL, // RMS_NORM + MUL(w) + UNARY(sigmoid, gate) + MUL (GDN norm_gated)
     GGML_METAL_FUSION_SIGMOID_MUL,     // UNARY (sigmoid) + MUL (QSA attn_pregate * sigmoid(gate))
+    GGML_METAL_FUSION_SILU_MUL,        // UNARY (silu) + MUL (GDN norm_gated * silu(z))
+    GGML_METAL_FUSION_MUL_MAT_ID_GATE_UP_SWIGLU, // MUL_MAT_ID(q4_K gate) + MUL_MAT_ID(q4_K up) + GLU(swiglu)
+    GGML_METAL_FUSION_CONT_SSM_CONV_SILU,        // CONT(transpose) + SSM_CONV(nc=4) + UNARY(silu)
+    GGML_METAL_FUSION_HC_POST_SIGMOID_RMS_NORM_MUL, // UNARY(sigmoid) + SCALE(2.0) + DSV4_HC_POST(nocomb) + RMS_NORM + MUL
+    GGML_METAL_FUSION_MUL_MAT_DSV4_HC_PRE_GATED,    // MUL_MAT(bf16/q8_0 w_up) + [RESHAPE] + DSV4_HC_PRE(gated)
+    GGML_METAL_FUSION_MUL_MAT_HC_SCALE_SILU,        // MUL_MAT(bf16/q8_0 w_down_inject) + SCALE + [VIEW] + UNARY(silu)
+    GGML_METAL_FUSION_CONT_SSM_CONV_SILU_QK_L2,     // CONT(transpose) + SSM_CONV(nc=4) + UNARY(silu) + q/k RMS_NORM+SCALE
+    GGML_METAL_FUSION_MUL_MAT_Q8_0_GATE_UP_SWIGLU, // MUL_MAT(q8_0/q4_K gate) + MUL_MAT(q8_0/q4_K up) + GLU(swiglu)
 } ggml_metal_fusion_id;
 
 struct ggml_metal_fusion; // defined in ggml-metal-fusion.cpp

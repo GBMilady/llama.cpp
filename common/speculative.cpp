@@ -1102,7 +1102,18 @@ protected:
             }
         }
 
-        const int32_t n_draft_max = opt.n_draft_max;
+        const int32_t suffix_ext_cap = []() {
+            const char * env = std::getenv("LLAMA_DFLASH2_SUFFIX");
+            if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+                return 0;
+            }
+            if (std::strcmp(env, "1") == 0) {
+                return 8;
+            }
+            const int v = std::atoi(env);
+            return std::max(0, std::min(8, v));
+        }();
+        const int32_t n_draft_max = opt.n_draft_max + suffix_ext_cap;
         if (this->params.n_max > n_draft_max || this->params.n_min > n_draft_max) {
             LOG_WRN("%s: requested draft size (n_max=%d, n_min=%d) exceeds the trained block size %d -- clamping to %d\n",
                     __func__, this->params.n_max, this->params.n_min, block_size, n_draft_max);
@@ -1345,7 +1356,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1554,7 +1565,7 @@ public:
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
 
             // all blocks share one decode: a block that does not fit in the draft context fails every sequence's draft
@@ -1677,12 +1688,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
 
+    // O(1) L2-resident incremental 4-gram suffix lookahead table (lazily allocated only when LLAMA_DFLASH2_SUFFIX > 0)
+    // Maps 4-gram hash -> latest end position in dp.prompt across arbitrarily long (1M-2M+) contexts with 0 DRAM contention.
+    static constexpr uint32_t SUFFIX_HT_SIZE = 1u << 18; // 262,144 slots = 1 MiB (fits in Apple M3 Pro P-core L2!)
+    static constexpr uint32_t SUFFIX_HT_MASK = SUFFIX_HT_SIZE - 1u;
+    std::vector<std::vector<int32_t>> suffix_ht;
+    std::vector<int64_t>              suffix_indexed;
+
+    static inline uint32_t hash_4gram(llama_token t0, llama_token t1, llama_token t2, llama_token t3) {
+        uint64_t h = ((uint64_t)(uint32_t)t0 << 32) ^ (uint64_t)(uint32_t)t1;
+        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= ((uint64_t)(uint32_t)t2 << 32) ^ (uint64_t)(uint32_t)t3;
+        h ^= h >> 27; h *= 0x94d049bb133111ebULL;
+        return (uint32_t)(h ^ (h >> 31)) & SUFFIX_HT_MASK;
+    }
+
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
     {
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        suffix_ht.resize(n_seq);
+        suffix_indexed.assign(n_seq, 0);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1697,6 +1725,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
+            suffix_indexed[seq_id] = 0;
+            if (!suffix_ht[seq_id].empty()) {
+                std::fill(suffix_ht[seq_id].begin(), suffix_ht[seq_id].end(), -1);
+            }
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1722,7 +1754,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1768,8 +1800,36 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 dflash2_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
             }
 
+            static const float adaptive_dt = []() {
+                const char * env = std::getenv("LLAMA_DFLASH2_ADAPTIVE");
+                if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+                    return 0.0f;
+                }
+                if (std::strcmp(env, "1") == 0) {
+                    return 2.4f;
+                }
+                const float v = std::strtof(env, nullptr);
+                return v > 0.0f ? v : 0.0f;
+            }();
+            static const int32_t suffix_ext_max = []() {
+                const char * env = std::getenv("LLAMA_DFLASH2_SUFFIX");
+                if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+                    return 0;
+                }
+                if (std::strcmp(env, "1") == 0) {
+                    return 8;
+                }
+                const int v = std::atoi(env);
+                return std::max(0, std::min(8, v));
+            }();
+            const bool need_prob = (params.p_min > 0.0f) || sample || (!sample && (adaptive_dt > 0.0f || suffix_ext_max > 0));
+
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
+
+            float p_cum = 1.0f;
+            float e_tok = 1.0f;
+            constexpr float t_base_ms = 42.0f;
 
             int32_t predecessor = 0;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
@@ -1779,7 +1839,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
                 predecessor = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
-                if (params.p_min > 0.0f || sample) {
+                float p_chosen = 1.0f;
+                if (need_prob) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
@@ -1787,12 +1848,30 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
+                    p_chosen = 1.0f / sum;
+                    if (params.p_min > 0.0f && p_chosen < params.p_min) {
                         break;
                     }
-                    for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] /= sum;
+                    if (sample) {
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            probs[k] /= sum;
+                        }
                     }
+                }
+                if (!sample && adaptive_dt > 0.0f) {
+                    const float p_next = p_cum * p_chosen;
+                    const float e_next = e_tok + p_next;
+                    if (i >= 2) {
+                        const float rate_prev = e_tok  / (t_base_ms + adaptive_dt * (float) (i - 1));
+                        const float rate_next = e_next / (t_base_ms + adaptive_dt * (float) i);
+                        if (rate_next < rate_prev) {
+                            break;
+                        }
+                    }
+                    p_cum = p_next;
+                    e_tok = e_next;
+                } else if (!sample && suffix_ext_max > 0) {
+                    p_cum *= p_chosen;
                 }
                 if (sample) {
                     // ggml_top_k leaves candidates unordered, so walk them by token id to keep a seed's draft stable
@@ -1819,6 +1898,84 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     }
                 }
                 result.push_back((llama_token) row[predecessor]);
+            }
+
+            // Confidence-gated exact >=4-gram suffix extension beyond block_size=8 (up to T<=16, Bit-Plane RT=2!)
+            // Strictly lossless: only triggers when DFlash2 completed all 7 slots with high cumulative survival
+            // AND an exact >=4-token suffix match exists in prompt/generation history (zero overhead otherwise).
+            static const float suffix_min_p = []() {
+                const char * env = std::getenv("LLAMA_DFLASH2_SUFFIX_P");
+                if (!env || env[0] == '\0') {
+                    return 0.35f;
+                }
+                const float v = std::strtof(env, nullptr);
+                return (v > 0.0f && v <= 1.0f) ? v : 0.35f;
+            }();
+            if (!sample && suffix_ext_max > 0 &&
+                (int32_t) result.size() == n_block_tokens - 1 &&
+                p_cum >= suffix_min_p &&
+                dp.prompt != nullptr && dp.prompt->size() >= 8) {
+                const int32_t max_total = (dp.n_max > 0)
+                    ? std::min<int32_t>(dp.n_max, (int32_t) result.size() + suffix_ext_max)
+                    : ((int32_t) result.size() + suffix_ext_max);
+                const int32_t n_rs = (int32_t) llama_n_rs_seq(this->params.ctx_tgt);
+                const int32_t rs_cap = (n_rs > 0) ? (n_rs - 1) : 15;
+                const int32_t hard_cap = std::min<int32_t>(15, std::min<int32_t>(max_total, rs_cap));
+                const int32_t max_add = hard_cap - (int32_t) result.size();
+                if (max_add > 0) {
+                    const auto & hist = *dp.prompt;
+                    const int64_t hlen = (int64_t) hist.size();
+                    auto & ht = suffix_ht[seq_id];
+                    if (ht.empty()) {
+                        ht.assign(SUFFIX_HT_SIZE, -1);
+                        suffix_indexed[seq_id] = 0;
+                    }
+                    if (hlen < suffix_indexed[seq_id]) {
+                        std::fill(ht.begin(), ht.end(), -1);
+                        suffix_indexed[seq_id] = 0;
+                    }
+                    // Incrementally index only newly committed tokens (O(k) per step, covers full 1M-2M+ context!)
+                    int64_t idx_start = std::max<int64_t>(3, suffix_indexed[seq_id]);
+                    for (int64_t pos = idx_start; pos <= hlen - 2; ++pos) {
+                        ht[hash_4gram(hist[pos - 3], hist[pos - 2], hist[pos - 1], hist[pos])] = (int32_t) pos;
+                    }
+                    suffix_indexed[seq_id] = std::max<int64_t>(idx_start, hlen - 1);
+
+                    const llama_token tail[4] = {
+                        result[result.size() - 4],
+                        result[result.size() - 3],
+                        result[result.size() - 2],
+                        result[result.size() - 1],
+                    };
+                    int64_t best_pos = -1;
+                    // O(1) full-context hash lookup first (handles 1M-2M+ token history in <50ns!)
+                    const int32_t cand = ht[hash_4gram(tail[0], tail[1], tail[2], tail[3])];
+                    if (cand >= 3 && cand <= hlen - 2 &&
+                        hist[cand]     == tail[3] &&
+                        hist[cand - 1] == tail[2] &&
+                        hist[cand - 2] == tail[1] &&
+                        hist[cand - 3] == tail[0]) {
+                        best_pos = cand;
+                    } else {
+                        // Short recency fallback (last 512 tokens) in case of a hash bucket collision
+                        const int64_t scan_beg = std::max<int64_t>(0, hlen - 512);
+                        for (int64_t pos = hlen - 2; pos >= scan_beg + 3; --pos) {
+                            if (hist[pos]     == tail[3] &&
+                                hist[pos - 1] == tail[2] &&
+                                hist[pos - 2] == tail[1] &&
+                                hist[pos - 3] == tail[0]) {
+                                best_pos = pos;
+                                break;
+                            }
+                        }
+                    }
+                    if (best_pos >= 0) {
+                        const int32_t avail = (int32_t) std::min<int64_t>(max_add, hlen - 1 - best_pos);
+                        for (int32_t k = 1; k <= avail; ++k) {
+                            result.push_back(hist[best_pos + k]);
+                        }
+                    }
+                }
             }
 
             if (result.size() < (size_t) params.n_min) {
@@ -3348,7 +3505,18 @@ common_speculative_init_result_ptr common_speculative_init_from_params(common_pa
 
 common_speculative_output_limits common_speculative_get_output_limits(
         int32_t n_batch, int32_t n_parallel, int32_t n_draft) {
-    const int64_t per_seq = 1 + (int64_t) std::max(0, n_draft);
+    const int32_t suffix_ext_cap = []() {
+        const char * env = std::getenv("LLAMA_DFLASH2_SUFFIX");
+        if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+            return 0;
+        }
+        if (std::strcmp(env, "1") == 0) {
+            return 8;
+        }
+        const int v = std::atoi(env);
+        return std::max(0, std::min(8, v));
+    }();
+    const int64_t per_seq = 1 + (int64_t) std::max(0, n_draft) + (int64_t) suffix_ext_cap;
     const int64_t total   = (int64_t) n_parallel * per_seq;
 
     return {

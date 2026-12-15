@@ -1603,7 +1603,7 @@ bool ggml_metal_device_bp_q8_0_acquire(
     if (c->key_metal != src0.metal || c->key_offs != src0.offs || c->V != V || c->K != K || c->hi4 == nil) {
         ggml_metal_bp_q8_0_cache_release_buffers(c);
 
-        const size_t max_t  = 8;
+        const size_t max_t  = 16;
         const size_t nblk   = K >> 5;
         const size_t ngrp   = K >> 8;
         const MTLResourceOptions opts = MTLResourceStorageModePrivate;
@@ -1617,7 +1617,7 @@ bool ggml_metal_device_bp_q8_0_acquire(
         const size_t sz_best_bits = max_t * sizeof(uint32_t);
         const size_t sz_thresh    = max_t * sizeof(float);
         const size_t sz_n_surv    = max_t * sizeof(uint32_t);
-        const size_t sz_surv_ids  = max_t * (size_t) V * sizeof(uint32_t);
+        const size_t sz_surv_ids  = (size_t) V * sizeof(uint32_t) * 2;
 
         c->hi4       = [dev->mtl_device newBufferWithLength:sz_hi4       options:opts];
         c->d         = [dev->mtl_device newBufferWithLength:sz_d         options:opts];
@@ -1645,7 +1645,7 @@ bool ggml_metal_device_bp_q8_0_acquire(
         needs_repack = true;
 
         const double total_mib = (double)(sz_hi4 + sz_d + sz_rho + sz_hi_bounds + sz_surv_ids) / (1024.0 * 1024.0);
-        GGML_LOG_INFO("%s: exact bit-plane Q8_0 LM head active (V=%u, K=%u, sidecar+scratch=%.1f MiB)\n",
+        GGML_LOG_INFO("%s: exact bit-plane V2 Q8_0 LM head active (V=%u, K=%u, sidecar+scratch=%.1f MiB)\n",
                       __func__, V, K, total_mib);
     }
 
@@ -1740,6 +1740,7 @@ static void ggml_metal_device_rsets_buf_rm(ggml_metal_device_t dev, id<MTLBuffer
 
 struct ggml_metal_event {
     void * obj; // id<MTLSharedEvent>
+    ggml_metal_device_t dev;
 
     atomic_int value;
 };
@@ -1760,12 +1761,17 @@ void ggml_metal_event_encode_wait(ggml_metal_event_t ev, ggml_metal_cmd_buf_t cm
     [cmd_buf encodeWaitForEvent:event value:atomic_load_explicit(&ev->value, memory_order_relaxed)];
 }
 
+bool ggml_metal_event_same_device(ggml_metal_event_t ev, ggml_metal_device_t dev) {
+    return ev != NULL && ev->dev == dev;
+}
+
 ggml_metal_event_t ggml_metal_device_event_init(ggml_metal_device_t dev) {
     id<MTLSharedEvent> event = [dev->mtl_device newSharedEvent];
 
     ggml_metal_event_t ev = calloc(1, sizeof(struct ggml_metal_event));
 
     ev->obj = (__bridge void *)event;
+    ev->dev = dev;
     ev->value = 0;
 
     return ev;
@@ -1784,7 +1790,33 @@ void ggml_metal_device_event_free(ggml_metal_device_t dev, ggml_metal_event_t ev
 
 void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_event_t ev) {
     id<MTLSharedEvent> event = ev->obj;
-    const bool res = [event waitUntilSignaledValue:atomic_load_explicit(&ev->value, memory_order_relaxed) timeoutMS:60000];
+    const uint64_t target = (uint64_t) atomic_load_explicit(&ev->value, memory_order_relaxed);
+    if (event.signaledValue >= target) {
+        return;
+    }
+
+    static uint64_t ev_spin_ns = (uint64_t) -1;
+    if (ev_spin_ns == (uint64_t) -1) {
+        const char * val = getenv("GGML_METAL_SPIN_MS");
+        const int spin_ms = val ? atoi(val) : 20;
+        ev_spin_ns = spin_ms > 0 ? (uint64_t) spin_ms * 1000000ULL : 0ULL;
+    }
+    if (ev_spin_ns > 0) {
+        const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        while (event.signaledValue < target) {
+            if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0 >= ev_spin_ns) {
+                break;
+            }
+#if defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        }
+        if (event.signaledValue >= target) {
+            return;
+        }
+    }
+
+    const bool res = [event waitUntilSignaledValue:target timeoutMS:60000];
     if (!res) {
         GGML_ABORT("%s: failed to wait for event\n", __func__);
     }

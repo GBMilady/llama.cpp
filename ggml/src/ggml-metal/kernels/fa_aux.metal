@@ -721,3 +721,387 @@ template [[host_name("kernel_lightning_indexer_vec_q5_0")]]    kernel kernel_lig
 template [[host_name("kernel_lightning_indexer_vec_q5_1")]]    kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<block_q5_1,    8, dequantize_q5_1_t4<float4>>;
 template [[host_name("kernel_lightning_indexer_vec_q8_0")]]    kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<block_q8_0,    8, dequantize_q8_0_t4<float4>>;
 template [[host_name("kernel_lightning_indexer_vec_f8_e4m3")]] kernel kernel_lightning_indexer_vec_t kernel_lightning_indexer_vec<block_f8_e4m3, 8, dequantize_f8_e4m3_t4<float4>>;
+
+// Direct-register Apple9 FP16xFP16->FP32 simdgroup_matrix (K x Q^T) Q8_0 Lightning Indexer (DK=128, NH=4):
+// - Full 2x Apple9 FP16 MMA rate (simdgroup_half8x8 x simdgroup_half8x8 -> simdgroup_float8x8)
+// - Unpacks block_q8_0 straight into simdgroup_half8x8 via exact 1024+u8 bit-trick
+// - Stages Q ONCE in threadgroup half2 (<= 8 KB), zero barriers inside K_CHUNKS loop!
+// - Parallel mp[RT] accumulators hide 4-cycle MMA latency completely!
+// - Reduces all 4 ReLU-weighted heads in registers via ONE simd_shuffle_xor(s, 1)!
+inline short li_mma_lane_fm(ushort l) { return ((l >> 2) & 4) + ((l >> 1) & 3); }
+inline short li_mma_lane_fn(ushort l) { return ((l >> 2) & 2) * 2 + (l & 1) * 2; }
+
+inline half2 li_q8_frag(ushort4 q_prep, short s) {
+    constexpr ushort mma_f16_1024_bits = 0x6400;
+    constexpr half   q_bias            = 1024.0h + 128.0h;
+    const ushort2 w  = (s < 2) ? q_prep.xy : q_prep.zw;
+    const ushort2 qq = ((s & 1) == 0) ? w : (w >> 8);
+    return as_type<half2>((qq & 0x00FFu) | mma_f16_1024_bits) - q_bias;
+}
+
+template<short RT, short K_CHUNKS>
+kernel void kernel_lightning_indexer_mma_q8_0(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG    = 4;
+    constexpr short NK     = NSG * 8; // 32 keys/chunk
+    constexpr short US_BLK = 17;      // sizeof(block_q8_0)/2
+
+    if (args.n_kv <= 0 || args.n_batch <= 0) {
+        return;
+    }
+
+    const int i_stream  = (int) tgpig.z;
+    const int i_batch_0 = (int) tgpig.y * (2 * RT);
+    const int i_kv_tg   = (int) tgpig.x * (NK * K_CHUNKS);
+
+    const int64_t q_stream_off = (int64_t) i_stream * args.nbq3;
+    const int64_t k_stream_off = (int64_t) i_stream * args.nbk3;
+    const int64_t w_stream_off = (int64_t) i_stream * args.nbw3;
+    const int64_t m_stream_off = (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
+    const int64_t d_stream_off = (int64_t) i_stream * args.nb3;
+
+    // Stage Q[2*RT*4][64] as half2 ONCE for all K_CHUNKS (<= 8 KB!)
+    threadgroup half2 sq[2 * RT * 4][64];
+    constexpr ushort total_q4 = 2 * RT * 4 * 32;
+    for (ushort i = tiitg; i < total_q4; i += NSG * 32) {
+        const ushort row = i >> 5;
+        const ushort c4  = i & 31;
+        const int ib = min(i_batch_0 + (int) (row >> 2), args.n_batch - 1);
+        const int h  = (int) (row & 3);
+        const float4 qv = ((device const float4 *) (q + (int64_t) ib * args.nbq2 + (int64_t) h * args.nbq1 + q_stream_off))[c4];
+        sq[row][2 * c4 + 0] = half2(qv.x, qv.y);
+        sq[row][2 * c4 + 1] = half2(qv.z, qv.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const short fm          = li_mma_lane_fm(tiisg);
+    const short fn          = li_mma_lane_fn(tiisg);
+    const short tok_in_tile = fn >> 2;  // 0 or 1
+    const short h0          = fn & 2;   // 0 or 2
+    const short h1          = h0 + 1;   // 1 or 3
+    const short a_off       = 1 + 2 * fn;
+    const short b_off2      = (8 * (fm >> 1) + 2 * (fm & 1)) >> 1; // in half2s!
+
+    int   ib_real[RT];
+    float w0[RT];
+    float w1[RT];
+    int   mb_p0[RT];
+    int   mb_p1[RT];
+
+    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+        ib_real[rt] = i_batch_0 + 2 * rt + tok_in_tile;
+        const int ib = min(ib_real[rt], args.n_batch - 1);
+
+        device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
+        w0[rt] = pw[h0];
+        w1[rt] = pw[h1];
+
+        if (args.mask_compact) {
+            device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
+            mb_p0[rt] = mb[0];
+            mb_p1[rt] = mb[1];
+        } else {
+            mb_p0[rt] = 0;
+            mb_p1[rt] = args.n_kv;
+        }
+    }
+
+    for (short c = 0; c < K_CHUNKS; ++c) {
+        const int ik0 = i_kv_tg + (c * NSG + (int) sgitg) * 8;
+        if (ik0 >= args.n_kv) {
+            break;
+        }
+
+        const int ik_real    = ik0 + (int) fm;
+        const int ik_clamped = min(ik_real, args.n_kv - 1);
+        device const ushort * k_u16 = (device const ushort *) (k + (int64_t) ik_clamped * args.nbk2 + k_stream_off) + a_off;
+
+        float acc[RT][2] = {};
+
+        // Software-pipeline block ib+1 load behind block ib MMA!
+        // Coalesced 64-bit packed_ushort4 load (block_q8_0 is 2B-aligned; avoids 4 scalar u16 loads).
+        ushort4 q_cur = ushort4(*(device const packed_ushort4 *) k_u16);
+        float   d_cur = (float) as_type<half>(*(k_u16 - a_off));
+
+        FOR_UNROLL (short ib = 0; ib < 4; ++ib) {
+            const ushort4 q_prep = q_cur ^ ushort4(0x8080u);
+            const float   d_k    = d_cur;
+
+            if (ib + 1 < 4) {
+                device const ushort * qs_n = k_u16 + (ib + 1) * US_BLK;
+                q_cur = ushort4(*(device const packed_ushort4 *) qs_n);
+                d_cur = (float) as_type<half>(*(qs_n - a_off));
+            }
+
+            const short q_idx0 = ib * 16 + b_off2;
+            const short q_idx1 = q_idx0 + 2;
+
+            simdgroup_float8x8 mp[RT];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            // Read sq[][] directly on demand inside s (saves 4*RT half2 = 32 half regs at RT=4!)
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                const half2 h = li_q8_frag(q_prep, s);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+                const short q_idx = (s >= 2) ? q_idx1 : q_idx0;
+
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
+                    const half2 v0 = sq[r0][q_idx];
+                    const half2 v1 = sq[r0 + 1][q_idx];
+                    simdgroup_half8x8 mb;
+                    mb.thread_elements()[0] = ((s & 1) != 0) ? v0.y : v0.x;
+                    mb.thread_elements()[1] = ((s & 1) != 0) ? v1.y : v1.x;
+                    simdgroup_multiply_accumulate(mp[rt], ma, mb, mp[rt]);
+                }
+            }
+
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                acc[rt][0] = fma(d_k, mp[rt].thread_elements()[0], acc[rt][0]);
+                acc[rt][1] = fma(d_k, mp[rt].thread_elements()[1], acc[rt][1]);
+            }
+        }
+
+        // Reduce 4 heads per token in ONE shuffle (flips bit 0: pairs h={0,1} with h={2,3})
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            float score = max(acc[rt][0], 0.0f) * w0[rt] + max(acc[rt][1], 0.0f) * w1[rt];
+            score += simd_shuffle_xor(score, 1);
+
+            if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_real[rt] < args.n_batch) {
+                device float * pd = (device float *) (dst + (int64_t) ib_real[rt] * args.nb1 + d_stream_off);
+                if (args.mask_compact) {
+                    pd[ik_real] = (ik_real >= mb_p0[rt] && ik_real < mb_p1[rt]) ? score : -INFINITY;
+                } else {
+                    device const half * pm = (device const half *) (m + (int64_t) ib_real[rt] * args.nbm1 + m_stream_off);
+                    pd[ik_real] = score + (float) pm[ik_real];
+                }
+            }
+        }
+    }
+}
+
+// Prefill Apple9 FP16xFP16->FP32 simdgroup_matrix Q8_0 Lightning Indexer (DK=128, NH=4, NB > 8):
+// Keeps only 8.7 KB TG memory (<16 KB -> 3 TGs/core!) by holding 32 Q8_0 K vectors in 12 regs/lane
+// across 64 query tokens (8 steps x 8 tokens/step = 8x less DRAM K traffic!) + causal early-exit!
+kernel void kernel_lightning_indexer_mma_prefill_q8_0(
+        constant ggml_metal_kargs_lightning_indexer & args,
+        device const char * q,
+        device const char * k,
+        device const char * w,
+        device const char * m,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG    = 4;
+    constexpr short NK     = NSG * 8; // 32 keys/TG
+    constexpr short RT     = 4;       // 8 tokens/step
+    constexpr short STEPS  = 8;       // 64 tokens/TG
+    constexpr short NB_TG  = RT * 2 * STEPS;
+    constexpr short US_BLK = 17;
+
+    if (args.n_kv <= 0 || args.n_batch <= 0) {
+        return;
+    }
+
+    const int i_stream  = (int) tgpig.z;
+    const int i_kv_0    = (int) tgpig.x * NK;
+    const int i_batch_0 = (int) tgpig.y * NB_TG;
+
+    const int64_t q_stream_off = (int64_t) i_stream * args.nbq3;
+    const int64_t k_stream_off = (int64_t) i_stream * args.nbk3;
+    const int64_t w_stream_off = (int64_t) i_stream * args.nbw3;
+    const int64_t m_stream_off = (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
+    const int64_t d_stream_off = (int64_t) i_stream * args.nb3;
+
+    threadgroup int2 all_bounds[NB_TG];
+    threadgroup uint sg_vis[2];
+
+    if (args.mask_compact) {
+        bool vis = false;
+        if (tiitg < NB_TG) {
+            const int ib = i_batch_0 + (int) tiitg;
+            if (ib < args.n_batch) {
+                device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
+                const int2 bnd = int2(mb[0], mb[1]);
+                all_bounds[tiitg] = bnd;
+                vis = (i_kv_0 < bnd.y && i_kv_0 + NK > bnd.x);
+            } else {
+                all_bounds[tiitg] = int2(0, 0);
+            }
+            const bool any_sg = simd_any(vis);
+            if (tiisg == 0) {
+                sg_vis[sgitg] = any_sg ? 1u : 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if ((sg_vis[0] | sg_vis[1]) == 0u) {
+            const int n_tok_rem = min((int) NB_TG, args.n_batch - i_batch_0);
+            for (int idx = (int) tiitg; idx < n_tok_rem * NK; idx += NSG * 32) {
+                const int tok = idx / NK;
+                const int kvl = idx % NK;
+                const int ik  = i_kv_0 + kvl;
+                if (ik < args.n_kv) {
+                    device float * pd = (device float *) (dst + (int64_t) (i_batch_0 + tok) * args.nb1 + d_stream_off);
+                    pd[ik] = -INFINITY;
+                }
+            }
+            return;
+        }
+    }
+
+    const short fm          = li_mma_lane_fm(tiisg);
+    const short fn          = li_mma_lane_fn(tiisg);
+    const short tok_in_tile = fn >> 2;
+    const short h0          = fn & 2;
+    const short h1          = h0 + 1;
+    const short a_off       = 1 + 2 * fn;
+    const short b_off2      = (8 * (fm >> 1) + 2 * (fm & 1)) >> 1;
+
+    const int ik_real    = i_kv_0 + (int) sgitg * 8 + (int) fm;
+    const int ik_clamped = min(ik_real, args.n_kv - 1);
+    device const ushort * k_u16 = (device const ushort *) (k + (int64_t) ik_clamped * args.nbk2 + k_stream_off) + a_off;
+
+    // Load & prep ALL 4 block_q8_0 blocks ONCE into 12 regs/lane across all 64 query tokens!
+    ushort4 kq[4];
+    float   kd[4];
+    FOR_UNROLL (short ib = 0; ib < 4; ++ib) {
+        device const ushort * qs = k_u16 + ib * US_BLK;
+        kq[ib] = ushort4(qs[0], qs[1], qs[2], qs[3]) ^ ushort4(0x8080u);
+        kd[ib] = (float) as_type<half>(*(qs - a_off));
+    }
+
+    threadgroup half2 sq[32][64]; // 8,192 B (total TG smem = 8.7 KB -> 3 TGs/core!)
+
+    for (short step = 0; step < STEPS; ++step) {
+        const int step_tok_off = step * (2 * RT);
+        const int step_batch_0 = i_batch_0 + step_tok_off;
+        if (step_batch_0 >= args.n_batch) {
+            break;
+        }
+
+        if (args.mask_compact) {
+            bool any_step = false;
+            FOR_UNROLL (short t = 0; t < 2 * RT; ++t) {
+                const int2 bnd = all_bounds[step_tok_off + t];
+                if (i_kv_0 < bnd.y && i_kv_0 + NK > bnd.x) {
+                    any_step = true;
+                }
+            }
+            if (!any_step) {
+                if ((tiisg & 1) == 0 && ik_real < args.n_kv) {
+                    FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                        const int ib_r = step_batch_0 + 2 * rt + tok_in_tile;
+                        if (ib_r < args.n_batch) {
+                            device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
+                            pd[ik_real] = -INFINITY;
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Stage 8 tokens' Q as half2 (8 float4 loads/thread across 128 threads)
+        for (ushort i = tiitg; i < 32 * 32; i += NSG * 32) {
+            const ushort row = i >> 5;
+            const ushort c4  = i & 31;
+            const int ib = min(step_batch_0 + (int) (row >> 2), args.n_batch - 1);
+            const int h  = (int) (row & 3);
+            const float4 qv = ((device const float4 *) (q + (int64_t) ib * args.nbq2 + (int64_t) h * args.nbq1 + q_stream_off))[c4];
+            sq[row][2 * c4 + 0] = half2(qv.x, qv.y);
+            sq[row][2 * c4 + 1] = half2(qv.z, qv.w);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float acc[RT][2] = {};
+
+        FOR_UNROLL (short ib = 0; ib < 4; ++ib) {
+            const short q_idx0 = ib * 16 + b_off2;
+            const short q_idx1 = q_idx0 + 2;
+
+            half2 b0[RT][2];
+            half2 b1[RT][2];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
+                const short r1 = r0 + 1;
+                b0[rt][0] = sq[r0][q_idx0];
+                b1[rt][0] = sq[r0][q_idx1];
+                b0[rt][1] = sq[r1][q_idx0];
+                b1[rt][1] = sq[r1][q_idx1];
+            }
+
+            simdgroup_float8x8 mp[RT];
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                const half2 h = li_q8_frag(kq[ib], s);
+                simdgroup_half8x8 ma;
+                ma.thread_elements()[0] = h.x;
+                ma.thread_elements()[1] = h.y;
+
+                FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                    const half2 v0 = (s >= 2) ? b1[rt][0] : b0[rt][0];
+                    const half2 v1 = (s >= 2) ? b1[rt][1] : b0[rt][1];
+                    simdgroup_half8x8 mb;
+                    mb.thread_elements()[0] = ((s & 1) != 0) ? v0.y : v0.x;
+                    mb.thread_elements()[1] = ((s & 1) != 0) ? v1.y : v1.x;
+                    simdgroup_multiply_accumulate(mp[rt], ma, mb, mp[rt]);
+                }
+            }
+
+            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+                acc[rt][0] = fma(kd[ib], mp[rt].thread_elements()[0], acc[rt][0]);
+                acc[rt][1] = fma(kd[ib], mp[rt].thread_elements()[1], acc[rt][1]);
+            }
+        }
+
+        FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
+            const int ib_r  = step_batch_0 + 2 * rt + tok_in_tile;
+            const int ib_cl = min(ib_r, args.n_batch - 1);
+            device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
+
+            float score = max(acc[rt][0], 0.0f) * pw[h0] + max(acc[rt][1], 0.0f) * pw[h1];
+            score += simd_shuffle_xor(score, 1);
+
+            if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
+                device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
+                if (args.mask_compact) {
+                    const int2 bnd = all_bounds[step_tok_off + 2 * rt + tok_in_tile];
+                    pd[ik_real] = (ik_real >= bnd.x && ik_real < bnd.y) ? score : -INFINITY;
+                } else {
+                    device const half * pm = (device const half *) (m + (int64_t) ib_r * args.nbm1 + m_stream_off);
+                    pd[ik_real] = score + (float) pm[ik_real];
+                }
+            }
+        }
+
+        if (step + 1 < STEPS) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+}
+
+typedef decltype(kernel_lightning_indexer_mma_q8_0<1, 4>) kernel_lightning_indexer_mma_q8_0_t;
+
+template [[host_name("kernel_lightning_indexer_mma_q8_0_rt1_kc4")]] kernel kernel_lightning_indexer_mma_q8_0_t kernel_lightning_indexer_mma_q8_0<1, 4>;
+template [[host_name("kernel_lightning_indexer_mma_q8_0_rt2_kc4")]] kernel kernel_lightning_indexer_mma_q8_0_t kernel_lightning_indexer_mma_q8_0<2, 4>;
+template [[host_name("kernel_lightning_indexer_mma_q8_0_rt3_kc4")]] kernel kernel_lightning_indexer_mma_q8_0_t kernel_lightning_indexer_mma_q8_0<3, 4>;
+template [[host_name("kernel_lightning_indexer_mma_q8_0_rt4_kc4")]] kernel kernel_lightning_indexer_mma_q8_0_t kernel_lightning_indexer_mma_q8_0<4, 4>;

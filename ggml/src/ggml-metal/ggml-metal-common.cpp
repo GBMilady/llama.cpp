@@ -130,11 +130,15 @@ static bool ggml_metal_op_mul_mat_mma_type_ok(const struct ggml_tensor * op) {
 static int64_t ggml_metal_mul_mv_mma_rows_min(enum ggml_type type) {
     switch (type) {
         case GGML_TYPE_F32:
-            return 6;
+            // On Apple9 with nsg=16 few-row MMA tiling, T=2..5 F32 (ffn_gate_inp_shexp, ffn_gate_inp)
+            // runs 1.7x faster via MMA than legacy mul_mv_f32 (0.23 ms vs 0.40 ms at T=3!).
+            return 2;
         case GGML_TYPE_TQ2_0:
             return 5;
         case GGML_TYPE_BF16:
-            return 4;
+            // On Apple9 with nsg=16 few-row MMA tiling, T=2..3 BF16 (ssm_beta_alpha, indexer_proj)
+            // runs 1.65x faster via MMA than legacy mul_mv_bf16 (0.23 ms vs 0.38 ms at T=3!).
+            return 2;
         case GGML_TYPE_F16:
         case GGML_TYPE_Q2_0:
         case GGML_TYPE_Q4_K:

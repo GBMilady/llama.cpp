@@ -822,6 +822,63 @@ static __global__ void mul_mat_bf16_tc_splitk(
 #endif
 }
 
+// Patch 0051 (Wave 5B): Zero-barrier-loop float4 (LDG.E.128) F32 matmul for ffn_gate_inp [2048, 256] x 2..8 toks!
+// 1 CTA per row (256 CTAs on 108-SM A100), 4 warps/CTA (128 threads), L2-cached y (64 KiB), 1 single __syncthreads() epilogue, 100% exact FP32!
+template <int N_COLS>
+static __global__ void mul_mat_f32_vec4_fast(
+        const float * __restrict__ x,
+        const float * __restrict__ y,
+        float       * __restrict__ dst,
+        const int ncols_k,
+        const int stride_row,
+        const int stride_col_y,
+        const int stride_col_dst) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x; // 0..127
+    const int lane = tid & 31;
+    const int warp = tid >> 5;    // 0..3
+
+    const float4 * x4 = (const float4 *) (x + (size_t) row * stride_row);
+    const int ncols_k4 = ncols_k >> 2;
+
+    float acc[N_COLS];
+#pragma unroll
+    for (int t = 0; t < N_COLS; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    for (int k4 = tid; k4 < ncols_k4; k4 += 128) {
+        const float4 xv = x4[k4];
+#pragma unroll
+        for (int t = 0; t < N_COLS; ++t) {
+            const float4 yv = ((const float4 *) (y + (size_t) t * stride_col_y))[k4];
+            acc[t] = fmaf(xv.x, yv.x, acc[t]);
+            acc[t] = fmaf(xv.y, yv.y, acc[t]);
+            acc[t] = fmaf(xv.z, yv.z, acc[t]);
+            acc[t] = fmaf(xv.w, yv.w, acc[t]);
+        }
+    }
+
+    __shared__ float s_red[4][N_COLS];
+#pragma unroll
+    for (int t = 0; t < N_COLS; ++t) {
+        float v = acc[t];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0) {
+            s_red[warp][t] = v;
+        }
+    }
+    __syncthreads();
+
+    if (tid < N_COLS) {
+        dst[(size_t) tid * stride_col_dst + row] =
+            s_red[0][tid] + s_red[1][tid] + s_red[2][tid] + s_red[3][tid];
+    }
+}
+
 // Patch 0047: Multi-CTA tiny-row F32 dot kernel (1 CTA per (row, col) instead of grid=(1,1,1) on ffn_gate_inp_shexp!)
 static __global__ void mul_mat_vec_f32_tiny_rows(
         const float * __restrict__ x,
@@ -970,6 +1027,24 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 mul_mat_vec_f32_tiny_rows<<<grid, blk, 0, ctx.stream()>>>(
                     src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
                     (int) s01, (int) stride_col_y, (int) stride_col_dst);
+                break;
+            }
+            // Patch 0051 (Wave 5B): Fast float4 L2-cached F32 matmul for ffn_gate_inp [2048, 256] x 2..8 toks (100% deterministic FP32!)
+            if (!ids && !fusion && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                ne01 >= 32 && ne01 <= 1024 && ncols_dst >= 2 && ncols_dst <= 8 &&
+                ne00 >= 512 && (ne00 % 512) == 0 && (s01 % 4) == 0 && (stride_col_y % 4) == 0 &&
+                ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 16) == 0) {
+                const dim3 grid((unsigned) ne01, 1, 1);
+                const dim3 blk(128, 1, 1);
+                switch ((int) ncols_dst) {
+                    case 2: mul_mat_f32_vec4_fast<2><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 3: mul_mat_f32_vec4_fast<3><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 4: mul_mat_f32_vec4_fast<4><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 5: mul_mat_f32_vec4_fast<5><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 6: mul_mat_f32_vec4_fast<6><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 7: mul_mat_f32_vec4_fast<7><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 8: mul_mat_f32_vec4_fast<8><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                }
                 break;
             }
             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,

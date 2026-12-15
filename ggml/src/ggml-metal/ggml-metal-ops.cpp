@@ -3950,14 +3950,22 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
     const bool map0_ok =
         ne20 == 1 || ne20 == 2 || ne20 == 4 || ne20 == 5 || ne20 == 6 ||
         ne20 == 8 || ne20 == 9 || ne20 == 10 || ne20 == 16 || ne20 == 22;
-    // Keep fused MUL_MAT_ID_GATE_UP_SWIGLU active through T <= 16 (Bit-Plane RT=2 / suffix-extend);
-    // switch to grouped Q4_K matvec only for prefill/large-batch ne21 >= 17.
-    const bool use_grp_q4_k =
+    // Patch 0055: Opt-in barrier-free simd_ballot expert-grouped Q4_K gate+up+SwiGLU (GGML_METAL_MOE_GRP_GATE=T).
+    // Empirically on Apple9 24 MB SLC, ungrouped nr0=2+SLC wins T<=12 and ties at T=16 (-np 16 AR: 17.659s vs 17.652s),
+    // so keep opt-in (default 32 = disabled) while making it available for smaller-SLC Apple Silicon / T=13..16 tuning!
+    static const int moe_grp_gate_min = []() {
+        const char * e = getenv("GGML_METAL_MOE_GRP_GATE");
+        if (e && e[0] != '\0') return atoi(e) == 0 ? 32 : atoi(e);
+        return 32;
+    }();
+    const bool grp_q4_k_base =
         !use_mm &&
         op->src[0]->type == GGML_TYPE_Q4_K &&
         op->src[1]->type == GGML_TYPE_F32 &&
-        ne21 >= 17 && ne21 < 32 &&
+        ne21 < 32 &&
         ne00 >= 256 && ne02 <= 1024 && map0_ok;
+    const bool use_grp_q4_k_gate = grp_q4_k_base && ne21 >= moe_grp_gate_min;
+    const bool use_grp_q4_k      = grp_q4_k_base && ne21 >= 17;
 
     if (!use_mm && !use_grp_q4_k && ctx->use_fusion()) {
         int n = 1;
@@ -3976,7 +3984,6 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
             const ggml_tensor * m_gate = (glu->src[0] == m0) ? m0 : m1;
             const ggml_tensor * m_up   = (glu->src[0] == m0) ? m1 : m0;
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_q4_K_gate_up_swiglu(lib);
             constexpr int nr0 = 2;
             constexpr int nsg = 4;
 
@@ -4003,6 +4010,23 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 /*.nr0  =*/ nr0,
             };
 
+            if (use_grp_q4_k_gate && ne20 * ne21 <= 128 && ne02 <= 512) {
+                // Patch 0055: Barrier-free simd_ballot expert-grouped fused gate+up+SwiGLU (nr0=2, nsg=4)!
+                // Zero map0, zero mul_mm_id_zero, zero ggml_metal_op_concurrency_reset GPU drain barriers!
+                auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_grp_q4_K_gate_up_swiglu(lib);
+                ggml_metal_encoder_set_pipeline(enc, pipeline);
+                ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m_gate->src[0]), 1);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m_up->src[0]),   2);
+                ggml_metal_encoder_set_buffer(enc, bid_src1,                                 3);
+                ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(glu),            4);
+                ggml_metal_encoder_set_buffer(enc, bid_src2,                                 5);
+
+                ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nr0*nsg - 1)/(nr0*nsg), ne02, 1, 32, nsg, 1);
+                return 3;
+            }
+
+            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_q4_K_gate_up_swiglu(lib);
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m_gate->src[0]), 1);

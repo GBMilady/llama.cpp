@@ -743,6 +743,12 @@ static __global__ void mul_mat_q_few(
 
     // No bounds check for the units, the gate makes nunits a multiple of nunits_stage.
     // The extra bytes of unaligned data are inside the allocation, which ggml aligns and pads to 128 bytes.
+    // Patch 0040 (qwengine-inspired): on Ampere SM_80 (A100), L2::256B preload boosts Q8_0/Q4_K weight streaming.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+    constexpr int mmq_few_l2_preload = 256;
+#else
+    constexpr int mmq_few_l2_preload = 0;
+#endif
     auto load_stage = [&](const int stage, const int iu0) {
         const unsigned int dst_stage = ggml_cuda_cvta_generic_to_shared(ring + stage*nbytes_stage);
 #pragma unroll
@@ -756,10 +762,10 @@ static __global__ void mul_mat_q_few(
                 if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
                     if (16*ic < off + nunits_stage*unit_size) {
-                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
+                        cp_async_cg_16<mmq_few_l2_preload>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
                     }
                 } else {
-                    cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
+                    cp_async_cg_16<mmq_few_l2_preload>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
                 }
             }
         }

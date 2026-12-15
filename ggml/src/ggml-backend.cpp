@@ -2246,7 +2246,14 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     if (sched->fast_async_host_input[split_backend_id] && sched->events[split_backend_id][sched->cur_copy] == NULL &&
             ggml_backend_dev_type(ggml_backend_get_device(input_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU &&
             ggml_backend_buffer_is_host(input_buf) && !ggml_backend_sched_is_host_weight(input) && ggml_nbytes(input) > 0) {
-        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, ggml_nbytes(input));
+        const size_t nbytes = ggml_nbytes(input);
+        ggml_backend_tensor_set_async(split_backend, input_cpy, input->data, 0, nbytes);
+        // For small (<= 64 KiB) pageable CPU buffers (not pinned CUDA_Host), CUDA's cudaMemcpyAsync
+        // copies the payload into driver staging/pushbuffer memory synchronously w.r.t. the host buffer
+        // before returning, so host memory is immediately safe to reuse without a round-trip stream sync!
+        if (nbytes <= 65536 && input_buf->buft == ggml_backend_cpu_buffer_type()) {
+            return false;
+        }
         return true;
     }
 

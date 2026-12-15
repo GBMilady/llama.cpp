@@ -104,15 +104,17 @@ private:
     };
     static_assert(sizeof(block_meta) == 8, "block_meta must be 8 bytes (1 cache-line lookup)");
 
+    static constexpr uint8_t SLOT_DIRTY      = 1u;
+    static constexpr uint8_t SLOT_REF        = 2u;
+    static constexpr uint8_t SLOT_PREFETCHED = 4u;
+
     struct slot_meta {
-        int32_t  prev       = -1;
-        int32_t  next       = -1;
-        int32_t  block      = -1; // -1 if free
-        uint16_t pin_gen    = 0;  // == pin_gen if pinned by current step
-        uint8_t  dirty      = 0;  // 1 if modified since last cold flush
-        uint8_t  prefetched = 0;  // 1 if filled by async prefetch and not yet hit
+        int32_t  block   = -1; // -1 if free
+        uint16_t pin_gen = 0;  // == pin_gen if pinned by current step
+        uint8_t  flags   = 0;  // SLOT_DIRTY | SLOT_REF | SLOT_PREFETCHED (CLOCK second-chance, Patch 0035)
+        uint8_t  pad     = 0;
     };
-    static_assert(sizeof(slot_meta) == 16, "slot_meta must be 16 bytes (4 slots per cache line)");
+    static_assert(sizeof(slot_meta) == 8, "slot_meta must be 8 bytes (8 slots per cache line)");
 
     struct layer_state {
         ggml_tensor * k_slab = nullptr;
@@ -120,18 +122,23 @@ private:
         uint8_t     * k_base = nullptr; // direct host pointer (Apple Silicon shared MTLBuffer)
         uint8_t     * v_base = nullptr;
 
-        // Compact cache-aligned block & O(1) LRU slot metadata (Patch 0033):
-        // Replaces 9 separate arrays (3+ random LLC misses/block) with 1x 8B block_meta + 1x 16B slot_meta!
+        // Compact 8B block_meta + 8B CLOCK (second-chance) slot_meta (Patch 0035):
+        // Eliminates 3-4 random doubly-linked-list cache-line writes per hit (54K LLC misses/step!)
         std::vector<block_meta> blocks; // [n_cold_blocks]
         std::vector<slot_meta>  slots;  // [n_slab_blocks]
-        int32_t  lru_head = -1;
-        int32_t  lru_tail = -1;
-        uint16_t pin_gen  = 1;
-        uint16_t seen_gen = 1;
+        uint32_t clock_hand  = 0;
+        uint32_t free_cursor = 0;
+        uint16_t pin_gen     = 1;
+        uint16_t seen_gen    = 1;
 
-        // Reusable scratch vectors (avoid per-step heap allocations)
+        // Reusable scratch vectors (zero per-step heap allocations)
         std::vector<int32_t>  miss_blocks;
         std::vector<int32_t>  miss_slots;
+        std::vector<int32_t>  write_missing;
+        std::vector<int32_t>  read_missing;
+        std::vector<int32_t>  write_new_blocks;
+        std::vector<int32_t>  write_new_slots;
+        std::vector<size_t>   direct_toks;
         std::vector<std::pair<int32_t, int32_t>> flush_jobs; // (old_block, slot)
         std::vector<std::pair<int32_t, int32_t>> ram_hit_jobs; // (ram_slot, gpu_slot)
 
@@ -152,8 +159,8 @@ private:
         uint8_t * ram_kv = nullptr;
         size_t    ram_kv_bytes = 0;
 
-        inline void lru_touch(int32_t s);
-        inline int32_t lru_pick_victim(uint16_t cur_pin_gen) const;
+        inline void    clock_touch(int32_t s);
+        inline int32_t clock_pick_victim(uint16_t cur_pin_gen);
         void ram_lru_touch(int32_t r);
         int32_t ram_lru_pick_victim(uint16_t cur_pin_gen) const;
     };

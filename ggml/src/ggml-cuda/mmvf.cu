@@ -935,6 +935,14 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
     switch (type_src0) {
         case GGML_TYPE_F32:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
+                static const bool mmvf_small_rows = []() {
+                    const char * e = getenv("GGML_CUDA_MMVF_SMALL_ROWS");
+                    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+                }();
+                if (mmvf_small_rows && ampere_mma_available(cc) && src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
+                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                    return true;
+                }
                 if (ampere_mma_available(cc)) {
                     return ne11 <= 3;
                 }
@@ -955,6 +963,14 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
                 if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
                     return ne11 <= MMVF_MAX_BATCH_SIZE;
+                }
+                static const bool mmvf_small_rows_f16 = []() {
+                    const char * e = getenv("GGML_CUDA_MMVF_SMALL_ROWS");
+                    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+                }();
+                if (mmvf_small_rows_f16 && ampere_mma_available(cc) && src0_ne[1] <= 256 && src0_ne[0] >= 1024 &&
+                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                    return true;
                 }
                 if (ampere_mma_available(cc)) {
                     return src0_small && ne11 == 1;
@@ -992,6 +1008,14 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                 // MMF tiles 32 rows per block, so a matrix of few rows leaves most SMs idle while MMVF runs a block
                 // per row: with a long enough K, MMVF wins for the small batches of speculative decoding as long as
                 // its work (rows x batch) stays small relative to the SM count, with a budget that grows with K
+                static const bool mmvf_small_rows_bf16 = []() {
+                    const char * e = getenv("GGML_CUDA_MMVF_SMALL_ROWS");
+                    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+                }();
+                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[1] <= 256 && src0_ne[0] >= 1024 &&
+                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                    return true;
+                }
                 if (src0_small && src0_ne[0] >= 1024) {
                     const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;
                     const int     nsm       = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;

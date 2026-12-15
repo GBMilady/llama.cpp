@@ -241,7 +241,7 @@ private:
     }
 
     // Persistent 8-thread CPU worker pool + dedicated 64-thread NVMe I/O pool (Patch 0038)
-    void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
+    void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn, bool force_parallel = false);
     void run_io_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
     void launch_io_fetch_async(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);
     void wait_io_async();

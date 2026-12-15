@@ -1135,11 +1135,12 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
 
 void llama_qsa_cold_kv::run_parallel(
         size_t count,
-        const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn) {
+        const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn,
+        bool force_parallel) {
     if (count == 0) {
         return;
     }
-    if (count < 4) {
+    if ((!force_parallel && count < 4) || count < 2) {
         // Inline for very small chunk counts (avoids condvar wakeup latency)
         uint8_t * io_buf = worker_io_bufs[0];
         for (size_t i = 0; i < count; ++i) {
@@ -2138,7 +2139,11 @@ void llama_qsa_cold_kv::step(
                 uint8_t * stage = ensure_dma_stage(ls.k_slab, need_bytes, slot);
 
                 if (nb > 0) {
-                    const size_t n_chunks = (nb < 16) ? 1 : std::min<size_t>((size_t) N_WORKERS, (nb + 7) / 8);
+                    // Patch 0038: in zero-copy mmap state mode, parallelize even tiny miss bursts (nb >= 2)
+                    // across up to N_WORKERS=8 threads so cold NVMe page faults run at QD=8 instead of QD=1!
+                    const size_t n_chunks = mmap_state_mode
+                        ? ((nb < 2) ? 1 : std::min<size_t>((size_t) N_WORKERS, nb))
+                        : ((nb < 16) ? 1 : std::min<size_t>((size_t) N_WORKERS, (nb + 7) / 8));
                     const size_t chunk_sz = (nb + n_chunks - 1) / n_chunks;
                     auto gather_chunk = [&](size_t c_idx) {
                         const size_t i0 = c_idx * chunk_sz;
@@ -2159,7 +2164,7 @@ void llama_qsa_cold_kv::step(
                     } else {
                         run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
                             gather_chunk(c_idx);
-                        });
+                        }, mmap_state_mode);
                     }
                 }
 

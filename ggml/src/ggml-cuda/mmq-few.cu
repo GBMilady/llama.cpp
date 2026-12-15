@@ -1643,6 +1643,11 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         if (env_id_min >= 0) {
             return env_id_min;
         }
+        // Patch 0038: on Ampere SM_80 (A100), expert-grouped INT8 MMA mmq_few beats mmvq_moe on unfused Q4_K ffn_down for n>=6
+        // while fusion.cu keeps fused gate+up in mul_mat_vec_q_moe<Q4_K, rpb=4, fused=1> (39.6 us/L).
+        if (cc == GGML_CUDA_CC_AMPERE && type == GGML_TYPE_Q4_K) {
+            return 6;
+        }
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090

@@ -525,6 +525,10 @@ public:
         return pos[i];
     }
 
+    const llama_pos * pos_data() const {
+        return pos.data();
+    }
+
     const llama_kv_cell_ext & ext_get(uint32_t i) const {
         assert(i < pos.size());
         assert(pos[i] != -1);

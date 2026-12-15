@@ -831,7 +831,7 @@ void llama_context::select_small_slot(int slot_idx) {
     if (slot_idx == active_small_slot) {
         return;
     }
-    if (!ctx_synced && sched) {
+    if (!ctx_synced && sched && model.arch != LLM_ARCH_DFLASH) {
         ggml_backend_sched_synchronize(sched.get());
         ctx_synced = true;
     }
@@ -1984,11 +1984,24 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }();
     if (dflash_dual_sched_en && model.arch == LLM_ARCH_DFLASH) {
         const bool is_inject = (ubatch.embd != nullptr || ubatch.embd_row != nullptr);
-        select_sched_slot(is_inject);
+        static const bool dflash_inject_slots_en = []() {
+            const char * e = std::getenv("LLAMA_DFLASH_INJECT_SLOTS");
+            return !e || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        const int nt = (int) ubatch.n_tokens;
+        if (is_inject && dflash_inject_slots_en && !graph_reuse_disable &&
+            ubatch.n_seqs == 1 && nt >= SMALL_SLOT_MIN_T && nt <= SMALL_SLOT_MAX_T) {
+            select_sched_slot(false);
+            select_small_slot(nt - SMALL_SLOT_MIN_T);
+        } else {
+            select_small_slot(-1);
+            select_sched_slot(is_inject);
+        }
     } else if (model.arch != LLM_ARCH_DFLASH) {
-        // Patch 0056: Multi-slot small-batch graph cache for dynamic speculative decode (LLAMA_DFLASH2_ADAPTIVE):
-        // First distinct T in [2..8] stays on primary reserved sched (0 extra RAM for fixed n_max=7 / AR!),
-        // subsequent distinct T in [2..8] lazily allocate tiny (~14 MiB) dedicated slots -> 90%+ graph reuse!
+        // Patch 0056+0057: Multi-slot small-batch graph cache for dynamic speculative decode
+        // (LLAMA_DFLASH2_ADAPTIVE [2..8] and LLAMA_DFLASH2_SUFFIX [9..16]):
+        // First distinct T in [2..16] stays on primary reserved sched (0 extra RAM for fixed n_max=7 / AR!),
+        // subsequent distinct T in [2..16] lazily allocate dedicated slots -> 90%+ CUDA Graph reuse!
         static const bool multi_slot_en = []() {
             const char * e = std::getenv("LLAMA_MULTI_SLOT_GRAPH");
             return !e || e[0] == '\0' || std::atoi(e) != 0;
@@ -1996,7 +2009,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         const bool small_ok = multi_slot_en && !graph_reuse_disable &&
             gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == (int32_t) ubatch.n_tokens &&
             ubatch.n_seqs == 1 &&
-            (int) ubatch.n_tokens >= SMALL_SLOT_MIN_T && (int) ubatch.n_tokens <= SMALL_SLOT_MAX_T;
+            (int) ubatch.n_tokens >= 2 && (int) ubatch.n_tokens <= SMALL_SLOT_MAX_T;
         if (small_ok) {
             const int nt = (int) ubatch.n_tokens;
             if (primary_small_nt < 0) {
@@ -3171,7 +3184,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
-    if (sched_slot_is_alt) {
+    if (sched_slot_is_alt || active_small_slot >= 0) {
         return gf_res_prev[1].get();
     }
     return gf_res_prev[n_outputs > 0].get();

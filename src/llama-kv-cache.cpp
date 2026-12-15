@@ -1885,6 +1885,66 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
     const T mask_keep = llama_cast<T>(0.0f);
     const T mask_drop = llama_cast<T>(-INFINITY);
 
+    // Patch 0058 (Bleed-Dry III Wave 10C): Zero-alloc L1-cached flat-pointer fast path for single-sequence causal decode
+    // (avoids 2x std::unordered_map heap allocs, 32-byte std::bitset<256> cache misses, and empty-tail scans).
+    if constexpr (causal && !swa && !is_2d && !alibi) {
+        if (n_stream == 1 && rows_all == nullptr && !args.block_uniform && n_tps >= 1) {
+            const llama_seq_id s0 = ubatch->seq_id[0][0];
+            bool same_seq = true;
+            llama_pos p_min = ubatch->pos[0];
+            for (uint32_t i = 1; i < (uint32_t) n_tps; ++i) {
+                if (ubatch->seq_id[i][0] != s0) {
+                    same_seq = false;
+                    break;
+                }
+                if (ubatch->pos[i] < p_min) {
+                    p_min = ubatch->pos[i];
+                }
+            }
+            if (same_seq) {
+                const auto & cells = v_cells.at(seq_to_stream[s0]);
+                if (cells.get_used() == cells.seq_n_cells(s0)) {
+                    const uint32_t n_scan = std::min<uint32_t>((uint32_t) n_kv, cells.used_max_p1());
+                    const llama_pos * pos_p = cells.pos_data();
+                    const llama_pos p1_0 = ubatch->pos[0];
+                    uint32_t chg[512];
+                    uint32_t n_chg = 0;
+                    bool overflow = false;
+                    for (uint32_t j = 0; j < n_scan; ++j) {
+                        const llama_pos p0 = pos_p[j];
+                        if (p0 >= 0) {
+                            if (p0 >= p_min) {
+                                if (n_chg < 512) {
+                                    chg[n_chg++] = j;
+                                } else {
+                                    overflow = true;
+                                }
+                            }
+                            data[j] = (p0 <= p1_0) ? mask_keep : mask_drop;
+                        } else {
+                            data[j] = mask_drop;
+                        }
+                    }
+                    if (n_scan < (uint32_t) n_kv) {
+                        std::fill_n(data + n_scan, (size_t) n_kv - n_scan, mask_drop);
+                    }
+                    if (!overflow) {
+                        for (uint32_t i = 1; i < (uint32_t) n_tps; ++i) {
+                            T * row_i = data + (uint64_t) i * n_kv;
+                            std::memcpy(row_i, data, (size_t) n_kv * sizeof(T));
+                            const llama_pos pi = ubatch->pos[i];
+                            for (uint32_t k = 0; k < n_chg; ++k) {
+                                const uint32_t c = chg[k];
+                                row_i[c] = (pos_p[c] <= pi) ? mask_keep : mask_drop;
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // the min position in the batch for each sequence
     llama_pos seq_pos_min[LLAMA_MAX_SEQ];
     std::fill(seq_pos_min, seq_pos_min + LLAMA_MAX_SEQ, INT32_MAX);

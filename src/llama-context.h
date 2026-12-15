@@ -480,8 +480,8 @@ private:
         llm_graph_result_ptr   gf_res;
         llm_graph_result *     gf_res_active = nullptr;
     };
-    static constexpr int SMALL_SLOT_MIN_T = 2;
-    static constexpr int SMALL_SLOT_MAX_T = 8;
+    static constexpr int SMALL_SLOT_MIN_T = 1;
+    static constexpr int SMALL_SLOT_MAX_T = 16;
     static constexpr int SMALL_SLOT_COUNT = SMALL_SLOT_MAX_T - SMALL_SLOT_MIN_T + 1;
     std::array<small_sched_slot, SMALL_SLOT_COUNT> small_slots;
     int     active_small_slot = -1; // -1 = primary reserved sched

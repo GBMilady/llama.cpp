@@ -370,7 +370,7 @@ static void launch_topk_moe_cuda(ggml_backend_cuda_context & ctx,
                                  const topk_moe_config       config) {
     GGML_ASSERT(!(config.with_norm && config.delayed_softmax) &&
                 "delayed softmax is not supported with weight normalization");
-    const int    rows_per_block = TOPK_MOE_ROWS_PER_BLOCK;
+    const int    rows_per_block = (n_rows <= 16) ? 1 : TOPK_MOE_ROWS_PER_BLOCK;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     dim3         grid_dims((n_rows + rows_per_block - 1) / rows_per_block, 1, 1);
     dim3         block_dims(warp_size, rows_per_block, 1);

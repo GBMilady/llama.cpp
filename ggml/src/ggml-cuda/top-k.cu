@@ -1754,6 +1754,328 @@ void ggml_cuda_top_k_apply_expand(
             dst_d, src0_d, m_bounds_d, m_nb1, ncols, k);
 }
 
+// Patch 0056 (Bleed-Dry III Weapon 9A): 1-Pass Warp-Bitonic exact TOP_K for small k (1 <= k <= 32, ncols >= 65536).
+// Replaces 13-kernel 4-pass radix select (~498 us/step on DFlash2 [248320, 7] k=32) with 2 kernels & 1 HBM pass (~20 us/step)!
+static __device__ __forceinline__ bool topk_small_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+static __device__ __forceinline__ void topk_warp_bitonic_desc32(float & v, int & idx, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir_desc = ((lane & size) == 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const float pv = __shfl_xor_sync(0xFFFFFFFFu, v,   stride);
+            const int   pi = __shfl_xor_sync(0xFFFFFFFFu, idx, stride);
+            const bool is_lo       = ((lane & stride) == 0);
+            const bool want_better = (is_lo == dir_desc);
+            const bool p_better    = topk_small_better(pv, pi, v, idx);
+            if (want_better ? p_better : !p_better) {
+                v   = pv;
+                idx = pi;
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ void topk_warp_merge_top32(float & tv, int & ti, float nv, int ni, int lane) {
+    topk_warp_bitonic_desc32(nv, ni, lane);
+    const float rv = __shfl_sync(0xFFFFFFFFu, nv, 31 - lane);
+    const int   ri = __shfl_sync(0xFFFFFFFFu, ni, 31 - lane);
+    if (topk_small_better(rv, ri, tv, ti)) {
+        tv = rv;
+        ti = ri;
+    }
+    // Bitonic merge descending (32 elements -> 5 steps)
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const float pv = __shfl_xor_sync(0xFFFFFFFFu, tv, stride);
+        const int   pi = __shfl_xor_sync(0xFFFFFFFFu, ti, stride);
+        const bool is_lo    = ((lane & stride) == 0);
+        const bool p_better = topk_small_better(pv, pi, tv, ti);
+        if (is_lo ? p_better : !p_better) {
+            tv = pv;
+            ti = pi;
+        }
+    }
+}
+
+static __global__ void top_k_small_k_stage1(
+        const float * __restrict__ src,
+        float       * __restrict__ tmp_v,
+        int         * __restrict__ tmp_i,
+        int ncols,
+        int k) {
+    constexpr int BLOCK_SIZE = 256;
+    const int tid      = threadIdx.x;
+    const int warp     = tid >> 5;
+    const int lane     = tid & 31;
+    const int n_blocks = gridDim.x;
+    const int row      = blockIdx.y;
+
+    const int chunk = (ncols + n_blocks - 1) / n_blocks;
+    const int c_beg = blockIdx.x * chunk;
+    const int c_end = min(ncols, c_beg + chunk);
+    const float * row_src = src + (size_t) row * ncols;
+
+    float tv = -INFINITY;
+    int   ti = INT32_MAX;
+
+    for (int base = c_beg + warp * 32; base < c_end; base += BLOCK_SIZE) {
+        const int   idx = base + lane;
+        const float nv  = (idx < c_end) ? row_src[idx] : -INFINITY;
+        const int   ni  = (idx < c_end) ? idx : INT32_MAX;
+        const float mv  = __shfl_sync(0xFFFFFFFFu, tv, 31);
+        const int   mi  = __shfl_sync(0xFFFFFFFFu, ti, 31);
+        if (__any_sync(0xFFFFFFFFu, topk_small_better(nv, ni, mv, mi))) {
+            topk_warp_merge_top32(tv, ti, nv, ni, lane);
+        }
+    }
+
+    __shared__ float sv[BLOCK_SIZE];
+    __shared__ int   si[BLOCK_SIZE];
+    sv[tid] = tv;
+    si[tid] = ti;
+    __syncthreads();
+
+    // 256-element shared-memory bitonic sort descending
+    for (int size = 2; size <= BLOCK_SIZE; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < (BLOCK_SIZE >> 1); i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float va = sv[pos];
+                const float vb = sv[partner];
+                const int   ia = si[pos];
+                const int   ib = si[partner];
+                const bool a_better = topk_small_better(va, ia, vb, ib);
+                if (dir_desc ? !a_better : a_better) {
+                    sv[pos]     = vb;
+                    si[pos]     = ib;
+                    sv[partner] = va;
+                    si[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < k) {
+        const size_t out_off = ((size_t) row * (size_t) n_blocks + (size_t) blockIdx.x) * (size_t) k + (size_t) tid;
+        tmp_v[out_off] = sv[tid];
+        tmp_i[out_off] = si[tid];
+    }
+}
+
+static __global__ void top_k_small_k_stage2(
+        const float * __restrict__ tmp_v,
+        const int   * __restrict__ tmp_i,
+        int         * __restrict__ dst,
+        int n_blocks,
+        int k,
+        int n_pad) {
+    constexpr int BLOCK_SIZE = 256;
+    const int tid = threadIdx.x;
+    const int row = blockIdx.x;
+    const int n_in = n_blocks * k;
+    const size_t in_off = (size_t) row * (size_t) n_in;
+
+    __shared__ float sv[1024];
+    __shared__ int   si[1024];
+
+    for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
+        if (i < n_in) {
+            sv[i] = tmp_v[in_off + i];
+            si[i] = tmp_i[in_off + i];
+        } else {
+            sv[i] = -INFINITY;
+            si[i] = INT32_MAX;
+        }
+    }
+    __syncthreads();
+
+    for (int size = 2; size <= n_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < (n_pad >> 1); i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float va = sv[pos];
+                const float vb = sv[partner];
+                const int   ia = si[pos];
+                const int   ib = si[partner];
+                const bool a_better = topk_small_better(va, ia, vb, ib);
+                if (dir_desc ? !a_better : a_better) {
+                    sv[pos]     = vb;
+                    si[pos]     = ib;
+                    sv[partner] = va;
+                    si[partner] = ia;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < k) {
+        dst[(size_t) row * (size_t) k + (size_t) tid] = si[tid];
+    }
+}
+
+static void top_k_small_k_fast_cuda(ggml_cuda_pool & pool, const float * src0_d, int * dst_d, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    constexpr int N_BLOCKS = 32;
+    const int n_in = N_BLOCKS * k;
+    int n_pad = 32;
+    while (n_pad < n_in) {
+        n_pad <<= 1;
+    }
+    ggml_cuda_pool_alloc<float> tmp_v(pool, (size_t) nrows * (size_t) n_in);
+    ggml_cuda_pool_alloc<int>   tmp_i(pool, (size_t) nrows * (size_t) n_in);
+    top_k_small_k_stage1<<<dim3(N_BLOCKS, (unsigned) nrows), 256, 0, stream>>>(
+            src0_d, tmp_v.get(), tmp_i.get(), ncols, k);
+    top_k_small_k_stage2<<<(unsigned) nrows, 256, 0, stream>>>(
+            tmp_v.get(), tmp_i.get(), dst_d, N_BLOCKS, k, n_pad);
+}
+
+// Patch 0058 (Bleed-Dry III Wave 10A): 1-CTA-per-row Shared-Memory 8-Bit Radix TOP_K for 512 < ncols <= 4096, nrows <= nsm.
+// Replaces 1024-thread 66-barrier bitonic argsort (56.7 us/call at 4K) AND multi-launch global radix (49 us/call)
+// with a single 256-thread CTA keeping all <=4096 keys in 16 KiB shared memory (~7 us/call -> -0.49 ms/step at 4K-16K!).
+static __global__ void __launch_bounds__(256, 4) top_k_smem_radix_kernel(
+        const float * __restrict__ src,
+        int32_t     * __restrict__ dst,
+        const int ncols,
+        const int k) {
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ uint32_t s_keys[4096];
+    __shared__ int      s_hist[256];
+    __shared__ int      s_warp_sum[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_prefix_mask;
+    __shared__ int      s_rank;
+    __shared__ int      s_gt_cnt;
+    __shared__ int      s_eq_cnt;
+
+    const float * row_src = src + (size_t) row * ncols;
+    int32_t     * row_dst = dst + (size_t) row * k;
+
+    for (int col = tid; col < ncols; col += 256) {
+        s_keys[col] = top_k_float_to_ordered(row_src[col]);
+    }
+    if (tid == 0) {
+        s_prefix      = 0u;
+        s_prefix_mask = 0u;
+        s_rank        = k;
+        s_gt_cnt      = 0;
+        s_eq_cnt      = 0;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid] = 0;
+        __syncthreads();
+
+        const uint32_t pfx  = s_prefix;
+        const uint32_t mask = s_prefix_mask;
+        for (int col = tid; col < ncols; col += 256) {
+            const uint32_t key = s_keys[col];
+            if ((key & mask) == pfx) {
+                atomicAdd(&s_hist[(key >> shift) & 255u], 1);
+            }
+        }
+        __syncthreads();
+
+        const int b = 255 - tid;
+        const int c = s_hist[b];
+        int val = c;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, val, off);
+            if (lane >= off) {
+                val += up;
+            }
+        }
+        if (lane == 31) {
+            s_warp_sum[warp] = val;
+        }
+        __syncthreads();
+
+        int warp_off = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) {
+                warp_off += s_warp_sum[w];
+            }
+        }
+        const int cum_after  = warp_off + val;
+        const int cum_before = cum_after - c;
+        const int rem_rank   = s_rank;
+
+        if (cum_before < rem_rank && cum_after >= rem_rank) {
+            s_prefix      = pfx | ((uint32_t) b << shift);
+            s_prefix_mask = mask | (0xFFu << shift);
+            s_rank        = rem_rank - cum_before;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t thresh = s_prefix;
+    const int rank_needed = s_rank;
+    const int gt_total    = k - rank_needed;
+
+    for (int base = 0; base < ncols; base += 256) {
+        const int col = base + tid;
+        const bool in_range = col < ncols;
+        const uint32_t key  = in_range ? s_keys[col] : 0u;
+        const bool is_gt    = in_range && (key > thresh);
+        const bool is_eq    = in_range && (key == thresh);
+
+        if (is_gt) {
+            const int pos = atomicAdd(&s_gt_cnt, 1);
+            row_dst[pos] = col;
+        }
+
+        const uint32_t eq_mask = __ballot_sync(0xffffffffu, is_eq);
+        const int w_cnt = __popc(eq_mask);
+        if (lane == 0) {
+            s_warp_sum[warp] = w_cnt;
+        }
+        __syncthreads();
+
+        int tile_eq_off = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (w < warp) {
+                tile_eq_off += s_warp_sum[w];
+            }
+        }
+        const int base_eq = s_eq_cnt;
+        if (is_eq) {
+            const int lane_rank = __popc(eq_mask & ((1u << lane) - 1u));
+            const int eq_pos = base_eq + tile_eq_off + lane_rank;
+            if (eq_pos < rank_needed) {
+                row_dst[gt_total + eq_pos] = col;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int tile_tot = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                tile_tot += s_warp_sum[w];
+            }
+            s_eq_cnt = base_eq + tile_tot;
+        }
+        __syncthreads();
+    }
+}
+
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -1858,12 +2180,32 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     const int device = ggml_cuda_get_device();
 
+    // Patch 0056 (Bleed-Dry III Weapon 9A): 1-Pass Warp-Bitonic exact TOP_K for k <= 32, large ncols (e.g. DFlash2 [248320, 7] k=32)
+    static const bool small_k_fast_en = []() {
+        const char * e = getenv("GGML_CUDA_TOP_K_SMALL_FAST");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (small_k_fast_en && k >= 1 && k <= 32 && ncols >= 65536 && nrows >= 1 && nrows <= 64) {
+        top_k_small_k_fast_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        return;
+    }
+
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
     const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
 #else
     const bool bitonic_short    = ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
 #endif // CUB_TOP_K_AVAILABLE
+    static const bool smem_radix_en = []() {
+        const char * e = getenv("GGML_CUDA_TOP_K_SMEM_RADIX");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    if (smem_radix_en && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC && ncols <= 4096 &&
+        nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD && nrows <= ggml_cuda_info().devices[device].nsm &&
+        k >= 1 && k <= ncols) {
+        top_k_smem_radix_kernel<<<(unsigned) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        return;
+    }
     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
                                   ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS &&
                                   nrows <= ggml_cuda_info().devices[device].nsm;

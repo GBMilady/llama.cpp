@@ -1246,7 +1246,8 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
     } else if (type == GGML_TYPE_F32 && (res.rt == 1 || res.rt == 2)) {
         if (ne00 >= 2048 && ne01 <= 512) {
             res.nt  = 1;
-            res.nsg = ggml_metal_halve_to_limit(res.rt == 2 ? 8 : 16, n_steps);
+            // Patch 0059: F32 MMA [2048,256] (32 TGs) avoids 2-wave stall at nsg=8 on 18-core Apple9
+            res.nsg = ggml_metal_halve_to_limit(8, n_steps);
         }
     } else if (type == GGML_TYPE_Q4_K && (res.rt == 1 || res.rt == 2)) {
         // Avoid nt=4 register-spill cliff on Apple9 dense Q4_K (e.g. DFlash2 drafter 6144x2048 & -np 2..4 batching)
@@ -1353,9 +1354,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pr
         base = (rt == 1) ? "kernel_mul_mv_mma_q8_0_dsv4_hc_pre_gated_rt1" : "kernel_mul_mv_mma_q8_0_dsv4_hc_pre_gated_rt2";
     }
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline_bp_simple(lib, base);
-    res.nsg  = 1;
+    res.nsg  = 4;
     res.smem = 0;
-    res.nr0  = GGML_METAL_MMA_TILE;
+    res.nr0  = GGML_METAL_MMA_TILE * 4;
     res.nr1  = GGML_METAL_MMA_TILE * rt;
     return res;
 }
@@ -1363,7 +1364,9 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_pr
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_mma_hc_scale_silu(ggml_metal_library_t lib, const struct ggml_tensor * op, int rt) {
     const ggml_type t = op->src[0]->type;
     const int64_t n_steps = op->src[0]->ne[0] / ((t == GGML_TYPE_Q8_0 && rt == 1) ? 32 : 64);
-    const int nsg = ggml_metal_halve_to_limit(rt == 1 ? 16 : 8, n_steps);
+    // Patch 0058: BF16 register pressure peaks occupancy at NSG=4 (1.78->1.62ms); Q8_0 saturates DRAM at NSG=16 (1.04->0.99ms)!
+    const int nsg_req = (rt == 1) ? ((t == GGML_TYPE_BF16) ? 4 : 16) : 8;
+    const int nsg = ggml_metal_halve_to_limit(nsg_req, n_steps);
 
     const char * base = nullptr;
     if (t == GGML_TYPE_BF16) {

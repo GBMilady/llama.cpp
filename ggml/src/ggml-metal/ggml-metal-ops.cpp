@@ -3369,9 +3369,9 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(xn),  3);
             ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(pre), 4);
 
-            const int ntg_x = (args.n_embd + 7) / 8;
+            const int ntg_x = (args.n_embd + pipeline.nr0 - 1) / pipeline.nr0;
             const int ntg_y = (args.n_tokens + 8*rt - 1) / (8*rt);
-            ggml_metal_encoder_dispatch_threadgroups(enc, ntg_x, ntg_y, 1, 32, 1, 1);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ntg_x, ntg_y, 1, 32, pipeline.nsg, 1);
 
             return 2;
         }
@@ -3717,10 +3717,11 @@ static bool ggml_metal_op_mul_mat_bitplane_q8_0(ggml_metal_op_t ctx, int idx) {
         g_bp_drafter_vcap_val    = 0u;
     }
 
-    // Fast 1-pass hi4 half-MMA LM head for DFlash2 Drafter ONLY (opt-in OFF by default):
+    // Fast 1-pass hi4 half-MMA LM head for DFlash2 Drafter ONLY (DEFAULT ON when BITPLANE_LMHEAD=1; set =0 to disable):
+    // Target STILL verifies 100% exact 2-stage Bit-Plane V2 (+16.2% 3-prompt mean at full 248,320 vocab!).
     static const bool drafter_fast_en = []() {
         const char * env = getenv("GGML_METAL_BITPLANE_DRAFTER_FAST");
-        return env != nullptr && env[0] != '\0' && strcmp(env, "0") != 0;
+        return env == nullptr || env[0] == '\0' || strcmp(env, "0") != 0;
     }();
     if (drafter_fast_en && feeds_topk && T >= 2 && T <= 8) {
         auto p_fast = ggml_metal_library_get_pipeline_bp_stage1_mma_hi4_fast(lib);
@@ -3852,6 +3853,53 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_mul_mat_use_bitplane_q8_0(op) && ggml_metal_op_mul_mat_bitplane_q8_0(ctx, idx)) {
         return 1;
+    }
+
+    // Patch 0059: Barrier-free 128-bit float4 F32 router (ffn_gate_inp [2048,256]) & N=1 shexp gate ([2048,1])
+    if (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+        op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+        (op->src[0]->ne[0] & 3) == 0 &&
+        op->src[0]->nb[0] == sizeof(float) && op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+        (op->src[0]->nb[1] & 15) == 0 && (op->src[1]->nb[1] & 15) == 0 &&
+        ((uintptr_t) op->src[0]->data & 15) == 0 && ((uintptr_t) op->src[1]->data & 15) == 0 &&
+        op->nb[1] == (size_t) op->ne[0] * sizeof(float)) {
+        const int64_t f_ne00 = op->src[0]->ne[0];
+        const int64_t f_ne01 = op->src[0]->ne[1];
+        const int64_t f_ne11 = op->src[1]->ne[1];
+        int n_f_chk = 0;
+        const bool has_fuse = ctx->use_fusion() && (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_f_chk) != nullptr);
+        if (!has_fuse && f_ne01 == 1 && f_ne11 >= 1 && f_ne11 <= 16 && f_ne00 >= 256) {
+            ggml_metal_kargs_mul_mv args = {
+                /*.ne00 =*/ (int32_t) f_ne00,
+                /*.ne01 =*/ 1,
+                /*.ne02 =*/ 1,
+                /*.nb00 =*/ op->src[0]->nb[0],
+                /*.nb01 =*/ op->src[0]->nb[1],
+                /*.nb02 =*/ op->src[0]->nb[2],
+                /*.nb03 =*/ op->src[0]->nb[3],
+                /*.ne10 =*/ (int32_t) f_ne00,
+                /*.ne11 =*/ (int32_t) f_ne11,
+                /*.ne12 =*/ 1,
+                /*.nb10 =*/ op->src[1]->nb[0],
+                /*.nb11 =*/ op->src[1]->nb[1],
+                /*.nb12 =*/ op->src[1]->nb[2],
+                /*.nb13 =*/ op->src[1]->nb[3],
+                /*.ne0  =*/ (int32_t) op->ne[0],
+                /*.ne1  =*/ (int32_t) op->ne[1],
+                /*.nr0  =*/ 1,
+                /*.r2   =*/ 1,
+                /*.r3   =*/ 1,
+            };
+            auto p = ggml_metal_library_get_pipeline_li_fuse(lib, "kernel_mul_mv_f32_n1_vec4");
+            ggml_metal_encoder_set_pipeline(enc, p);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         3);
+            ggml_metal_encoder_dispatch_threadgroups(enc, (int) f_ne11, 1, 1, 32, 4, 1);
+            return 1;
+        }
     }
 
     if (props_dev->has_simdgroup_mm) {

@@ -661,7 +661,13 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
-        st.n_new   = st.n_pool_real;
+        // Patch 0059: In compact_idx mode, the raw ring holds only COMPACT_RAW_RING (4096) tokens,
+        // so reserving n_new = n_pool_real (e.g. 2.1M @ 8.39M) wastes 5+ GiB of worst-case GPU
+        // compute buffer (pushing 36 GB Macs over the 27 GiB IOGPU wired cap!). Cap reserve's
+        // n_new to the raw-ring pool capacity; ggml_backend_sched grows automatically if ever exceeded.
+        st.n_new   = idx->is_compact_idx()
+            ? std::min<uint32_t>(st.n_pool_real, std::max<uint32_t>(256u, llama_kv_cache::COMPACT_RAW_RING / mem->get_kpool()))
+            : st.n_pool_real;
         st.n_new_g = std::max(st.n_new, 1u);
         kpool_st = std::make_unique<kpool_state>(std::move(st));
         i_kpool  = 0;

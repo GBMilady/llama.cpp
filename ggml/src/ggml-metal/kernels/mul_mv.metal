@@ -4475,3 +4475,42 @@ kernel void kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu(
         }
     }
 }
+
+// ============================================================================
+// Patch 0059: 128-bit float4 N=1 F32 dot-product (ffn_gate_inp_shexp [2048,1]xT)
+// Replaces 1-TG 8-active-thread mul_mv_ext (56 idle lanes!) with T TGs x 128 active threads (-25% GPU ms!)
+// ============================================================================
+kernel void kernel_mul_mv_f32_n1_vec4(
+        constant ggml_metal_kargs_mul_mv & args,
+        device const char * src0,
+        device const char * src1,
+        device       char * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    const int tok = (int) tgpig.x;
+    if (tok >= args.ne11) {
+        return;
+    }
+
+    const int n4 = args.ne00 >> 2;
+    device const float4 * w_row = (device const float4 *) src0;
+    device const float4 * y_row = (device const float4 *) (src1 + (uint64_t) tok * args.nb11);
+
+    float sum = 0.0f;
+    for (int k = (int) tiitg; k < n4; k += 128) {
+        sum += dot(w_row[k], y_row[k]);
+    }
+    sum = simd_sum(sum);
+
+    threadgroup float sg_sum[4];
+    if (tiisg == 0) {
+        sg_sum[sgitg] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg == 0) {
+        ((device float *) dst)[tok] = sg_sum[0] + sg_sum[1] + sg_sum[2] + sg_sum[3];
+    }
+}

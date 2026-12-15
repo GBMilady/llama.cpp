@@ -2187,42 +2187,62 @@ kernel void kernel_bp_stage1_mma_hi4_fast(
     constexpr ushort hi_mask = 0x00F0;
     constexpr half   hi_bias = 1024.0h + 120.0h;
 
-    for (uint ib = sgitg; ib < nblk; ib += NSG) {
-        ushort2 q[NT];
-        float   dc[NT];
+    if (sgitg < nblk) {
+        ushort2 q_cur[NT];
+        float   d_cur[NT];
         FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
-            q[ti]  = as_type<ushort2>(hi4_r[ti][ib * 4u]);
-            dc[ti] = (float) d_r[ti][ib];
+            q_cur[ti] = as_type<ushort2>(hi4_r[ti][(uint) sgitg * 4u]);
+            d_cur[ti] = (float) d_r[ti][sgitg];
         }
+        half4 hv0_cur = half4(y0[(uint) sgitg * 8u]);
+        half4 hv1_cur = half4(y1[(uint) sgitg * 8u]);
 
-        const half4 hv0 = half4(y0[ib * 8u]);
-        const half4 hv1 = half4(y1[ib * 8u]);
+        for (uint ib = sgitg; ib < nblk; ib += NSG) {
+            ushort2 q[NT];
+            float   dc[NT];
+            FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+                q[ti]  = q_cur[ti];
+                dc[ti] = d_cur[ti];
+            }
+            const half4 hv0 = hv0_cur;
+            const half4 hv1 = hv1_cur;
 
-        simdgroup_float8x8 mp[NT];
-        FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
-            mp[ti] = make_filled_simdgroup_matrix<float, 8>(0.0f);
-        }
+            const uint ibn = ib + NSG;
+            if (ibn < nblk) {
+                FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+                    q_cur[ti] = as_type<ushort2>(hi4_r[ti][ibn * 4u]);
+                    d_cur[ti] = (float) d_r[ti][ibn];
+                }
+                hv0_cur = half4(y0[ibn * 8u]);
+                hv1_cur = half4(y1[ibn * 8u]);
+            }
 
-        FOR_UNROLL (short s = 0; s < 4; ++s) {
-            simdgroup_half8x8 mb;
-            mb.thread_elements()[0] = hv0[s];
-            mb.thread_elements()[1] = hv1[s];
+            simdgroup_float8x8 mp[NT];
+            FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+                mp[ti] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            }
+
+            FOR_UNROLL (short s = 0; s < 4; ++s) {
+                simdgroup_half8x8 mb;
+                mb.thread_elements()[0] = hv0[s];
+                mb.thread_elements()[1] = hv1[s];
+
+                FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
+                    const ushort2 qq = (s < 2) ? q[ti] : (q[ti] >> 8);
+                    const half2 h = (s & 1) == 0
+                        ? (bp_mma_1024_plus((qq & lo_mask) << 4) - hi_bias)
+                        : (bp_mma_1024_plus(qq & hi_mask) - hi_bias);
+                    simdgroup_half8x8 ma;
+                    ma.thread_elements()[0] = h.x;
+                    ma.thread_elements()[1] = h.y;
+                    simdgroup_multiply_accumulate(mp[ti], ma, mb, mp[ti]);
+                }
+            }
 
             FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
-                const ushort2 qq = (s < 2) ? q[ti] : (q[ti] >> 8);
-                const half2 h = (s & 1) == 0
-                    ? (bp_mma_1024_plus((qq & lo_mask) << 4) - hi_bias)
-                    : (bp_mma_1024_plus(qq & hi_mask) - hi_bias);
-                simdgroup_half8x8 ma;
-                ma.thread_elements()[0] = h.x;
-                ma.thread_elements()[1] = h.y;
-                simdgroup_multiply_accumulate(mp[ti], ma, mb, mp[ti]);
+                acc[ti][0] = fma(dc[ti], mp[ti].thread_elements()[0], acc[ti][0]);
+                acc[ti][1] = fma(dc[ti], mp[ti].thread_elements()[1], acc[ti][1]);
             }
-        }
-
-        FOR_UNROLL (short ti = 0; ti < NT; ++ti) {
-            acc[ti][0] = fma(dc[ti], mp[ti].thread_elements()[0], acc[ti][0]);
-            acc[ti][1] = fma(dc[ti], mp[ti].thread_elements()[1], acc[ti][1]);
         }
     }
 

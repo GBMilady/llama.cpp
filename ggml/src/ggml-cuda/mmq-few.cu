@@ -1636,6 +1636,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
     }
     if (has_ids) { // after MMVQ, which is faster up to its max. batch size
+        static const int env_id_min = []() -> int {
+            const char * e = getenv("GGML_CUDA_MMQ_FEW_ID_MIN");
+            return e ? atoi(e) : -1;
+        }();
+        if (env_id_min >= 0) {
+            return env_id_min;
+        }
         return get_mmvq_mmid_max_batch(type, cc) + 1;
     }
     switch (type) { // all GPUs except DGX Spark, tuned on RTX 5090
@@ -1644,7 +1651,13 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         case GGML_TYPE_Q4_K:   return 4;
         case GGML_TYPE_IQ4_NL: return 4;
         case GGML_TYPE_Q6_K:   return 4;
-        case GGML_TYPE_Q8_0:   return 5;
+        case GGML_TYPE_Q8_0: {
+            static const int env_q8_min = []() -> int {
+                const char * e = getenv("GGML_CUDA_MMQ_FEW_Q8_MIN");
+                return e ? atoi(e) : 5;
+            }();
+            return env_q8_min;
+        }
         case GGML_TYPE_IQ3_S:  return 5;
         case GGML_TYPE_IQ4_XS: return 6;
         default:               return 0;

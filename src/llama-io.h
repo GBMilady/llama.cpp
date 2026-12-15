@@ -34,5 +34,10 @@ public:
     // bytes read so far
     virtual size_t n_bytes() = 0;
 
+    // optional underlying file descriptor / offset / skip hooks for zero-copy mmap state backing
+    virtual int     file_fd()   const { return -1; }
+    virtual int64_t file_tell() const { return -1; }
+    virtual bool    file_skip(size_t /*size*/) { return false; }
+
     void read_string(std::string & str);
 };

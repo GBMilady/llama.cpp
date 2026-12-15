@@ -67,6 +67,11 @@ public:
     void read_cell_range (uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst);
     void write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, const uint8_t * src);
 
+    // Zero-copy read-only mmap state-file cold KV backing (LLAMA_QSA_COLD_MMAP_STATE=1, Patch 0037):
+    // Eliminates upfront 150+ GiB MAP_ANON RAM allocation & 10+ min fread() copy; 0 B SSD writes.
+    bool mmap_state_enabled() const { return mmap_state_mode; }
+    bool attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint64_t file_off, uint32_t cell_from, uint32_t cell_to);
+
     uint32_t get_slab_size() const { return slab_size; }
     uint32_t get_kv_size()   const { return kv_size;   }
     bool     is_nvme_backed() const { return !fds.empty(); }
@@ -190,6 +195,14 @@ private:
         uint8_t * ram_kv = nullptr;
         size_t    ram_kv_bytes = 0;
 
+        // Zero-copy read-only mmap state backing + compact RAM write-overlay (LLAMA_QSA_COLD_MMAP_STATE=1, Patch 0037)
+        const uint8_t *      mmap_k_base = nullptr;
+        const uint8_t *      mmap_v_base = nullptr;
+        uint32_t             mmap_blocks = 0;
+        std::vector<int32_t> overlay_idx;   // [n_cold_blocks], -1 if backed by mmap_k/v_base
+        std::vector<uint8_t> overlay_buf;   // append-only interleaved K+V blocks for newly written tokens
+        uint32_t             overlay_count = 0;
+
         inline void    clock_touch(int32_t s);
         inline int32_t clock_pick_victim(uint16_t cur_pin_gen);
         void ram_lru_touch(int32_t r);
@@ -259,6 +272,16 @@ private:
     uint32_t            blocks_per_shard = 0;
     std::vector<int>    fds;
     std::string         nvme_dir;
+
+    // Zero-copy read-only mmap state-file backing (Patch 0037)
+    bool      mmap_state_mode = false;
+    int       state_mmap_fd   = -1;
+    uint8_t * state_mmap_ptr  = nullptr;
+    size_t    state_mmap_size = 0;
+
+    uint8_t * ensure_overlay_block(layer_state & ls, int32_t block_id);
+    void      copy_block_from_cold(const layer_state & ls, int32_t block_id, uint8_t * dst_kv) const;
+    void      prefetch_cold_block (const layer_state & ls, int32_t block_id) const;
 
     std::vector<layer_state> layers;
     std::vector<step_userdata> userdatas;

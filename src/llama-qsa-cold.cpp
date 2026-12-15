@@ -15,6 +15,7 @@
 #if defined(__APPLE__) || defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #if defined(__APPLE__)
@@ -391,34 +392,49 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         throw std::runtime_error("llama_qsa_cold_kv: NVMe cold dir not supported on this OS");
 #endif
     } else {
-        const size_t per_layer_kv = (size_t) n_cold_blocks * block_ram_bytes;
-        for (uint32_t i = 0; i < n_layers; ++i) {
 #if defined(__APPLE__) || defined(__linux__)
-            void * pkv = mmap(nullptr, per_layer_kv, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
-            if (pkv == MAP_FAILED) {
-                throw std::runtime_error("llama_qsa_cold_kv: mmap(MAP_ANON) failed");
+        const char * env_mmap_state = getenv("LLAMA_QSA_COLD_MMAP_STATE");
+        mmap_state_mode = env_mmap_state != nullptr && atoi(env_mmap_state) != 0;
+#endif
+        if (mmap_state_mode) {
+            for (uint32_t i = 0; i < n_layers; ++i) {
+                layers[i].overlay_idx.assign(n_cold_blocks, -1);
+                layers[i].overlay_buf.reserve(1024 * block_ram_bytes);
+                layers[i].overlay_count = 0;
             }
+            LLAMA_LOG_INFO("%s: Zero-copy Read-Only mmap State cold store initialized (Patch 0037): %u layers, %u cold cells (0 GiB upfront anon RAM, 0 B SSD writes), GPU slab = %u cells (%.2f MiB)\n",
+                    __func__, n_layers, kv_size, slab_size,
+                    (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
+        } else {
+            const size_t per_layer_kv = (size_t) n_cold_blocks * block_ram_bytes;
+            for (uint32_t i = 0; i < n_layers; ++i) {
+#if defined(__APPLE__) || defined(__linux__)
+                void * pkv = mmap(nullptr, per_layer_kv, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                if (pkv == MAP_FAILED) {
+                    throw std::runtime_error("llama_qsa_cold_kv: mmap(MAP_ANON) failed");
+                }
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
-            static const bool use_thp = []() {
-                const char * e = getenv("LLAMA_QSA_COLD_THP");
-                return e != nullptr && atoi(e) != 0;
-            }();
-            if (use_thp) {
-                madvise(pkv, per_layer_kv, MADV_HUGEPAGE);
-            }
+                static const bool use_thp = []() {
+                    const char * e = getenv("LLAMA_QSA_COLD_THP");
+                    return e != nullptr && atoi(e) != 0;
+                }();
+                if (use_thp) {
+                    madvise(pkv, per_layer_kv, MADV_HUGEPAGE);
+                }
 #endif
-            layers[i].ram_kv       = (uint8_t *) pkv;
-            layers[i].ram_kv_bytes = per_layer_kv;
+                layers[i].ram_kv       = (uint8_t *) pkv;
+                layers[i].ram_kv_bytes = per_layer_kv;
 #else
-            layers[i].ram_kv       = (uint8_t *) calloc(1, per_layer_kv);
-            layers[i].ram_kv_bytes = per_layer_kv;
+                layers[i].ram_kv       = (uint8_t *) calloc(1, per_layer_kv);
+                layers[i].ram_kv_bytes = per_layer_kv;
 #endif
+            }
+            LLAMA_LOG_INFO("%s: Tier B Pageable Host RAM cold store initialized (interleaved KV): %u layers, %u cold cells (%.2f GiB virtual), GPU slab = %u cells (%.2f MiB)\n",
+                    __func__, n_layers, kv_size,
+                    (double) n_layers * (double) per_layer_kv / (1024.0 * 1024.0 * 1024.0),
+                    slab_size,
+                    (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
         }
-        LLAMA_LOG_INFO("%s: Tier B Pageable Host RAM cold store initialized (interleaved KV): %u layers, %u cold cells (%.2f GiB virtual), GPU slab = %u cells (%.2f MiB)\n",
-                __func__, n_layers, kv_size,
-                (double) n_layers * (double) per_layer_kv / (1024.0 * 1024.0 * 1024.0),
-                slab_size,
-                (double) n_layers * (double) slab_size * (double) (k_row_bytes + v_row_bytes) / (1024.0 * 1024.0));
     }
 
     for (uint32_t i = 0; i < n_layers; ++i) {
@@ -553,6 +569,17 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
         }
     }
     fds.clear();
+#if defined(__APPLE__) || defined(__linux__)
+    if (state_mmap_ptr) {
+        munmap(state_mmap_ptr, state_mmap_size);
+        state_mmap_ptr  = nullptr;
+        state_mmap_size = 0;
+    }
+    if (state_mmap_fd >= 0) {
+        close(state_mmap_fd);
+        state_mmap_fd = -1;
+    }
+#endif
     for (auto & ls : layers) {
 #if defined(__APPLE__) || defined(__linux__)
         if (ls.ram_kv) {
@@ -613,6 +640,14 @@ void llama_qsa_cold_kv::clear() {
         ls.free_cursor = 0;
         ls.pin_gen     = 1;
         ls.seen_gen    = 1;
+        if (mmap_state_mode) {
+            ls.mmap_k_base   = nullptr;
+            ls.mmap_v_base   = nullptr;
+            ls.mmap_blocks   = 0;
+            std::fill(ls.overlay_idx.begin(), ls.overlay_idx.end(), -1);
+            ls.overlay_buf.clear();
+            ls.overlay_count = 0;
+        }
         if (n_ram_blocks > 0) {
             std::fill(ls.ram_block_to_slot.begin(), ls.ram_block_to_slot.end(), -1);
             std::fill(ls.ram_slot_to_block.begin(), ls.ram_slot_to_block.end(), -1);
@@ -650,6 +685,126 @@ static bool pwrite_all(int fd, const uint8_t * buf, size_t len, off_t off) {
         done += (size_t) nw;
     }
     return true;
+}
+
+bool llama_qsa_cold_kv::attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint64_t file_off, uint32_t cell_from, uint32_t cell_to) {
+#if defined(__APPLE__) || defined(__linux__)
+    if (!mmap_state_mode || !fds.empty() || ikv >= n_layers || fd < 0 || cell_from != 0 || cell_to > kv_size) {
+        return false;
+    }
+    const uint32_t full_blocks = cell_to / BLOCK_CELLS;
+    if (full_blocks == 0) {
+        return false;
+    }
+    const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+    const uint64_t need_end = file_off + (uint64_t) full_blocks * (uint64_t) BLOCK_CELLS * (uint64_t) row_bytes;
+
+    if (!state_mmap_ptr) {
+        struct stat st {};
+        if (fstat(fd, &st) != 0 || st.st_size <= 0 || (uint64_t) st.st_size < need_end) {
+            return false;
+        }
+        const int dfd = dup(fd);
+        if (dfd < 0) {
+            return false;
+        }
+        void * p = mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_SHARED, dfd, 0);
+        if (p == MAP_FAILED) {
+            close(dfd);
+            return false;
+        }
+        madvise(p, (size_t) st.st_size, MADV_RANDOM);
+        state_mmap_fd   = dfd;
+        state_mmap_ptr  = (uint8_t *) p;
+        state_mmap_size = (size_t) st.st_size;
+        LLAMA_LOG_INFO("%s: attached read-only zero-copy mmap state (%.2f GiB, 0 B SSD writes, MADV_RANDOM)\n",
+                __func__, (double) state_mmap_size / (1024.0 * 1024.0 * 1024.0));
+    } else if (need_end > (uint64_t) state_mmap_size) {
+        return false;
+    }
+
+    auto & ls = layers[ikv];
+    if (is_v) {
+        ls.mmap_v_base = state_mmap_ptr + file_off;
+    } else {
+        ls.mmap_k_base = state_mmap_ptr + file_off;
+    }
+    if (ls.mmap_blocks == 0 || full_blocks < ls.mmap_blocks) {
+        ls.mmap_blocks = full_blocks;
+    }
+    for (uint32_t b = 0; b < full_blocks; ++b) {
+        ls.blocks[b].cold_valid = 1;
+        ls.overlay_idx[b] = -1;
+        const int32_t s = ls.blocks[b].slot;
+        if (s >= 0) {
+            ls.blocks[b].slot = -1;
+            ls.slots[s].block = -1;
+            ls.slots[s].flags = 0;
+        }
+    }
+    return true;
+#else
+    GGML_UNUSED_VARS(ikv, is_v, fd, file_off, cell_from, cell_to);
+    return false;
+#endif
+}
+
+uint8_t * llama_qsa_cold_kv::ensure_overlay_block(layer_state & ls, int32_t block_id) {
+    int32_t oidx = ls.overlay_idx[block_id];
+    if (oidx >= 0) {
+        return ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
+    }
+    oidx = (int32_t) ls.overlay_count++;
+    ls.overlay_idx[block_id] = oidx;
+    const size_t new_size = (size_t) ls.overlay_count * block_ram_bytes;
+    if (ls.overlay_buf.capacity() < new_size) {
+        ls.overlay_buf.reserve(std::max(new_size, ls.overlay_buf.capacity() * 2));
+    }
+    ls.overlay_buf.resize(new_size);
+    uint8_t * dst = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
+    if ((uint32_t) block_id < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
+        memcpy(dst,                 ls.mmap_k_base + (size_t) block_id * block_k_bytes, block_k_bytes);
+        memcpy(dst + block_k_bytes, ls.mmap_v_base + (size_t) block_id * block_v_bytes, block_v_bytes);
+    } else {
+        memset(dst, 0, block_ram_bytes);
+    }
+    return dst;
+}
+
+void llama_qsa_cold_kv::copy_block_from_cold(const layer_state & ls, int32_t block_id, uint8_t * dst_kv) const {
+    if (!mmap_state_mode) {
+        memcpy(dst_kv, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
+        return;
+    }
+    const int32_t oidx = ls.overlay_idx[block_id];
+    if (oidx >= 0) {
+        memcpy(dst_kv, ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes, block_ram_bytes);
+    } else if ((uint32_t) block_id < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
+        memcpy(dst_kv,                 ls.mmap_k_base + (size_t) block_id * block_k_bytes, block_k_bytes);
+        memcpy(dst_kv + block_k_bytes, ls.mmap_v_base + (size_t) block_id * block_v_bytes, block_v_bytes);
+    } else {
+        memset(dst_kv, 0, block_ram_bytes);
+    }
+}
+
+void llama_qsa_cold_kv::prefetch_cold_block(const layer_state & ls, int32_t block_id) const {
+    if (!mmap_state_mode) {
+        const uint8_t * pf = ls.ram_kv + (size_t) block_id * block_ram_bytes;
+        __builtin_prefetch(pf, 0, 0);
+        __builtin_prefetch(pf + 1024, 0, 0);
+        __builtin_prefetch(pf + 2048, 0, 0);
+        __builtin_prefetch(pf + 3072, 0, 0);
+        return;
+    }
+    const int32_t oidx = ls.overlay_idx[block_id];
+    if (oidx >= 0) {
+        const uint8_t * pf = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
+        __builtin_prefetch(pf, 0, 0);
+        __builtin_prefetch(pf + 1024, 0, 0);
+    } else if ((uint32_t) block_id < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
+        __builtin_prefetch(ls.mmap_k_base + (size_t) block_id * block_k_bytes, 0, 0);
+        __builtin_prefetch(ls.mmap_v_base + (size_t) block_id * block_v_bytes, 0, 0);
+    }
 }
 
 void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_from, uint32_t cell_to, uint8_t * dst) {
@@ -731,6 +886,17 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
                 const uint8_t * blk = shard_bufs[sh] + (size_t) local_idx * block_disk_stride;
                 const uint8_t * src = blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes;
                 memcpy(out, src, row_bytes);
+            } else if (mmap_state_mode) {
+                const int32_t oidx = ls.overlay_idx[b];
+                if (oidx >= 0) {
+                    const uint8_t * blk = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
+                    memcpy(out, blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes, row_bytes);
+                } else if ((uint32_t) b < ls.mmap_blocks && (is_v ? ls.mmap_v_base : ls.mmap_k_base)) {
+                    const uint8_t * base = is_v ? ls.mmap_v_base : ls.mmap_k_base;
+                    memcpy(out, base + (size_t) c * row_bytes, row_bytes);
+                } else {
+                    memset(out, 0, row_bytes);
+                }
             } else {
                 const uint8_t * blk = ls.ram_kv + (size_t) b * block_ram_bytes;
                 memcpy(out, blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes, row_bytes);
@@ -755,14 +921,25 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
 
     if (fds.empty()) {
-        // Tier B Host RAM (interleaved K+V per block): parallel write across worker pool + keep resident slab coherent
+        // Tier B Host RAM (interleaved K+V per block) or zero-copy mmap state overlay
         const uint32_t b0 = cell_from / BLOCK_CELLS;
         const uint32_t b1 = (cell_to + BLOCK_CELLS - 1) / BLOCK_CELLS;
         const size_t n_blk = (size_t) (b1 - b0);
         const size_t kv_off = is_v ? block_k_bytes : 0;
         const size_t blk_len = is_v ? block_v_bytes : block_k_bytes;
         const bool aligned_full = (cell_from % BLOCK_CELLS == 0) && (cell_to % BLOCK_CELLS == 0);
-        if (aligned_full) {
+        if (mmap_state_mode) {
+            for (uint32_t b = b0; b < b1; ++b) {
+                uint8_t * blk = ensure_overlay_block(ls, (int32_t) b) + kv_off;
+                for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
+                    const uint32_t c = b * BLOCK_CELLS + r;
+                    if (c >= cell_from && c < cell_to) {
+                        memcpy(blk + (size_t) r * row_bytes,
+                               src + (size_t) (c - cell_from) * row_bytes, row_bytes);
+                    }
+                }
+            }
+        } else if (aligned_full) {
             // Sequential single-thread block copy: llama-kv-cache feeds 4096-cell (2.2 MiB) chunks,
             // so avoiding 8-thread condvar wakeups & MADV_HUGEPAGE mmap_lock contention is 10x faster.
             for (size_t i = 0; i < n_blk; ++i) {
@@ -787,7 +964,9 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
             const int32_t s = ls.blocks[b].slot;
             if (s >= 0) {
                 const size_t off = (size_t) s * blk_len;
-                const uint8_t * blk_src = ls.ram_kv + (size_t) b * block_ram_bytes + kv_off;
+                const uint8_t * blk_src = mmap_state_mode
+                    ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes + kv_off)
+                    : (ls.ram_kv + (size_t) b * block_ram_bytes + kv_off);
                 if (!is_v) {
                     if (ls.k_base) memcpy(ls.k_base + off, blk_src, blk_len);
                     else ggml_backend_tensor_set(ls.k_slab, blk_src, off, blk_len);
@@ -1120,7 +1299,9 @@ void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slo
         const ssize_t nw = pwrite(fds[sh], io_buf, block_disk_stride, disk_off);
         GGML_ASSERT(nw == (ssize_t) block_disk_stride);
     } else {
-        uint8_t * dst_kv = ls.ram_kv + (size_t) block_id * block_ram_bytes;
+        uint8_t * dst_kv = mmap_state_mode
+            ? ensure_overlay_block(ls, block_id)
+            : (ls.ram_kv + (size_t) block_id * block_ram_bytes);
         uint8_t * dst_k  = dst_kv;
         uint8_t * dst_v  = dst_kv + block_k_bytes;
         if (ls.k_base && ls.v_base) {
@@ -1144,6 +1325,15 @@ void llama_qsa_cold_kv::io_fetch_one(uint32_t ikv, int32_t block_id, int32_t slo
         const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
         const ssize_t nr = pread(fds[sh], io_buf, block_disk_stride, disk_off);
         GGML_ASSERT(nr == (ssize_t) block_disk_stride);
+        if (ls.k_base && ls.v_base) {
+            memcpy(ls.k_base + k_off, io_buf,                 block_k_bytes);
+            memcpy(ls.v_base + v_off, io_buf + block_k_bytes, block_v_bytes);
+        } else {
+            ggml_backend_tensor_set(ls.k_slab, io_buf,                 k_off, block_k_bytes);
+            ggml_backend_tensor_set(ls.v_slab, io_buf + block_k_bytes, v_off, block_v_bytes);
+        }
+    } else if (mmap_state_mode) {
+        copy_block_from_cold(ls, block_id, io_buf);
         if (ls.k_base && ls.v_base) {
             memcpy(ls.k_base + k_off, io_buf,                 block_k_bytes);
             memcpy(ls.v_base + v_off, io_buf + block_k_bytes, block_v_bytes);
@@ -1293,10 +1483,20 @@ void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair
         ggml_backend_tensor_get_n(dma_get_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
 
         if (fds.empty()) {
-            run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
-                const int32_t block_id = jobs[i].first;
-                memcpy(ls.ram_kv + (size_t) block_id * block_ram_bytes, stage + i * stride, block_ram_bytes);
-            });
+            if (mmap_state_mode) {
+                for (size_t i = 0; i < n; ++i) {
+                    ensure_overlay_block(ls, jobs[i].first);
+                }
+                run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+                    const int32_t oidx = ls.overlay_idx[jobs[i].first];
+                    memcpy(ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes, stage + i * stride, block_ram_bytes);
+                });
+            } else {
+                run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+                    const int32_t block_id = jobs[i].first;
+                    memcpy(ls.ram_kv + (size_t) block_id * block_ram_bytes, stage + i * stride, block_ram_bytes);
+                });
+            }
         } else {
             run_io_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const int32_t block_id = jobs[i].first;
@@ -1335,7 +1535,7 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> 
         if (fds.empty()) {
             run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const int32_t block_id = blocks[i];
-                memcpy(stage + i * stride, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
+                copy_block_from_cold(ls, block_id, stage + i * stride);
             });
         } else {
             run_io_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
@@ -1781,11 +1981,20 @@ void llama_qsa_cold_kv::step(
         //    ggml_backend_tensor_set_n call on discrete GPUs (or direct memcpy on Metal Unified Memory)!
         const size_t n_tok = (size_t) n_tokens;
         if (n_tok > 0) {
+            if (mmap_state_mode) {
+                // Pre-allocate overlay blocks serially before parallel quant_one (lock-free, zero races)
+                for (size_t t = 0; t < n_tok; ++t) {
+                    const int32_t b = (int32_t) (idxs_ptr[t] >> 2);
+                    ensure_overlay_block(ls, b);
+                }
+            }
             auto quant_one = [&](size_t t) {
                 const int64_t cell = idxs_ptr[t];
                 const int32_t b    = (int32_t) (cell / BLOCK_CELLS);
                 const int32_t r    = (int32_t) (cell % BLOCK_CELLS);
-                uint8_t * blk      = ls.ram_kv + (size_t) b * block_ram_bytes;
+                uint8_t * blk      = mmap_state_mode
+                    ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes)
+                    : (ls.ram_kv + (size_t) b * block_ram_bytes);
                 const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + t * k_cur->nb[2]);
                 const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + t * v_cur->nb[2]);
                 convert_f32_row(type_k, pk_f32, blk + (size_t) r * k_row_bytes,                 n_embd_k_gqa);
@@ -1860,17 +2069,28 @@ void llama_qsa_cold_kv::step(
                     for (size_t i = i0; i < i1; ++i) {
                         if (i + 4 < i1) {
                             const int32_t pb = (i + 4 < n_miss_blk) ? ls.miss_blocks[i + 4] : write_new_blocks[i + 4 - n_miss_blk];
-                            const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
-                            __builtin_prefetch(pf, 0, 0);
-                            __builtin_prefetch(pf + 1024, 0, 0);
-                            __builtin_prefetch(pf + 2048, 0, 0);
-                            __builtin_prefetch(pf + 3072, 0, 0);
+                            prefetch_cold_block(ls, pb);
                         }
                         const int32_t b = (i < n_miss_blk) ? ls.miss_blocks[i] : write_new_blocks[i - n_miss_blk];
                         const int32_t s = (i < n_miss_blk) ? ls.miss_slots[i]  : write_new_slots[i - n_miss_blk];
-                        const uint8_t * src_kv = ls.ram_kv + (size_t) b * block_ram_bytes;
-                        memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
-                        memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
+                        if (mmap_state_mode) {
+                            const int32_t oidx = ls.overlay_idx[b];
+                            if (oidx >= 0) {
+                                const uint8_t * src_kv = ls.overlay_buf.data() + (size_t) oidx * block_ram_bytes;
+                                memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
+                                memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
+                            } else if ((uint32_t) b < ls.mmap_blocks && ls.mmap_k_base && ls.mmap_v_base) {
+                                memcpy(ls.k_base + (size_t) s * block_k_bytes, ls.mmap_k_base + (size_t) b * block_k_bytes, block_k_bytes);
+                                memcpy(ls.v_base + (size_t) s * block_v_bytes, ls.mmap_v_base + (size_t) b * block_v_bytes, block_v_bytes);
+                            } else {
+                                memset(ls.k_base + (size_t) s * block_k_bytes, 0, block_k_bytes);
+                                memset(ls.v_base + (size_t) s * block_v_bytes, 0, block_v_bytes);
+                            }
+                        } else {
+                            const uint8_t * src_kv = ls.ram_kv + (size_t) b * block_ram_bytes;
+                            memcpy(ls.k_base + (size_t) s * block_k_bytes, src_kv,                 block_k_bytes);
+                            memcpy(ls.v_base + (size_t) s * block_v_bytes, src_kv + block_k_bytes, block_v_bytes);
+                        }
                     }
                 };
                 if (n_chunks == 1) {
@@ -1887,7 +2107,9 @@ void llama_qsa_cold_kv::step(
                 const int32_t r    = (int32_t) (cell & 3);
                 const int32_t s    = bmeta[b].slot;
                 const int64_t slab_cell = ((int64_t) s << 2) + r;
-                const uint8_t * blk = ls.ram_kv + (size_t) b * block_ram_bytes;
+                const uint8_t * blk = mmap_state_mode
+                    ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes)
+                    : (ls.ram_kv + (size_t) b * block_ram_bytes);
                 memcpy(ls.k_base + (size_t) slab_cell * k_row_bytes, blk + (size_t) r * k_row_bytes,                 k_row_bytes);
                 memcpy(ls.v_base + (size_t) slab_cell * v_row_bytes, blk + block_k_bytes + (size_t) r * v_row_bytes, v_row_bytes);
             }
@@ -1926,14 +2148,10 @@ void llama_qsa_cold_kv::step(
                             if (li + 4 < i1) {
                                 const size_t gj = b0 + li + 4;
                                 const int32_t pb = (gj < n_miss_blk) ? ls.miss_blocks[gj] : write_new_blocks[gj - n_miss_blk];
-                                const uint8_t * pf = ls.ram_kv + (size_t) pb * block_ram_bytes;
-                                __builtin_prefetch(pf, 0, 0);
-                                __builtin_prefetch(pf + 1024, 0, 0);
-                                __builtin_prefetch(pf + 2048, 0, 0);
-                                __builtin_prefetch(pf + 3072, 0, 0);
+                                prefetch_cold_block(ls, pb);
                             }
                             const int32_t b = (gi < n_miss_blk) ? ls.miss_blocks[gi] : write_new_blocks[gi - n_miss_blk];
-                            memcpy(stage + li * block_ram_bytes, ls.ram_kv + (size_t) b * block_ram_bytes, block_ram_bytes);
+                            copy_block_from_cold(ls, b, stage + li * block_ram_bytes);
                         }
                     };
                     if (n_chunks == 1) {
@@ -1970,7 +2188,9 @@ void llama_qsa_cold_kv::step(
                     const int32_t r    = (int32_t) (cell & 3);
                     const int32_t s    = bmeta[b].slot;
                     const int64_t slab_cell = ((int64_t) s << 2) + r;
-                    const uint8_t * blk     = ls.ram_kv + (size_t) b * block_ram_bytes;
+                    const uint8_t * blk     = mmap_state_mode
+                        ? (ls.overlay_buf.data() + (size_t) ls.overlay_idx[b] * block_ram_bytes)
+                        : (ls.ram_kv + (size_t) b * block_ram_bytes);
                     const size_t base_off   = off_dir + j * row_pair;
 
                     memcpy(stage + base_off,               blk + (size_t) r * k_row_bytes,                 k_row_bytes);
@@ -2020,14 +2240,10 @@ void llama_qsa_cold_kv::step(
                     const size_t i1 = std::min(n_miss, i0 + chunk_sz);
                     for (size_t i = i0; i < i1; ++i) {
                         if (i + 4 < i1) {
-                            const uint8_t * pf = ls.ram_kv + (size_t) ls.miss_blocks[i + 4] * block_ram_bytes;
-                            __builtin_prefetch(pf, 0, 0);
-                            __builtin_prefetch(pf + 1024, 0, 0);
-                            __builtin_prefetch(pf + 2048, 0, 0);
-                            __builtin_prefetch(pf + 3072, 0, 0);
+                            prefetch_cold_block(ls, ls.miss_blocks[i + 4]);
                         }
                         const int32_t block_id = ls.miss_blocks[i];
-                        memcpy(miss_stage + i * block_ram_bytes, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
+                        copy_block_from_cold(ls, block_id, miss_stage + i * block_ram_bytes);
                     }
                 };
                 if (n_chunks == 1) {
@@ -2768,7 +2984,7 @@ void llama_qsa_cold_kv::log_stats() const {
     const double ram_pct = total_lookups > 0 ? 100.0 * (double) stat_ram_hits / (double) total_lookups : 0.0;
     const double pf_pct  = stat_prefetch_issued > 0 ? 100.0 * (double) stat_prefetch_hits / (double) stat_prefetch_issued : 0.0;
     fprintf(stderr, "[qsa-cold] %s (slab=%u, ram=%u blk/L, shards=%u, stride=%zuB, pf=%u, io=%zu): steps=%llu, gpu_hits=%llu (%.1f%%), ram_hits=%llu (%.1f%%), nvme=%llu, flushes=%llu, pf=%llu/%llu (%.1f%%, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
-            !fds.empty() ? "3-Tier GPU+RAM+NVMe" : "Host RAM",
+            !fds.empty() ? "3-Tier GPU+RAM+NVMe" : (mmap_state_mode ? "Zero-Copy mmap State" : "Host RAM"),
             slab_size,
             n_ram_blocks,
             !fds.empty() ? n_shards : 0u,

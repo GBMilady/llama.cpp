@@ -865,6 +865,31 @@ static __global__ void k_hc_scale_silu_f32(
     }
 }
 
+static __global__ void k_hc_scale_silu_f32_vec4(
+        const float4 * __restrict__ src,
+        float4       * __restrict__ scale_dst,
+        float4       * __restrict__ silu_dst,
+        float s,
+        int64_t n_tot4,
+        int64_t n_lo4) {
+    const int64_t col4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t row  = (int64_t) blockIdx.y;
+    if (col4 >= n_tot4) {
+        return;
+    }
+    const int64_t idx4 = row * n_tot4 + col4;
+    const float4 sv = src[idx4];
+    const float4 v = make_float4(sv.x * s, sv.y * s, sv.z * s, sv.w * s);
+    scale_dst[idx4] = v;
+    if (col4 < n_lo4) {
+        silu_dst[row * n_lo4 + col4] = make_float4(
+                v.x / (1.0f + __expf(-v.x)),
+                v.y / (1.0f + __expf(-v.y)),
+                v.z / (1.0f + __expf(-v.z)),
+                v.w / (1.0f + __expf(-v.w)));
+    }
+}
+
 void ggml_cuda_op_hc_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * scale_node, ggml_tensor * view_node, ggml_tensor * silu_node) {
     const ggml_tensor * src = scale_node->src[0];
     GGML_ASSERT(src->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_node->type == GGML_TYPE_F32);
@@ -874,6 +899,19 @@ void ggml_cuda_op_hc_scale_silu(ggml_backend_cuda_context & ctx, ggml_tensor * s
     const int64_t n_tot = scale_node->ne[0];
     const int64_t n_lo  = view_node->ne[0];
     const int64_t nt    = scale_node->ne[1];
+    if ((n_tot % 4 == 0) && (n_lo % 4 == 0) && (nt <= 65535) &&
+            (((uintptr_t) src->data & 15) == 0) &&
+            (((uintptr_t) scale_node->data & 15) == 0) &&
+            (((uintptr_t) silu_node->data & 15) == 0)) {
+        const int64_t n_tot4 = n_tot >> 2;
+        const int64_t n_lo4  = n_lo >> 2;
+        const dim3 grid((unsigned int) ((n_tot4 + 255) / 256), (unsigned int) nt, 1);
+        k_hc_scale_silu_f32_vec4<<<grid, 256, 0, ctx.stream()>>>(
+                (const float4 *) src->data, (float4 *) scale_node->data, (float4 *) silu_node->data,
+                s, n_tot4, n_lo4);
+        return;
+    }
+
     const int64_t total = n_tot * nt;
     const int blocks    = (int) ((total + 255) / 256);
 

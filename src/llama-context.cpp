@@ -3564,6 +3564,23 @@ public:
         return size_read;
     }
 
+    int file_fd() const override {
+        return file ? file->file_id() : -1;
+    }
+
+    int64_t file_tell() const override {
+        return file ? (int64_t) file->tell() : -1;
+    }
+
+    bool file_skip(size_t size) override {
+        if (!file) {
+            return false;
+        }
+        file->seek(size, SEEK_CUR);
+        size_read += size;
+        return true;
+    }
+
 private:
     llama_file * file;
     size_t size_read = 0;

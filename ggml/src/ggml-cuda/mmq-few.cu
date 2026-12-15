@@ -1752,6 +1752,30 @@ static void launch_mul_mat_q_few_switch_ncg(const ggml_tensor * src0, const ggml
             launch_mul_mat_q_few<type, 1, 1, false, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 2:
+            if constexpr (type == GGML_TYPE_Q8_0 && !fp4) {
+                static const bool q8_s1_2 = []() {
+                    const char * e = getenv("GGML_CUDA_MMQ_FEW_Q8_S1");
+                    return !e || e[0] == '\0' || atoi(e) != 0;
+                }();
+                static const bool splitk_en2 = []() {
+                    const char * e = getenv("GGML_CUDA_MMQ_FEW_SPLITK");
+                    return !e || e[0] == '\0' || atoi(e) != 0;
+                }();
+                if (src0->ne[0] == QK_K || q8_s1_2) {
+                    const int nunits       = (int) (src0->ne[0] / QK_K);
+                    const int n_row_blocks = (int) ((src0->ne[1] + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS);
+                    if (splitk_en2 && src1->ne[3] == 1 && src1->ne[2] == 1 && n_row_blocks <= 36 && nunits >= 16) {
+                        if (n_row_blocks <= 24 && nunits >= 32) {
+                            launch_mul_mat_q_few<GGML_TYPE_Q8_0, 2, 1, false, false, 1, 4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+                        } else {
+                            launch_mul_mat_q_few<GGML_TYPE_Q8_0, 2, 1, false, false, 1, 2>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+                        }
+                        break;
+                    }
+                    launch_mul_mat_q_few<GGML_TYPE_Q8_0, 2, 1, false, false, 1>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
+                    break;
+                }
+            }
             launch_mul_mat_q_few_tall<type, fp4>(src0, src1, dst, src1_q, y_scale, x_scale, stream);
             break;
         case 3:
@@ -2620,9 +2644,9 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     // the row must hold a whole number of ring stages of the launched kernel
     const int ncg          = ids ? 1 : mmq_few_ncg(ncols);
     const int nmt          = ids ? 1 : mmq_few_nmt(src0->type, ncg, src0->ne[1], fp4);
-    const bool small_k_q8_1u = !ids && src0->type == GGML_TYPE_Q8_0 && ncg == 1 && nmt == 1 && !fp4 && src0->ne[0] == QK_K;
+    const bool small_k_q8_1u = !ids && src0->type == GGML_TYPE_Q8_0 && ncg <= 2 && nmt == 1 && !fp4 && src0->ne[0] == QK_K;
     if (!ids && src0->ne[0] < 8*QK_K) {
-        if (src0->type != GGML_TYPE_Q8_0 || ncg != 1 || nmt != 1 || src0->ne[1] < 1024) {
+        if (src0->type != GGML_TYPE_Q8_0 || ncg > 2 || nmt != 1 || src0->ne[1] < 1024) {
             return false;
         }
     }

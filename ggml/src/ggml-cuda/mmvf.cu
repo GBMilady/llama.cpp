@@ -704,7 +704,7 @@ static void mul_mat_vec_f_cuda(
 // Patch 0047+0048: Ampere BF16 Tensor-Core m16n8k16 Split-K kernel with cp.async.cg.L2::256B 128-bit double-buffered SMEM!
 // Handles arbitrary nrows (including non-multiple-of-32 shapes like Qwen4 hc_ffn_down_inject [8192, 260])
 // at full A100 SM occupancy via Split-K, streaming 16x32 BF16 tiles via 128-bit L2::256B async copies.
-template <bool use_split_k>
+template <bool use_split_k, bool two_col_tiles = false>
 static __global__ void mul_mat_bf16_tc_splitk(
         const nv_bfloat16 * __restrict__ x,
         const float       * __restrict__ y,
@@ -734,7 +734,9 @@ static __global__ void mul_mat_bf16_tc_splitk(
     // 4 warps x 2 stages x 16 rows x 32 bf16 (64 bytes, 16-byte aligned!) = 8 KB SMEM total
     __shared__ uint32_t s_a[4][2][16][16]; // [warp][stage][row][16 uint32_t = 32 bf16]
 
-    const float2 * y_ptr = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
+    const float2 * y_ptr0 = (groupID < ncols_dst) ? (const float2 *) (y + (int64_t) groupID * stride_col_y) : nullptr;
+    const float2 * y_ptr1 = (two_col_tiles && (groupID + 8) < ncols_dst)
+        ? (const float2 *) (y + (int64_t) (groupID + 8) * stride_col_y) : nullptr;
 
     auto load_stage = [&](int stage, int k32) {
         // 32 lanes copy 16 rows x 4 int4s = 64 int4s (2 cp.async per lane!)
@@ -752,6 +754,7 @@ static __global__ void mul_mat_bf16_tc_splitk(
     };
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f;
 
     int k32_first = k32_beg + warp;
     if (k32_first < k32_end) {
@@ -779,9 +782,9 @@ static __global__ void mul_mat_bf16_tc_splitk(
             const uint32_t a3 = s_a[warp][stage][groupID + 8][so + tid4 + 4];
 
             uint32_t b0 = 0u, b1 = 0u;
-            if (y_ptr) {
-                const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr[k2_base + so + tid4]);
-                const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr[k2_base + so + tid4 + 4]);
+            if (y_ptr0) {
+                const nv_bfloat162 vb0 = __float22bfloat162_rn(y_ptr0[k2_base + so + tid4]);
+                const nv_bfloat162 vb1 = __float22bfloat162_rn(y_ptr0[k2_base + so + tid4 + 4]);
                 b0 = *reinterpret_cast<const uint32_t *>(&vb0);
                 b1 = *reinterpret_cast<const uint32_t *>(&vb1);
             }
@@ -791,17 +794,38 @@ static __global__ void mul_mat_bf16_tc_splitk(
                 "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
                 : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+
+            if constexpr (two_col_tiles) {
+                uint32_t c0 = 0u, c1 = 0u;
+                if (y_ptr1) {
+                    const nv_bfloat162 vc0 = __float22bfloat162_rn(y_ptr1[k2_base + so + tid4]);
+                    const nv_bfloat162 vc1 = __float22bfloat162_rn(y_ptr1[k2_base + so + tid4 + 4]);
+                    c0 = *reinterpret_cast<const uint32_t *>(&vc0);
+                    c1 = *reinterpret_cast<const uint32_t *>(&vc1);
+                }
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                    : "+f"(e0), "+f"(e1), "+f"(e2), "+f"(e3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(c0), "r"(c1));
+            }
         }
         __syncwarp();
         stage ^= 1;
     }
     cp_async_wait_all();
 
-    __shared__ float smem[4][16][8];
+    __shared__ float smem[4][16][two_col_tiles ? 16 : 8];
     smem[warp][groupID][2 * tid4 + 0]     = d0;
     smem[warp][groupID][2 * tid4 + 1]     = d1;
     smem[warp][groupID + 8][2 * tid4 + 0] = d2;
     smem[warp][groupID + 8][2 * tid4 + 1] = d3;
+    if constexpr (two_col_tiles) {
+        smem[warp][groupID][8 + 2 * tid4 + 0]     = e0;
+        smem[warp][groupID][8 + 2 * tid4 + 1]     = e1;
+        smem[warp][groupID + 8][8 + 2 * tid4 + 0] = e2;
+        smem[warp][groupID + 8][8 + 2 * tid4 + 1] = e3;
+    }
     __syncthreads();
 
     if (tid < 128) {
@@ -814,6 +838,17 @@ static __global__ void mul_mat_bf16_tc_splitk(
                 atomicAdd(&dst[(int64_t) c * stride_col_dst + row], sum);
             } else {
                 dst[(int64_t) c * stride_col_dst + row] = sum;
+            }
+        }
+        if constexpr (two_col_tiles) {
+            const int c1 = c + 8;
+            if (row < nrows && c1 < ncols_dst) {
+                const float sum1 = smem[0][r][c1] + smem[1][r][c1] + smem[2][r][c1] + smem[3][r][c1];
+                if constexpr (use_split_k) {
+                    atomicAdd(&dst[(int64_t) c1 * stride_col_dst + row], sum1);
+                } else {
+                    dst[(int64_t) c1 * stride_col_dst + row] = sum1;
+                }
             }
         }
     }
@@ -1017,9 +1052,9 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
-            // Patch 0047: Multi-CTA tiny-row F32 fast path (e.g. ffn_gate_inp_shexp [2048, 1] x 8 toks: 8 CTAs vs 1!)
+            // Patch 0047+0059: Multi-CTA tiny-row F32 fast path (e.g. ffn_gate_inp_shexp [2048, 1] x 2..16 toks!)
             if (!ids && !fusion && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-                ne01 >= 1 && ne01 <= 8 && ncols_dst >= 2 && ncols_dst <= 8 &&
+                ne01 >= 1 && ne01 <= 8 && ncols_dst >= 2 && ncols_dst <= 16 &&
                 ne00 >= 512 && (ne00 % 4) == 0 && (s01 % 4) == 0 && (stride_col_y % 4) == 0 &&
                 ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 16) == 0) {
                 const dim3 grid((unsigned) (ne01 * ncols_dst), 1, 1);
@@ -1029,21 +1064,22 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                     (int) s01, (int) stride_col_y, (int) stride_col_dst);
                 break;
             }
-            // Patch 0051 (Wave 5B): Fast float4 L2-cached F32 matmul for ffn_gate_inp [2048, 256] x 2..8 toks (100% deterministic FP32!)
+            // Patch 0051+0059: Fast float4 L2-cached F32 matmul for ffn_gate_inp [2048, 256] x 2..8 & 16 toks!
             if (!ids && !fusion && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-                ne01 >= 32 && ne01 <= 1024 && ncols_dst >= 2 && ncols_dst <= 8 &&
+                ne01 >= 32 && ne01 <= 1024 && ((ncols_dst >= 2 && ncols_dst <= 8) || ncols_dst == 16) &&
                 ne00 >= 512 && (ne00 % 512) == 0 && (s01 % 4) == 0 && (stride_col_y % 4) == 0 &&
                 ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 16) == 0) {
                 const dim3 grid((unsigned) ne01, 1, 1);
                 const dim3 blk(128, 1, 1);
                 switch ((int) ncols_dst) {
-                    case 2: mul_mat_f32_vec4_fast<2><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
-                    case 3: mul_mat_f32_vec4_fast<3><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
-                    case 4: mul_mat_f32_vec4_fast<4><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
-                    case 5: mul_mat_f32_vec4_fast<5><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
-                    case 6: mul_mat_f32_vec4_fast<6><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
-                    case 7: mul_mat_f32_vec4_fast<7><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
-                    case 8: mul_mat_f32_vec4_fast<8><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 2:  mul_mat_f32_vec4_fast<2><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 3:  mul_mat_f32_vec4_fast<3><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 4:  mul_mat_f32_vec4_fast<4><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 5:  mul_mat_f32_vec4_fast<5><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 6:  mul_mat_f32_vec4_fast<6><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 7:  mul_mat_f32_vec4_fast<7><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 8:  mul_mat_f32_vec4_fast<8><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
+                    case 16: mul_mat_f32_vec4_fast<16><<<grid, blk, 0, ctx.stream()>>>(src0_d, src1_d, dst_d, (int) ne00, (int) s01, (int) stride_col_y, (int) stride_col_dst); break;
                 }
                 break;
             }
@@ -1065,17 +1101,18 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                     ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());
                 break;
             }
-            // Patch 0047: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..8 (hc_ffn_down_inject [8192,260], ssm_beta_alpha [2048,64], indexer.k_proj [2048,128])
+            // Patch 0047+0059: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..16!
             static const bool bf16_tc_en = []() {
                 const char * e = getenv("GGML_CUDA_BF16_TC_FEW");
                 return !e || e[0] == '\0' || atoi(e) != 0;
             }();
             if (bf16_tc_en && ampere_mma_available(cc) && !ids && !fusion &&
                 ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-                ncols_dst >= 2 && ncols_dst <= 8 &&
+                ncols_dst >= 2 && ncols_dst <= 16 &&
                 ne00 >= 256 && (ne00 % 64) == 0 && (s01 % 8) == 0 && (stride_col_y % 2) == 0 &&
                 ((uintptr_t) src0_d % 16) == 0 && ((uintptr_t) src1_d % 8) == 0) {
                 const int n_rt  = (int) ((ne01 + 15) / 16);
+                const bool two_ct = (ncols_dst > 8);
                 const int n_k64 = (int) (ne00 / 64);
                 const int nsm   = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
                 int k_splits = 1;
@@ -1088,13 +1125,25 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 const dim3 blk(128, 1, 1);
                 if (k_splits > 1) {
                     CUDA_CHECK(cudaMemsetAsync(dst_d, 0, (size_t) ne01 * ncols_dst * sizeof(float), ctx.stream()));
-                    mul_mat_bf16_tc_splitk<true><<<grid, blk, 0, ctx.stream()>>>(
-                        src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
-                        (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
+                    if (two_ct) {
+                        mul_mat_bf16_tc_splitk<true, true><<<grid, blk, 0, ctx.stream()>>>(
+                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                            (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
+                    } else {
+                        mul_mat_bf16_tc_splitk<true, false><<<grid, blk, 0, ctx.stream()>>>(
+                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                            (int) s01, (int) stride_col_y, (int) stride_col_dst, k_splits);
+                    }
                 } else {
-                    mul_mat_bf16_tc_splitk<false><<<grid, blk, 0, ctx.stream()>>>(
-                        src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
-                        (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
+                    if (two_ct) {
+                        mul_mat_bf16_tc_splitk<false, true><<<grid, blk, 0, ctx.stream()>>>(
+                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                            (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
+                    } else {
+                        mul_mat_bf16_tc_splitk<false, false><<<grid, blk, 0, ctx.stream()>>>(
+                            src0_d, src1_d, dst_d, (int) ne00, (int) ne01, (int) ncols_dst,
+                            (int) s01, (int) stride_col_y, (int) stride_col_dst, 1);
+                    }
                 }
                 break;
             }
@@ -1226,7 +1275,10 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
                 }();
                 if (mmvf_small_rows && ampere_mma_available(cc) && src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
-                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                        src0_ne[2]*src0_ne[3] == 1 &&
+                        (ne11 <= MMVF_MAX_BATCH_SIZE ||
+                         (ggml_cuda_is_aligned(src0, 16) && ne11 <= 16 && src0_ne[1] <= 8 && (src0_ne[0] % 4) == 0 && (src0_nb[1] % 16) == 0) ||
+                         (ggml_cuda_is_aligned(src0, 16) && ne11 == 16 && src0_ne[1] >= 32 && (src0_ne[0] % 512) == 0 && (src0_nb[1] % 16) == 0))) {
                     return true;
                 }
                 if (ampere_mma_available(cc)) {
@@ -1287,20 +1339,22 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
         case GGML_TYPE_BF16:
             if (GGML_CUDA_CC_IS_NVIDIA(cc)) {
                 const bool src0_small = (src0_ne[1] <= 512 || src0_ne[2]*src0_ne[3] == 1);
-                // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
-                if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
-                    return ne11 <= MMVF_MAX_BATCH_SIZE;
-                }
-                // MMF tiles 32 rows per block, so a matrix of few rows leaves most SMs idle while MMVF runs a block
-                // per row: with a long enough K, MMVF wins for the small batches of speculative decoding as long as
-                // its work (rows x batch) stays small relative to the SM count, with a budget that grows with K
+                // Patch 0047+0060: Ampere BF16 Tensor-Core m16n8k16 Split-K fast path for ncols_dst=2..16!
+                // Check BEFORE !should_use_mmf early return so non-mult32 rows (e.g. hc_ffn_down_inject [8192, 260])
+                // and small-K wide matrices (hc_ffn_up [256, 8192]) bypass cuBLAS / 1-warp MMF cleanly!
                 static const bool mmvf_small_rows_bf16 = []() {
                     const char * e = getenv("GGML_CUDA_MMVF_SMALL_ROWS");
                     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
                 }();
-                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
-                        src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
+                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[2]*src0_ne[3] == 1 &&
+                        src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
+                        (ne11 <= MMVF_MAX_BATCH_SIZE ||
+                         (ggml_cuda_is_aligned(src0, 16) && ne11 <= 16 && type_src1 == GGML_TYPE_F32 && (src0_ne[0] % 64) == 0 && (src0_nb[1] % 16) == 0))) {
                     return true;
+                }
+                // MMF needs full row tiles, for other row counts MMVF still beats cuBLAS at small batch size
+                if (src0_small && !ggml_cuda_should_use_mmf(type_src0, cc, warp_size, src0_ne, src0_nb, ne11, /*mul_mat_id =*/ false)) {
+                    return ne11 <= MMVF_MAX_BATCH_SIZE;
                 }
                 if (src0_small && src0_ne[0] >= 1024) {
                     const bool    blackwell = cc >= GGML_CUDA_CC_BLACKWELL;

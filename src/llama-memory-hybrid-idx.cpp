@@ -240,6 +240,20 @@ bool llama_memory_hybrid_idx::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_po
 }
 
 void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) {
+    // Incremental suffix sync (p0 > 0, p1 < 0) in unified mode: dst already shares [0, p0) with src,
+    // so only replace dst's [p0, inf) suffix in attn/idx caches in O(delta) and sync the O(1) recurrent tail!
+    if (p0 > 0 && p1 < 0 && mem_idx && mem_idx->get_n_stream() == 1 && get_mem_attn()->get_n_stream() == 1 &&
+        seq_id_src >= 0 && seq_id_dst >= 0 &&
+        seq_id_src < (llama_seq_id) LLAMA_MAX_SEQ && seq_id_dst < (llama_seq_id) LLAMA_MAX_SEQ) {
+        get_mem_recr()->seq_cp(seq_id_src, seq_id_dst, -1, -1);
+        get_mem_attn()->seq_rm(seq_id_dst, p0, -1);
+        get_mem_attn()->seq_cp(seq_id_src, seq_id_dst, p0, -1);
+        mem_idx->seq_rm(seq_id_dst, p0, -1);
+        mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, -1);
+        mem_idx_stale_set(seq_id_dst, p0);
+        return;
+    }
+
     // only whole sequences are copied: the recurrent state ignores the range, and a shared cell holds a single pool grouping
     GGML_ASSERT(p0 <= 0 && p1 < 0 && "partial seq_cp is not supported");
 
@@ -247,9 +261,19 @@ void llama_memory_hybrid_idx::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_i
 
     if (mem_idx) {
         mem_idx->seq_cp(seq_id_src, seq_id_dst, p0, p1);
-        // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
-        // pooled keys, the destination rebuilds its layout and re-pools into the same rows
-        mem_idx_stale_set(seq_id_dst, 0);
+        if (mem_idx->get_n_stream() == 1 && seq_id_src >= 0 && seq_id_dst >= 0 &&
+            seq_id_src < (llama_seq_id) LLAMA_MAX_SEQ && seq_id_dst < (llama_seq_id) LLAMA_MAX_SEQ) {
+            // Unified indexer cache: seq_id_dst shares seq_id_src's exact cells and already-computed pooled rep rows.
+            // Rebuilding only seq_id_dst's CPU layout and inheriting seq_id_src's staleness avoids re-pooling the entire
+            // prefix on every speculative tree step (keeping n_new_g stable for CUDA Graph reuse) and prevents
+            // compact_idx from clobbering pre-computed pooled keys from its 4096-row raw ring.
+            kpool_layout_invalidate(seq_id_dst);
+            mem_idx_stale[seq_id_dst] = mem_idx_stale[seq_id_src];
+        } else {
+            // a whole sequence copy gives the destination the source's pools, rep rows included: the source keeps its
+            // pooled keys, the destination rebuilds its layout and re-pools into the same rows
+            mem_idx_stale_set(seq_id_dst, 0);
+        }
     }
 }
 
@@ -442,6 +466,7 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 
     uint32_t n_pool_real = 0;
     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+    uint32_t n_seqs_ub   = 1; // distinct sequences in this ubatch (aligns kpool_pad quantum with n_kv=256!)
     uint32_t n_new       = 0;
     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
 
@@ -453,8 +478,10 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 namespace {
 
 // The last padded pool is always unused.
-uint32_t kpool_pad(uint32_t n_pool) {
-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
+// Scale padding quantum by n_seqs_ub (64 for 1 seq, 128 for 2 seqs) so n_pool stays 100% in phase with n_kv (256 tokens)!
+uint32_t kpool_pad(uint32_t n_pool, uint32_t n_seqs = 1u) {
+    const uint32_t step = 64u * std::max<uint32_t>(1u, n_seqs);
+    return std::max<uint32_t>(step, GGML_PAD(n_pool + 1, step));
 }
 
 // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
@@ -661,6 +688,7 @@ llama_memory_hybrid_idx_context::llama_memory_hybrid_idx_context(llama_memory_hy
         GGML_ASSERT(n_pool_max <= UINT32_MAX - 64);
         st.n_pool_real = std::max(st.n_pool_real, uint32_t(n_pool_max));
         st.n_pool_ub   = st.n_pool_real;
+        st.n_seqs_ub   = std::max<uint32_t>(1u, idx->get_n_seq_max());
         // Patch 0059: In compact_idx mode, the raw ring holds only COMPACT_RAW_RING (4096) tokens,
         // so reserving n_new = n_pool_real (e.g. 2.1M @ 8.39M) wastes 5+ GiB of worst-case GPU
         // compute buffer (pushing 36 GB Macs over the 27 GiB IOGPU wired cap!). Cap reserve's
@@ -883,6 +911,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
 
     // the indexer scores only the pools of the ubatch's sequences
     st.n_pool_ub = 0;
+    st.n_seqs_ub = std::max<uint32_t>(1u, ubatch.n_seqs_unq);
     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
     }
@@ -962,7 +991,8 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
-    return kpool_pad(kpool_cur().n_pool_ub);
+    const auto & st = kpool_cur();
+    return kpool_pad(st.n_pool_ub, st.n_seqs_ub);
 }
 
 uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
@@ -1001,7 +1031,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     const auto & lay = mem->kpool_layout_get();
 
     const uint32_t n_tokens = ubatch->n_tokens;
-    const uint32_t n_pool   = kpool_pad(st.n_pool_ub);
+    const uint32_t n_pool   = kpool_pad(st.n_pool_ub, st.n_seqs_ub);
     const bool     fill_pcell = (pool_cells->ne[0] == (int64_t) n_pool);
     const bool     id_pidx    = (pool_idxs->ne[1] == 1 && n_pool > 1);
     const bool     compact_mask = (pool_mask->type == GGML_TYPE_I32 && pool_mask->ne[0] == 2);

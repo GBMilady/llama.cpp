@@ -3086,7 +3086,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
                 const int64_t ncols_eff = ids ? ids->ne[1] : src1->ne[1];
                 const bool type_ok = (src0->type == GGML_TYPE_Q4_K) || (src0->type == GGML_TYPE_Q8_0 && !ids);
-                if (mmq_few_glu_en && type_ok && ncols_eff <= 8 &&
+                if (mmq_few_glu_en && type_ok && (ids ? (ncols_eff <= 24) : (ncols_eff <= 8)) &&
                     ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU &&
                     !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0) &&
                     gate->src[0]->type == src0->type && ggml_are_same_stride(gate->src[0], src0) &&

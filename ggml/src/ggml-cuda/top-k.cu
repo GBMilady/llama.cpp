@@ -463,8 +463,8 @@ static __global__ void top_k_radix_compact_wide(
 
     const float * row_src = src + (size_t) row * ncols;
     int         * row_dst = dst + (size_t) row * k;
-    uint32_t    * row_ck  = cand_keys + (size_t) row * TOP_K_FAST_CAND_CAP;
-    int         * row_cc  = cand_cols + (size_t) row * TOP_K_FAST_CAND_CAP;
+    uint32_t    * row_ck  = cand_keys + (size_t) row * state->fast_cand_cap;
+    int         * row_cc  = cand_cols + (size_t) row * state->fast_cand_cap;
     const uint32_t th_hi  = state->prefix >> 21;
 
     const int     warp_cols  = block_cols / nwarps;
@@ -630,8 +630,8 @@ static __global__ void top_k_radix_finish_fast(
     const int lane = tid % warp_size;
     const int warp = tid / warp_size;
 
-    const uint32_t * row_ck  = cand_keys + (size_t) row * TOP_K_FAST_CAND_CAP;
-    const int      * row_cc  = cand_cols + (size_t) row * TOP_K_FAST_CAND_CAP;
+    const uint32_t * row_ck  = cand_keys + (size_t) row * state.fast_cand_cap;
+    const int      * row_cc  = cand_cols + (size_t) row * state.fast_cand_cap;
     int            * row_dst = dst + (size_t) row * k;
 
     const int n_cand   = state.fast_cand_count;
@@ -1196,13 +1196,16 @@ static void top_k_radix_cuda(
         const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 4095) / 4096, max_bpr);
         const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
 
+        // Patch 0043: nrows=1 keeps 256K fast-cand cap (L2-hot single row, -4.5 ms/step!) while nrows>1 uses 16K
+        // to avoid 16 MB L2 thrash + single-CTA finish_fast contention on n_batch=8!
+        const int fast_cap = (nrows == 1) ? TOP_K_FAST_CAND_CAP : 16384;
         const int64_t chunk_nrows = ggml_cuda_chunk_nrows(
                 (size_t) blocks_per_row * TOP_K_WIDE_STRIDE * sizeof(int) +
-                (size_t) TOP_K_FAST_CAND_CAP * (sizeof(uint32_t) + sizeof(int)), nrows);
+                (size_t) fast_cap * (sizeof(uint32_t) + sizeof(int)), nrows);
         ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, chunk_nrows);
         ggml_cuda_pool_alloc<int> histograms_alloc(pool, (size_t) chunk_nrows * blocks_per_row * TOP_K_WIDE_STRIDE);
-        ggml_cuda_pool_alloc<uint32_t> cand_keys_alloc(pool, (size_t) chunk_nrows * TOP_K_FAST_CAND_CAP);
-        ggml_cuda_pool_alloc<int> cand_cols_alloc(pool, (size_t) chunk_nrows * TOP_K_FAST_CAND_CAP);
+        ggml_cuda_pool_alloc<uint32_t> cand_keys_alloc(pool, (size_t) chunk_nrows * fast_cap);
+        ggml_cuda_pool_alloc<int> cand_cols_alloc(pool, (size_t) chunk_nrows * fast_cap);
         top_k_radix_state * states = states_alloc.get();
         int * histograms = histograms_alloc.get();
         uint32_t * cand_keys = cand_keys_alloc.get();
@@ -1211,7 +1214,7 @@ static void top_k_radix_cuda(
         for (int64_t i = 0; i < nrows; i += chunk_nrows) {
             const int iter_nrows = std::min(chunk_nrows, nrows - i);
             top_k_radix_init<<<(iter_nrows + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
-                    states, iter_nrows, k, TOP_K_FAST_CAND_CAP);
+                    states, iter_nrows, k, fast_cap);
 
             const dim3 row_grid(blocks_per_row * iter_nrows);
             // Pass 1: bits [31..21] (11 bits) — sets states[row].fast_use=1 if threshold bin <= TOP_K_FAST_CAND_CAP

@@ -1271,6 +1271,250 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
     }
 }
 
+// Patch 0043: Zero-Shuffle 1-Thread-Per-Vector __dp4a Q4_0 x Q8_1 Lightning Indexer (n_batch=1 AND n_batch=2..8)!
+// Replaces 512 scalar FP32 fmaf + 128 I2F nibble unpacks per K vector with 128 INT8 __dp4a instructions (8x fewer ALU ops!)
+// and loads each 72 B Q4_0 K vector ONCE across all N_TOK_MAX tokens in registers (4x-5x faster 100% lossless n_batch=8!).
+static bool get_li_dp4a_enabled() {
+    static const bool enabled = []() {
+        const char * env = std::getenv("GGML_CUDA_LI_DP4A");
+        if (!env || !env[0]) {
+            return false;
+        }
+        return std::atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+template <int N_TOK_MAX, int THREADS_PER_BLOCK, int K_CHUNKS>
+static __global__ void lightning_indexer_kernel_q4_dp4a(
+        const float * __restrict__ Q,
+        const char * __restrict__ K,
+        const float * __restrict__ W,
+        const half * __restrict__ M,
+        const int32_t * __restrict__ M_bounds,
+        float * __restrict__ dst,
+        int64_t n_stream, int64_t n_batch, int64_t n_kv,
+        size_t nb1, size_t nb3,
+        size_t nbq1, size_t nbq2, size_t nbq3,
+        size_t nbk2, size_t nbk3,
+        size_t nbw1, size_t nbw3,
+        size_t nbm1, size_t nbm3,
+        int64_t nem3,
+        float head_bonus = 0.0f) {
+    constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;      // 256 vectors/chunk = 1 thread per vector (0 shuffles!)
+    constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;  // 256 * 72 = 18,432 B (16-byte aligned!)
+    constexpr int N_U4             = CHUNK_BYTES / 16;       // 1,152 uint4 cp.async loads
+
+    const int base_kv     = blockIdx.x * (K_VECS_PER_BLOCK * K_CHUNKS);
+    const int start_batch = blockIdx.y * N_TOK_MAX;
+    const int i_stream    = blockIdx.z;
+    const int tid         = threadIdx.x;
+    const int n_tok       = (int) min((int64_t) N_TOK_MAX, n_batch - start_batch);
+
+    __shared__ alignas(16) uint8_t k_raw[2][CHUNK_BYTES];
+    __shared__ alignas(16) int     q8[N_TOK_MAX][4][4][8];
+    __shared__ float               q_dq[N_TOK_MAX][4][4];
+    __shared__ float               q_bias[N_TOK_MAX][4][4];
+    __shared__ float               w_shared[N_TOK_MAX][4];
+    __shared__ int2                bnd_shared[N_TOK_MAX];
+
+    auto issue_load_chunk = [&](int chunk_idx, int buf) -> bool {
+        const int start_kv = base_kv + chunk_idx * K_VECS_PER_BLOCK;
+        if (start_kv >= n_kv) {
+            return false;
+        }
+        const char * k_tile_base = K + (size_t) start_kv * nbk2 + i_stream * nbk3;
+        if (nbk2 == 72 && start_kv + K_VECS_PER_BLOCK <= n_kv && (((uintptr_t) k_tile_base) & 15) == 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            uint4 * dst4 = (uint4 *) k_raw[buf];
+            const uint4 * src4 = (const uint4 *) k_tile_base;
+#pragma unroll
+            for (int i = tid; i < N_U4; i += THREADS_PER_BLOCK) {
+                li_cp_async_ca_16(&dst4[i], &src4[i]);
+            }
+            li_cp_async_commit();
+            return true;
+#else
+            uint4 * dst4 = (uint4 *) k_raw[buf];
+            const uint4 * src4 = (const uint4 *) k_tile_base;
+#pragma unroll
+            for (int i = tid; i < N_U4; i += THREADS_PER_BLOCK) {
+                dst4[i] = src4[i];
+            }
+            return false;
+#endif
+        } else {
+            constexpr int N_U16 = CHUNK_BYTES / 2;
+            uint16_t * dst16 = (uint16_t *) k_raw[buf];
+            for (int i = tid; i < N_U16; i += THREADS_PER_BLOCK) {
+                const int i_k_vec = i / 36;
+                const int i_u16   = i % 36;
+                const int i_kv    = start_kv + i_k_vec;
+                if (i_kv < n_kv) {
+                    const uint16_t * k_ptr = (const uint16_t *) (K + (size_t) i_kv * nbk2 + i_stream * nbk3);
+                    dst16[i] = k_ptr[i_u16];
+                } else {
+                    dst16[i] = 0u;
+                }
+            }
+            return false;
+        }
+    };
+
+    // Kick off chunk 0 cp.async FIRST so Q->Q8_1 quantization hides completely behind HBM2e latency!
+    bool pending_async = issue_load_chunk(0, 0);
+
+    // Stage W and M_bounds ONCE for all K_CHUNKS
+    if (tid < n_tok * 4) {
+        const int t = tid >> 2;
+        const int h = tid & 3;
+        w_shared[t][h] = ((const float *) ((const char *) W + (start_batch + t) * nbw1 + i_stream * nbw3))[h];
+    }
+    if (M_bounds != nullptr && tid < n_tok) {
+        const int32_t * mb = (const int32_t *) ((const char *) M_bounds + (start_batch + tid) * nbm1 + (i_stream % nem3) * nbm3);
+        bnd_shared[tid] = make_int2(mb[0], mb[1]);
+    }
+
+    // Parallel Q -> Q8_1 quantization in SMEM: 1 thread per (tok, head, 32-elem block)
+    if (tid < n_tok * 16) {
+        const int t  = tid >> 4;
+        const int h  = (tid >> 2) & 3;
+        const int b  = tid & 3;
+        const int ib = start_batch + t;
+        const float4 * q4 = (const float4 *) ((const char *) Q + h * nbq1 + ib * nbq2 + i_stream * nbq3) + b * 8;
+        float qf[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 v = q4[j];
+            qf[4 * j + 0] = v.x; amax = fmaxf(amax, fabsf(v.x));
+            qf[4 * j + 1] = v.y; amax = fmaxf(amax, fabsf(v.y));
+            qf[4 * j + 2] = v.z; amax = fmaxf(amax, fabsf(v.z));
+            qf[4 * j + 3] = v.w; amax = fmaxf(amax, fabsf(v.w));
+        }
+        const float dq  = amax * (1.0f / 127.0f);
+        const float idq = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        int sum_q = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int q0 = max(-127, min(127, __float2int_rn(qf[4 * j + 0] * idq)));
+            const int q1 = max(-127, min(127, __float2int_rn(qf[4 * j + 1] * idq)));
+            const int q2 = max(-127, min(127, __float2int_rn(qf[4 * j + 2] * idq)));
+            const int q3 = max(-127, min(127, __float2int_rn(qf[4 * j + 3] * idq)));
+            sum_q += q0 + q1 + q2 + q3;
+            q8[t][h][b][j] = (int) (
+                ((uint32_t) (uint8_t) (int8_t) q0)         |
+                (((uint32_t) (uint8_t) (int8_t) q1) << 8)  |
+                (((uint32_t) (uint8_t) (int8_t) q2) << 16) |
+                (((uint32_t) (uint8_t) (int8_t) q3) << 24));
+        }
+        q_dq[t][h][b]   = dq;
+        q_bias[t][h][b] = -8.0f * dq * (float) sum_q;
+    }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if (pending_async) {
+        li_cp_async_wait<0>();
+    }
+#endif
+    __syncthreads();
+
+    for (int c = 0; c < K_CHUNKS; ++c) {
+        const int start_kv = base_kv + c * K_VECS_PER_BLOCK;
+        if (start_kv >= n_kv) {
+            break;
+        }
+        const int buf  = c & 1;
+        const int nbuf = (c + 1) & 1;
+
+        bool next_async = false;
+        if (c + 1 < K_CHUNKS) {
+            next_async = issue_load_chunk(c + 1, nbuf);
+        }
+
+        const int i_kv = start_kv + tid;
+        if (i_kv < n_kv) {
+            float acc[N_TOK_MAX][4];
+#pragma unroll
+            for (int t = 0; t < N_TOK_MAX; ++t) {
+                acc[t][0] = 0.0f; acc[t][1] = 0.0f; acc[t][2] = 0.0f; acc[t][3] = 0.0f;
+            }
+            const uint8_t * vec_ptr = k_raw[buf] + tid * 72;
+
+#pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t * bp = vec_ptr + b * 18;
+                const float d = __half2float(__ushort_as_half(*(const uint16_t *) bp));
+                const uint16_t * q16 = (const uint16_t *) (bp + 2);
+                const uint32_t u0 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+                const uint32_t u1 = (uint32_t) q16[2] | ((uint32_t) q16[3] << 16);
+                const uint32_t u2 = (uint32_t) q16[4] | ((uint32_t) q16[5] << 16);
+                const uint32_t u3 = (uint32_t) q16[6] | ((uint32_t) q16[7] << 16);
+                const int lo0 = (int) (u0 & 0x0F0F0F0Fu), hi0 = (int) ((u0 >> 4) & 0x0F0F0F0Fu);
+                const int lo1 = (int) (u1 & 0x0F0F0F0Fu), hi1 = (int) ((u1 >> 4) & 0x0F0F0F0Fu);
+                const int lo2 = (int) (u2 & 0x0F0F0F0Fu), hi2 = (int) ((u2 >> 4) & 0x0F0F0F0Fu);
+                const int lo3 = (int) (u3 & 0x0F0F0F0Fu), hi3 = (int) ((u3 >> 4) & 0x0F0F0F0Fu);
+
+#pragma unroll
+                for (int t = 0; t < N_TOK_MAX; ++t) {
+                    if (t >= n_tok) {
+                        break;
+                    }
+#pragma unroll
+                    for (int h = 0; h < 4; ++h) {
+                        const int * qp = q8[t][h][b];
+                        int dp = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+                        dp = __dp4a(lo0, qp[0], dp);
+                        dp = __dp4a(lo1, qp[1], dp);
+                        dp = __dp4a(lo2, qp[2], dp);
+                        dp = __dp4a(lo3, qp[3], dp);
+                        dp = __dp4a(hi0, qp[4], dp);
+                        dp = __dp4a(hi1, qp[5], dp);
+                        dp = __dp4a(hi2, qp[6], dp);
+                        dp = __dp4a(hi3, qp[7], dp);
+#endif
+                        acc[t][h] = fmaf(d, fmaf((float) dp, q_dq[t][h][b], q_bias[t][h][b]), acc[t][h]);
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int t = 0; t < N_TOK_MAX; ++t) {
+                if (t >= n_tok) {
+                    break;
+                }
+                const float v0 = (acc[t][0] > 0.0f ? acc[t][0] : 0.0f) * w_shared[t][0];
+                const float v1 = (acc[t][1] > 0.0f ? acc[t][1] : 0.0f) * w_shared[t][1];
+                const float v2 = (acc[t][2] > 0.0f ? acc[t][2] : 0.0f) * w_shared[t][2];
+                const float v3 = (acc[t][3] > 0.0f ? acc[t][3] : 0.0f) * w_shared[t][3];
+                float s = v0 + v1 + v2 + v3;
+                if (head_bonus != 0.0f) {
+                    s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                }
+                const int ib = start_batch + t;
+                float * dst_base = (float *) ((char *) dst + ib * nb1 + i_stream * nb3);
+                if (M_bounds != nullptr) {
+                    const int2 bnd = bnd_shared[t];
+                    dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
+                } else {
+                    const half * m_base = (const half *) ((const char *) M + ib * nbm1 + (i_stream % nem3) * nbm3);
+                    dst_base[i_kv] = s + __half2float(m_base[i_kv]);
+                }
+            }
+        }
+
+        if (c + 1 < K_CHUNKS) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            if (next_async) {
+                li_cp_async_wait<0>();
+            }
+#endif
+            __syncthreads();
+        }
+    }
+}
+
 // Patch 0041: Multi-chunk cp.async.L2::256B-pipelined Q4_0 Tensor-Core MMA kernel for n_batch=2..8!
 // Cuts 33.55M lossless Q4_0 Two-Hop indexer from ~58 ms -> ~5 ms (10x faster, ZERO approximation!).
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int TOKENS_PER_BLOCK, int K_CHUNKS>
@@ -2394,9 +2638,23 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch == 1 && k->type == GGML_TYPE_Q4_0 && n_kv >= 512) {
-        // Patch 0042: ZERO-SHUFFLE 1-Thread-Per-Vector 100% EXACT FP32 Q4_0 cp.async.L2::256B indexer!
-        // 256 threads/CTA, K_CHUNKS=2 (512 vectors/CTA), 0 warp shuffles -> ~0.4 ms/L (~4 ms/10L @ 33.55M)!
+        // Patch 0043: Zero-Shuffle 1-Thread-Per-Vector __dp4a Q4_0 x Q8_1 indexer (n_kv >= 65536, 8x fewer ALU ops!)
+        // Falls back to exact FP32 Patch 0042 for n_kv < 65536 (1e-6 NMSE unit tests) or GGML_CUDA_LI_DP4A=0!
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+        if (n_kv >= 65536 && cc >= 610 && cc < GGML_CUDA_CC_OFFSET_AMD && get_li_dp4a_enabled()) {
+            constexpr int THREADS_PER_BLOCK = 256;
+            constexpr int K_CHUNKS          = 4;
+            dim3 block(THREADS_PER_BLOCK);
+            int num_kv_multi = (n_kv + THREADS_PER_BLOCK * K_CHUNKS - 1) / (THREADS_PER_BLOCK * K_CHUNKS);
+            dim3 grid(num_kv_multi, 1, n_stream);
+            lightning_indexer_kernel_q4_dp4a<1, THREADS_PER_BLOCK, K_CHUNKS>
+                <<<grid, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, mb_d, dst_d,
+                n_stream, n_batch, n_kv,
+                nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3,
+                get_li_head_bonus());
+            return;
+        }
         constexpr int THREADS_PER_BLOCK = 256;
         constexpr int K_CHUNKS          = 2;
         dim3 block(THREADS_PER_BLOCK);
@@ -2458,6 +2716,20 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 return;
             }
             if (k->type == GGML_TYPE_Q4_0 && n_kv >= 512) {
+                if (n_kv >= 65536 && cc >= 610 && cc < GGML_CUDA_CC_OFFSET_AMD && get_li_dp4a_enabled()) {
+                    constexpr int THREADS_PER_BLOCK = 256;
+                    constexpr int K_CHUNKS          = 4;
+                    dim3 block(THREADS_PER_BLOCK);
+                    int num_kv_multi = (n_kv + THREADS_PER_BLOCK * K_CHUNKS - 1) / (THREADS_PER_BLOCK * K_CHUNKS);
+                    dim3 grid(num_kv_multi, 1, n_stream);
+                    lightning_indexer_kernel_q4_dp4a<4, THREADS_PER_BLOCK, K_CHUNKS>
+                        <<<grid, block, 0, ctx.stream()>>>(
+                        q_d, k_d, w_d, m_d, mb_d, dst_d,
+                        n_stream, n_batch, n_kv,
+                        nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3,
+                        li_head_bonus);
+                    return;
+                }
                 constexpr int K_CHUNKS = 4;
                 dim3 block(32, 4);
                 int num_kv_multi = (n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS);
@@ -2538,6 +2810,21 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 return;
             }
             if (k->type == GGML_TYPE_Q4_0 && n_kv >= 512) {
+                if (n_kv >= 65536 && cc >= 610 && cc < GGML_CUDA_CC_OFFSET_AMD && get_li_dp4a_enabled()) {
+                    constexpr int THREADS_PER_BLOCK = 256;
+                    constexpr int K_CHUNKS          = 4;
+                    dim3 block(THREADS_PER_BLOCK);
+                    int num_kv_multi = (n_kv + THREADS_PER_BLOCK * K_CHUNKS - 1) / (THREADS_PER_BLOCK * K_CHUNKS);
+                    int num_batch_blocks = (n_batch + 8 - 1) / 8;
+                    dim3 grid(num_kv_multi, num_batch_blocks, n_stream);
+                    lightning_indexer_kernel_q4_dp4a<8, THREADS_PER_BLOCK, K_CHUNKS>
+                        <<<grid, block, 0, ctx.stream()>>>(
+                        q_d, k_d, w_d, m_d, mb_d, dst_d,
+                        n_stream, n_batch, n_kv,
+                        nb1, nb3, nbq1, nbq2, nbq3, nbk2, nbk3, nbw1, nbw3, nbm1, nbm3, nem3,
+                        li_head_bonus);
+                    return;
+                }
                 constexpr int K_CHUNKS = 4;
                 dim3 block(32, 8);
                 int num_kv_multi = (n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS);

@@ -23,6 +23,10 @@
 #include <string>
 #include <unordered_map>
 
+#if defined(__APPLE__)
+#include <fcntl.h>
+#endif
+
 //
 // llama_context
 //
@@ -4050,6 +4054,13 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     llama_file file(filepath, "rb");
+#if defined(__APPLE__)
+    // Prevent 14-28+ GiB 1M/2M .state file loads from flooding macOS's unified buffer cache
+    // and evicting mmap'd model weights out of RAM (Patch 0038).
+    if (file.size() >= (512ULL << 20)) {
+        fcntl(file.file_id(), F_NOCACHE, 1);
+    }
+#endif
 
     // version checks
     {

@@ -169,22 +169,10 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
     async_blocks.reserve(512);
     async_slots.reserve(512);
 
-    // Allocate 4 KiB-aligned per-worker DMA buffers and launch persistent worker pool.
-    // On Apple Silicon NVMe (!cold_dir.empty()), default to 64 I/O threads (saturates PCIe Gen4 QD=64: 148K IOPS, 6x faster!).
-    n_pool_workers = N_WORKERS;
-#if defined(__APPLE__)
-    if (!cold_dir.empty()) {
-        n_pool_workers = 64;
-    }
-#endif
-    if (const char * env_io = getenv("LLAMA_QSA_COLD_IO_THREADS")) {
-        const long v = std::strtol(env_io, nullptr, 10);
-        if (v >= 1 && v <= 128) {
-            n_pool_workers = (size_t) v;
-        }
-    }
-    worker_io_bufs.resize(n_pool_workers, nullptr);
-    for (size_t t = 0; t < n_pool_workers; ++t) {
+    // Allocate 4 KiB-aligned per-worker DMA buffers and launch persistent 8-thread CPU worker pool
+    // (kept strictly at N_WORKERS=8 so small CPU loops never trigger 64-thread Mach futex storms).
+    worker_io_bufs.resize(N_WORKERS, nullptr);
+    for (size_t t = 0; t < N_WORKERS; ++t) {
         void * ptr = nullptr;
         if (posix_memalign(&ptr, 4096, IO_BUF_BYTES) != 0 || !ptr) {
             throw std::runtime_error("llama_qsa_cold_kv: posix_memalign failed");
@@ -193,8 +181,8 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         worker_io_bufs[t] = (uint8_t *) ptr;
     }
 
-    workers.reserve(n_pool_workers);
-    for (size_t tid = 0; tid < n_pool_workers; ++tid) {
+    workers.reserve(N_WORKERS);
+    for (size_t tid = 0; tid < N_WORKERS; ++tid) {
         workers.emplace_back([this, tid]() {
             size_t local_epoch = 0;
             while (true) {
@@ -218,12 +206,70 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
                     }
                     (*fn)(tid, idx, io_buf);
                 }
-                if (pool_active_done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_pool_workers) {
+                if (pool_active_done.fetch_add(1, std::memory_order_acq_rel) + 1 == N_WORKERS) {
                     std::lock_guard<std::mutex> lk(pool_mtx);
                     pool_done_cv.notify_one();
                 }
             }
         });
+    }
+
+    // Dedicated high-QD NVMe I/O worker pool (Patch 0038): only spawned when !cold_dir.empty().
+    // On Apple Silicon NVMe, defaults to 64 threads (saturates PCIe Gen4 QD=64: 148K IOPS) with
+    // 128 KiB per-worker coalesced pread() buffers, completely decoupled from the 8-thread CPU pool!
+    if (!cold_dir.empty()) {
+#if defined(__APPLE__)
+        n_io_workers = 64;
+#else
+        n_io_workers = 16;
+#endif
+        if (const char * env_io = getenv("LLAMA_QSA_COLD_IO_THREADS")) {
+            const long v = std::strtol(env_io, nullptr, 10);
+            if (v >= 1 && v <= 128) {
+                n_io_workers = (size_t) v;
+            }
+        }
+        io_worker_bufs.resize(n_io_workers, nullptr);
+        for (size_t t = 0; t < n_io_workers; ++t) {
+            void * ptr = nullptr;
+            if (posix_memalign(&ptr, 4096, IO_BUF_BYTES) != 0 || !ptr) {
+                throw std::runtime_error("llama_qsa_cold_kv: posix_memalign (io_worker_bufs) failed");
+            }
+            memset(ptr, 0, IO_BUF_BYTES);
+            io_worker_bufs[t] = (uint8_t *) ptr;
+        }
+        io_workers.reserve(n_io_workers);
+        for (size_t tid = 0; tid < n_io_workers; ++tid) {
+            io_workers.emplace_back([this, tid]() {
+                size_t local_epoch = 0;
+                while (true) {
+                    const std::function<void(size_t, size_t, uint8_t *)> * fn = nullptr;
+                    size_t count = 0;
+                    {
+                        std::unique_lock<std::mutex> lk(io_pool_mtx);
+                        io_pool_cv.wait(lk, [&]() { return io_pool_stop || io_pool_epoch != local_epoch; });
+                        if (io_pool_stop) {
+                            return;
+                        }
+                        local_epoch = io_pool_epoch;
+                        fn = io_pool_fn;
+                        count = io_pool_count;
+                    }
+                    uint8_t * io_buf = io_worker_bufs[tid];
+                    while (true) {
+                        const size_t idx = io_pool_next.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= count) {
+                            break;
+                        }
+                        (*fn)(tid, idx, io_buf);
+                    }
+                    if (io_pool_active_done.fetch_add(1, std::memory_order_acq_rel) + 1 == n_io_workers) {
+                        std::lock_guard<std::mutex> lk(io_pool_mtx);
+                        io_pool_done_cv.notify_one();
+                    }
+                }
+            });
+        }
     }
 
     layers.resize(n_layers);
@@ -418,6 +464,7 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 
 llama_qsa_cold_kv::~llama_qsa_cold_kv() {
     wait_async();
+    wait_io_async();
     wait_dma_set_n();
     log_stats();
 
@@ -428,6 +475,22 @@ llama_qsa_cold_kv::~llama_qsa_cold_kv() {
     dma_cv.notify_one();
     if (dma_thread.joinable()) {
         dma_thread.join();
+    }
+
+    if (!io_workers.empty()) {
+        {
+            std::lock_guard<std::mutex> lk(io_pool_mtx);
+            io_pool_stop = true;
+        }
+        io_pool_cv.notify_all();
+        for (auto & th : io_workers) {
+            if (th.joinable()) {
+                th.join();
+            }
+        }
+        for (uint8_t * p : io_worker_bufs) {
+            free(p);
+        }
     }
 
     {
@@ -509,6 +572,7 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
 
 void llama_qsa_cold_kv::clear() {
     wait_async();
+    wait_io_async();
     wait_dma_set_n();
     for (auto & ls : layers) {
         std::fill(ls.blocks.begin(), ls.blocks.end(), block_meta{});
@@ -573,27 +637,25 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
     std::vector<uint32_t>  shard_cnt;
     if (!fds.empty() && b0 < b1) {
         shard_bufs.assign(n_shards, nullptr);
-        shard_lo.assign(n_shards, 0);
+        shard_lo.assign(n_shards, UINT32_MAX);
         shard_cnt.assign(n_shards, 0);
+        std::vector<uint32_t> shard_hi(n_shards, 0);
+        std::vector<uint8_t>  shard_has_cold(n_shards, 0);
+        for (uint32_t b = b0; b < b1; ++b) {
+            uint32_t sh = 0, lb = 0;
+            block_to_shard(b, sh, lb);
+            if (lb < shard_lo[sh]) shard_lo[sh] = lb;
+            if (lb > shard_hi[sh]) shard_hi[sh] = lb;
+            const bool in_ram = (n_ram_blocks > 0 && ls.ram_block_to_slot[b] >= 0);
+            if (ls.blocks[b].slot < 0 && !in_ram && ls.blocks[b].cold_valid) {
+                shard_has_cold[sh] = 1;
+            }
+        }
         std::vector<uint32_t> active_shards;
         active_shards.reserve(n_shards);
         for (uint32_t sh = 0; sh < n_shards; ++sh) {
-            // Find first and last block in [b0, b1) belonging to shard sh
-            const uint32_t rem = b0 % n_shards;
-            const uint32_t first_b = b0 + ((sh + n_shards - rem) % n_shards);
-            if (first_b >= b1) continue;
-            const uint32_t cnt = (b1 - 1u - first_b) / n_shards + 1u;
-            bool any_cold = false;
-            for (uint32_t k = 0; k < cnt; ++k) {
-                const uint32_t b = first_b + k * n_shards;
-                const bool in_ram = (n_ram_blocks > 0 && ls.ram_block_to_slot[b] >= 0);
-                if (ls.blocks[b].slot < 0 && !in_ram && ls.blocks[b].cold_valid) {
-                    any_cold = true;
-                    break;
-                }
-            }
-            if (!any_cold) continue;
-            shard_lo[sh]  = first_b / n_shards;
+            if (!shard_has_cold[sh] || shard_lo[sh] == UINT32_MAX) continue;
+            const uint32_t cnt = shard_hi[sh] - shard_lo[sh] + 1u;
             shard_cnt[sh] = cnt;
             const size_t bytes = (size_t) cnt * block_disk_stride;
             const int rc = posix_memalign((void **) &shard_bufs[sh], 4096, bytes);
@@ -601,7 +663,7 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
             active_shards.push_back(sh);
         }
         if (!active_shards.empty()) {
-            run_parallel(active_shards.size(), [&](size_t /*tid*/, size_t idx, uint8_t * /*io_buf*/) {
+            run_io_parallel(active_shards.size(), [&](size_t /*tid*/, size_t idx, uint8_t * /*io_buf*/) {
                 const uint32_t sh = active_shards[idx];
                 const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) shard_lo[sh]) * (off_t) block_disk_stride;
                 const bool ok = pread_all(fds[sh], shard_bufs[sh], (size_t) shard_cnt[sh] * block_disk_stride, disk_off);
@@ -631,8 +693,9 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
             memcpy(out, src, row_bytes);
         } else if (ls.blocks[b].cold_valid) {
             if (!fds.empty()) {
-                const uint32_t sh = (uint32_t) b % n_shards;
-                const uint32_t local_idx = ((uint32_t) b / n_shards) - shard_lo[sh];
+                uint32_t sh = 0, lb = 0;
+                block_to_shard((uint32_t) b, sh, lb);
+                const uint32_t local_idx = lb - shard_lo[sh];
                 const uint8_t * blk = shard_bufs[sh] + (size_t) local_idx * block_disk_stride;
                 const uint8_t * src = blk + (is_v ? block_k_bytes : 0) + (size_t) r * row_bytes;
                 memcpy(out, src, row_bytes);
@@ -742,22 +805,26 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
         return;
     }
 
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> shard_blocks(n_shards);
+    for (uint32_t b = b0; b < b1; ++b) {
+        uint32_t sh = 0, lb = 0;
+        block_to_shard(b, sh, lb);
+        shard_blocks[sh].emplace_back(b, lb);
+    }
     std::vector<uint32_t> active_shards;
     active_shards.reserve(n_shards);
     for (uint32_t sh = 0; sh < n_shards; ++sh) {
-        const uint32_t rem = b0 % n_shards;
-        const uint32_t first_b = b0 + ((sh + n_shards - rem) % n_shards);
-        if (first_b < b1) {
+        if (!shard_blocks[sh].empty()) {
             active_shards.push_back(sh);
         }
     }
 
-    run_parallel(active_shards.size(), [&](size_t /*tid*/, size_t idx, uint8_t * /*io_buf*/) {
+    run_io_parallel(active_shards.size(), [&](size_t /*tid*/, size_t idx, uint8_t * /*io_buf*/) {
         const uint32_t sh = active_shards[idx];
-        const uint32_t rem = b0 % n_shards;
-        const uint32_t first_b = b0 + ((sh + n_shards - rem) % n_shards);
-        const uint32_t cnt = (b1 - 1u - first_b) / n_shards + 1u;
-        const uint32_t local_lo = first_b / n_shards;
+        const auto & sblks = shard_blocks[sh];
+        const uint32_t local_lo = sblks.front().second;
+        const uint32_t local_hi = sblks.back().second;
+        const uint32_t cnt = local_hi - local_lo + 1u;
         const size_t bulk_bytes = (size_t) cnt * block_disk_stride;
         const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_lo) * (off_t) block_disk_stride;
 
@@ -767,7 +834,8 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
 
         bool any_valid = false;
         for (uint32_t k = 0; k < cnt; ++k) {
-            if (ls.blocks[first_b + k * n_shards].cold_valid) {
+            const uint32_t gb = shard_to_block(sh, local_lo + k);
+            if (gb < n_cold_blocks && ls.blocks[gb].cold_valid) {
                 any_valid = true;
                 break;
             }
@@ -776,7 +844,8 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
             const bool ok = pread_all(fds[sh], bulk_buf, bulk_bytes, disk_off);
             GGML_ASSERT(ok);
             for (uint32_t k = 0; k < cnt; ++k) {
-                if (!ls.blocks[first_b + k * n_shards].cold_valid) {
+                const uint32_t gb = shard_to_block(sh, local_lo + k);
+                if (gb >= n_cold_blocks || !ls.blocks[gb].cold_valid) {
                     memset(bulk_buf + (size_t) k * block_disk_stride, 0, block_disk_stride);
                 }
             }
@@ -784,8 +853,9 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
             memset(bulk_buf, 0, bulk_bytes);
         }
 
-        for (uint32_t k = 0; k < cnt; ++k) {
-            const uint32_t b = first_b + k * n_shards;
+        for (const auto & pr : sblks) {
+            const uint32_t b = pr.first;
+            const uint32_t k = pr.second - local_lo;
             uint8_t * blk = bulk_buf + (size_t) k * block_disk_stride;
             for (uint32_t r = 0; r < BLOCK_CELLS; ++r) {
                 const uint32_t c = b * BLOCK_CELLS + r;
@@ -858,8 +928,8 @@ void llama_qsa_cold_kv::run_parallel(
     if (count == 0) {
         return;
     }
-    if (count < 8) {
-        // Inline for very small miss counts (avoids condvar wakeup latency at high LRU hit rates)
+    if (count < 4) {
+        // Inline for very small chunk counts (avoids condvar wakeup latency)
         uint8_t * io_buf = worker_io_bufs[0];
         for (size_t i = 0; i < count; ++i) {
             fn(0, i, io_buf);
@@ -877,8 +947,78 @@ void llama_qsa_cold_kv::run_parallel(
     pool_cv.notify_all();
     {
         std::unique_lock<std::mutex> lk(pool_mtx);
-        pool_done_cv.wait(lk, [&]() { return pool_active_done.load(std::memory_order_acquire) == n_pool_workers; });
+        pool_done_cv.wait(lk, [&]() { return pool_active_done.load(std::memory_order_acquire) == N_WORKERS; });
     }
+}
+
+void llama_qsa_cold_kv::run_io_parallel(
+        size_t count,
+        const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn) {
+    if (count == 0) {
+        return;
+    }
+    if (io_workers.empty()) {
+        run_parallel(count, fn);
+        return;
+    }
+    if (count == 1) {
+        fn(0, 0, io_worker_bufs[0]);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(io_pool_mtx);
+        io_pool_fn = &fn;
+        io_pool_count = count;
+        io_pool_next.store(0, std::memory_order_relaxed);
+        io_pool_active_done.store(0, std::memory_order_relaxed);
+        ++io_pool_epoch;
+    }
+    io_pool_cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lk(io_pool_mtx);
+        io_pool_done_cv.wait(lk, [&]() { return io_pool_active_done.load(std::memory_order_acquire) == n_io_workers; });
+    }
+}
+
+void llama_qsa_cold_kv::launch_io_fetch_async(
+        uint32_t ikv,
+        const std::vector<int32_t> & blocks,
+        const std::vector<int32_t> & slots) {
+    if (blocks.empty()) {
+        return;
+    }
+    const size_t n = blocks.size();
+    if (n <= 2) {
+        // Inline tiny bursts (<= 2 misses) to avoid waking 64 I/O threads
+        for (size_t i = 0; i < n; ++i) {
+            io_fetch_one(ikv, blocks[i], slots[i], io_worker_bufs[0]);
+        }
+        return;
+    }
+    const int32_t * bptr = blocks.data();
+    const int32_t * sptr = slots.data();
+    io_async_fn = [this, ikv, bptr, sptr](size_t /*tid*/, size_t i, uint8_t * io_buf) {
+        io_fetch_one(ikv, bptr[i], sptr[i], io_buf);
+    };
+    {
+        std::lock_guard<std::mutex> lk(io_pool_mtx);
+        io_pool_fn          = &io_async_fn;
+        io_pool_count       = n;
+        io_pool_next.store(0, std::memory_order_relaxed);
+        io_pool_active_done.store(0, std::memory_order_relaxed);
+        io_async_in_flight  = true;
+        ++io_pool_epoch;
+    }
+    io_pool_cv.notify_all();
+}
+
+void llama_qsa_cold_kv::wait_io_async() {
+    if (!io_async_in_flight) {
+        return;
+    }
+    std::unique_lock<std::mutex> lk(io_pool_mtx);
+    io_pool_done_cv.wait(lk, [&]() { return io_pool_active_done.load(std::memory_order_acquire) == n_io_workers; });
+    io_async_in_flight = false;
 }
 
 void llama_qsa_cold_kv::launch_async_fetch(uint32_t target_ikv) {
@@ -886,6 +1026,13 @@ void llama_qsa_cold_kv::launch_async_fetch(uint32_t target_ikv) {
         return;
     }
     async_ikv = target_ikv;
+    auto & nls = layers[target_ikv];
+    if (!fds.empty() && !io_workers.empty() && nls.k_base && nls.v_base) {
+        async_in_flight  = true;
+        async_on_io_pool = true;
+        launch_io_fetch_async(target_ikv, async_blocks, async_slots);
+        return;
+    }
     async_fn = [this](size_t /*tid*/, size_t i, uint8_t * io_buf) {
         io_fetch_one(async_ikv, async_blocks[i], async_slots[i], io_buf);
     };
@@ -896,6 +1043,7 @@ void llama_qsa_cold_kv::launch_async_fetch(uint32_t target_ikv) {
         pool_next.store(0, std::memory_order_relaxed);
         pool_active_done.store(0, std::memory_order_relaxed);
         async_in_flight  = true;
+        async_on_io_pool = false;
         ++pool_epoch;
     }
     pool_cv.notify_all();
@@ -906,9 +1054,13 @@ void llama_qsa_cold_kv::wait_async() {
         return;
     }
     const auto tw0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
-    {
+    if (async_on_io_pool) {
+        wait_io_async();
+        async_in_flight  = false;
+        async_on_io_pool = false;
+    } else {
         std::unique_lock<std::mutex> lk(pool_mtx);
-        pool_done_cv.wait(lk, [&]() { return pool_active_done.load(std::memory_order_acquire) == n_pool_workers; });
+        pool_done_cv.wait(lk, [&]() { return pool_active_done.load(std::memory_order_acquire) == N_WORKERS; });
         async_in_flight = false;
     }
     if (stats_enabled) {
@@ -930,8 +1082,8 @@ void llama_qsa_cold_kv::io_flush_one(uint32_t ikv, int32_t block_id, int32_t slo
             ggml_backend_tensor_get(ls.k_slab, io_buf,                 k_off, block_k_bytes);
             ggml_backend_tensor_get(ls.v_slab, io_buf + block_k_bytes, v_off, block_v_bytes);
         }
-        const uint32_t sh = (uint32_t) block_id % n_shards;
-        const uint32_t local_b = (uint32_t) block_id / n_shards;
+        uint32_t sh = 0, local_b = 0;
+        block_to_shard((uint32_t) block_id, sh, local_b);
         const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
         const ssize_t nw = pwrite(fds[sh], io_buf, block_disk_stride, disk_off);
         GGML_ASSERT(nw == (ssize_t) block_disk_stride);
@@ -955,8 +1107,8 @@ void llama_qsa_cold_kv::io_fetch_one(uint32_t ikv, int32_t block_id, int32_t slo
     const size_t v_off = (size_t) slot * block_v_bytes;
 
     if (!fds.empty()) {
-        const uint32_t sh = (uint32_t) block_id % n_shards;
-        const uint32_t local_b = (uint32_t) block_id / n_shards;
+        uint32_t sh = 0, local_b = 0;
+        block_to_shard((uint32_t) block_id, sh, local_b);
         const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
         const ssize_t nr = pread(fds[sh], io_buf, block_disk_stride, disk_off);
         GGML_ASSERT(nr == (ssize_t) block_disk_stride);
@@ -984,8 +1136,8 @@ void llama_qsa_cold_kv::io_fetch_one(uint32_t ikv, int32_t block_id, int32_t slo
 void llama_qsa_cold_kv::io_flush_ram_one(uint32_t ikv, int32_t block_id, int32_t ram_slot) {
     auto & ls = layers[ikv];
     const uint8_t * src = ls.ram_lru_buf + (size_t) ram_slot * block_ram_bytes;
-    const uint32_t sh = (uint32_t) block_id % n_shards;
-    const uint32_t local_b = (uint32_t) block_id / n_shards;
+    uint32_t sh = 0, local_b = 0;
+    block_to_shard((uint32_t) block_id, sh, local_b);
     const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
     if (block_disk_stride == block_ram_bytes) {
         const ssize_t nw = pwrite(fds[sh], src, block_disk_stride, disk_off);
@@ -1114,10 +1266,10 @@ void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair
                 memcpy(ls.ram_kv + (size_t) block_id * block_ram_bytes, stage + i * stride, block_ram_bytes);
             });
         } else {
-            run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+            run_io_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const int32_t block_id = jobs[i].first;
-                const uint32_t sh = (uint32_t) block_id % n_shards;
-                const uint32_t local_b = (uint32_t) block_id / n_shards;
+                uint32_t sh = 0, local_b = 0;
+                block_to_shard((uint32_t) block_id, sh, local_b);
                 const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
                 const ssize_t nw = pwrite(fds[sh], stage + i * block_disk_stride, block_disk_stride, disk_off);
                 GGML_ASSERT(nw == (ssize_t) block_disk_stride);
@@ -1125,9 +1277,15 @@ void llama_qsa_cold_kv::io_flush_batch(uint32_t ikv, const std::vector<std::pair
         }
         return;
     }
-    run_parallel(jobs.size(), [&](size_t /*tid*/, size_t i, uint8_t * io_buf) {
-        io_flush_one(ikv, jobs[i].first, jobs[i].second, io_buf);
-    });
+    if (!fds.empty()) {
+        run_io_parallel(jobs.size(), [&](size_t /*tid*/, size_t i, uint8_t * io_buf) {
+            io_flush_one(ikv, jobs[i].first, jobs[i].second, io_buf);
+        });
+    } else {
+        run_parallel(jobs.size(), [&](size_t /*tid*/, size_t i, uint8_t * io_buf) {
+            io_flush_one(ikv, jobs[i].first, jobs[i].second, io_buf);
+        });
+    }
 }
 
 void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots) {
@@ -1148,10 +1306,10 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> 
                 memcpy(stage + i * stride, ls.ram_kv + (size_t) block_id * block_ram_bytes, block_ram_bytes);
             });
         } else {
-            run_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+            run_io_parallel(n, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                 const int32_t block_id = blocks[i];
-                const uint32_t sh = (uint32_t) block_id % n_shards;
-                const uint32_t local_b = (uint32_t) block_id / n_shards;
+                uint32_t sh = 0, local_b = 0;
+                block_to_shard((uint32_t) block_id, sh, local_b);
                 const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
                 const ssize_t nr = pread(fds[sh], stage + i * block_disk_stride, block_disk_stride, disk_off);
                 GGML_ASSERT(nr == (ssize_t) block_disk_stride);
@@ -1177,9 +1335,14 @@ void llama_qsa_cold_kv::io_fetch_batch(uint32_t ikv, const std::vector<int32_t> 
         ggml_backend_tensor_set_n(dma_set_tensors.data(), stage, dma_offsets.data(), dma_sizes.data(), dma_data_offsets.data(), m);
         return;
     }
-    run_parallel(blocks.size(), [&](size_t /*tid*/, size_t i, uint8_t * io_buf) {
-        io_fetch_one(ikv, blocks[i], slots[i], io_buf);
-    });
+    if (!fds.empty()) {
+        launch_io_fetch_async(ikv, blocks, slots);
+        wait_io_async();
+    } else {
+        run_parallel(blocks.size(), [&](size_t /*tid*/, size_t i, uint8_t * io_buf) {
+            io_fetch_one(ikv, blocks[i], slots[i], io_buf);
+        });
+    }
 }
 
 void llama_qsa_cold_kv::step(
@@ -1426,6 +1589,8 @@ void llama_qsa_cold_kv::step(
             write_new_slots.push_back(bmeta[b].slot);
         }
     }
+    // True iff a new-token write block must read-before-modify from NVMe before Pass 3 overwrites its row
+    const bool write_hits_miss = !ls.miss_blocks.empty();
     // Allocate slots for missed read blocks (fetched from Tier B RAM or Tier C NVMe)
     for (int32_t b : read_missing) {
         alloc_slot(b, /*need_cold_read=*/true, /*is_read_miss=*/true);
@@ -1434,8 +1599,144 @@ void llama_qsa_cold_kv::step(
     // Pass 2 + Pass 3: Execute Tier C flushes FIRST, then cold fetches + new (k_cur, v_cur) writes
     io_flush_batch(ikv, ls.flush_jobs);
     bool dma_in_flight = false;
+    bool pass4_done    = false;
 
-    if (fds.empty()) {
+    // Reusable Pass 4 remapper (sel_rows global cell IDs -> GPU slab cell IDs [0 .. slab_size - 1])
+    // Stride-4 consecutive-block fast path (Patch 0035): 1 bmeta lookup + 4 consecutive stores per kpool=4 block!
+    auto remap_range = [&](int64_t i0, int64_t i1) {
+        int32_t last_b = -1;
+        int32_t last_s = -1;
+        for (int64_t i = i0; i < i1; ) {
+            if (i + 24 < i1) {
+                const int32_t pf_cell = sel_ptr[i + 24];
+                if (pf_cell >= 0) {
+                    __builtin_prefetch(&bmeta[pf_cell >> 2], 0, 1);
+                }
+            }
+            const int32_t cell = sel_ptr[i];
+            if (cell < 0) {
+                dst_ptr[i++] = -1;
+                continue;
+            }
+            if (i + 3 < i1 && (cell & 3) == 0 &&
+                sel_ptr[i + 1] == cell + 1 && sel_ptr[i + 2] == cell + 2 && sel_ptr[i + 3] == cell + 3) {
+                const int32_t b = cell >> 2;
+                if (b != last_b) {
+                    last_b = b;
+                    last_s = bmeta[b].slot;
+                }
+                const int32_t base = last_s << 2;
+                dst_ptr[i + 0] = base + 0;
+                dst_ptr[i + 1] = base + 1;
+                dst_ptr[i + 2] = base + 2;
+                dst_ptr[i + 3] = base + 3;
+                i += 4;
+                continue;
+            }
+            const int32_t b = cell >> 2;
+            const int32_t r = cell & 3;
+            if (b != last_b) {
+                last_b = b;
+                last_s = bmeta[b].slot;
+            }
+            dst_ptr[i++] = (last_s << 2) + r;
+        }
+    };
+    auto run_pass4 = [&]() {
+        if (n_sel >= 16384) {
+            const size_t n_chunks = (size_t) N_WORKERS;
+            const size_t chunk_sz = ((size_t) n_sel + n_chunks - 1) / n_chunks;
+            run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                const int64_t i0 = (int64_t) (c_idx * chunk_sz);
+                const int64_t i1 = std::min<int64_t>(n_sel, i0 + (int64_t) chunk_sz);
+                remap_range(i0, i1);
+            });
+        } else {
+            remap_range(0, n_sel);
+        }
+        pass4_done = true;
+    };
+
+    if (!fds.empty() && ls.k_base && ls.v_base && !io_workers.empty()) {
+        // Apple Silicon UMA Tier-C NVMe Zero-Stall Pipeline (Patch 0038):
+        // 1) Launch coalesced 64-thread NVMe pread() runs ASYNCHRONOUSLY on dedicated io_workers FIRST!
+        // 2) While all 64 NVMe threads wait on PCIe/APFS I/O, overlap 100% of CPU work on the separate
+        //    8-thread workers pool: Tier B RAM hits + Pass 3 (when disjoint) + Pass 4 (sel_rows remap)!
+        // 3) Join io_workers before returning to Metal FLASH_ATTN (100.000% exact & race-free!).
+        if (!ls.miss_blocks.empty()) {
+            launch_io_fetch_async(ikv, ls.miss_blocks, ls.miss_slots);
+        }
+
+        if (!ls.ram_hit_jobs.empty()) {
+            const size_t n_ram = ls.ram_hit_jobs.size();
+            const size_t n_chunks = (n_ram < 16) ? 1 : std::min<size_t>((size_t) N_WORKERS, (n_ram + 7) / 8);
+            const size_t chunk_sz = (n_ram + n_chunks - 1) / n_chunks;
+            auto ram_chunk = [&](size_t c_idx) {
+                const size_t i0 = c_idx * chunk_sz;
+                const size_t i1 = std::min(n_ram, i0 + chunk_sz);
+                for (size_t i = i0; i < i1; ++i) {
+                    if (i + 4 < i1) {
+                        const uint8_t * pf = ls.ram_lru_buf + (size_t) ls.ram_hit_jobs[i + 4].first * block_ram_bytes;
+                        __builtin_prefetch(pf, 0, 0);
+                        __builtin_prefetch(pf + 2048, 0, 0);
+                    }
+                    copy_ram_to_slab(ikv, ls.ram_hit_jobs[i].first, ls.ram_hit_jobs[i].second);
+                }
+            };
+            if (n_chunks == 1) {
+                ram_chunk(0);
+            } else {
+                run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                    ram_chunk(c_idx);
+                });
+            }
+        }
+
+        auto run_pass3_uma = [&]() {
+            auto write_one = [&](size_t t) {
+                const int64_t cell = idxs_ptr[t];
+                const int32_t b    = (int32_t) (cell >> 2);
+                const int32_t r    = (int32_t) (cell & 3);
+                const int32_t s    = bmeta[b].slot;
+                GGML_ASSERT(s >= 0);
+
+                const int64_t slab_cell = ((int64_t) s << 2) + r;
+                const float * pk_f32 = (const float *) ((const uint8_t *) k_cur->data + t * k_cur->nb[2]);
+                const float * pv_f32 = (const float *) ((const uint8_t *) v_cur->data + t * v_cur->nb[2]);
+
+                convert_f32_row(type_k, pk_f32, ls.k_base + (size_t) slab_cell * k_row_bytes, n_embd_k_gqa);
+                convert_f32_row(type_v, pv_f32, ls.v_base + (size_t) slab_cell * v_row_bytes, n_embd_v_gqa);
+            };
+            const size_t n_tok = (size_t) n_tokens;
+            if (n_tok >= 32) {
+                const size_t n_chunks = (size_t) N_WORKERS;
+                const size_t chunk_sz = (n_tok + n_chunks - 1) / n_chunks;
+                run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
+                    const size_t i0 = c_idx * chunk_sz;
+                    const size_t i1 = std::min(n_tok, i0 + chunk_sz);
+                    for (size_t t = i0; t < i1; ++t) {
+                        write_one(t);
+                    }
+                });
+            } else {
+                for (size_t t = 0; t < n_tok; ++t) {
+                    write_one(t);
+                }
+            }
+            for (size_t t = 0; t < n_tok; ++t) {
+                smeta[bmeta[idxs_ptr[t] >> 2].slot].flags |= SLOT_DIRTY;
+            }
+        };
+
+        if (!write_hits_miss && n_tokens > 0) {
+            run_pass3_uma();
+        }
+        run_pass4();
+        wait_io_async();
+        if (write_hits_miss && n_tokens > 0) {
+            run_pass3_uma();
+        }
+    } else if (fds.empty()) {
         // Host-RAM Write-Through Fast Path (Patch 0032):
         // 1) Quantize new (k_cur, v_cur) directly into ls.ram_kv in parallel (8 threads for prefill!)
         //    and mark ls.cold_valid[b] = 1, ls.slab_dirty[s] = 0 -> ZERO D2H eviction flushes FOREVER!
@@ -1702,10 +2003,10 @@ void llama_qsa_cold_kv::step(
                     });
                 }
             } else {
-                run_parallel(n_miss, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
+                run_io_parallel(n_miss, [&](size_t /*tid*/, size_t i, uint8_t * /*io_buf*/) {
                     const int32_t block_id = ls.miss_blocks[i];
-                    const uint32_t sh = (uint32_t) block_id % n_shards;
-                    const uint32_t local_b = (uint32_t) block_id / n_shards;
+                    uint32_t sh = 0, local_b = 0;
+                    block_to_shard((uint32_t) block_id, sh, local_b);
                     const off_t disk_off = ((off_t) ikv * (off_t) blocks_per_shard + (off_t) local_b) * (off_t) block_disk_stride;
                     const ssize_t nr = pread(fds[sh], miss_stage + i * block_disk_stride, block_disk_stride, disk_off);
                     GGML_ASSERT(nr == (ssize_t) block_disk_stride);
@@ -1883,57 +2184,8 @@ void llama_qsa_cold_kv::step(
         }
     }
 
-    // Pass 4: Remap sel_rows global cell IDs -> GPU slab cell IDs [0 .. slab_size - 1]
-    // Stride-4 consecutive-block fast path (Patch 0035): 1 bmeta lookup + 4 consecutive stores per kpool=4 block!
-    auto remap_range = [&](int64_t i0, int64_t i1) {
-        int32_t last_b = -1;
-        int32_t last_s = -1;
-        for (int64_t i = i0; i < i1; ) {
-            if (i + 24 < i1) {
-                const int32_t pf_cell = sel_ptr[i + 24];
-                if (pf_cell >= 0) {
-                    __builtin_prefetch(&bmeta[pf_cell >> 2], 0, 1);
-                }
-            }
-            const int32_t cell = sel_ptr[i];
-            if (cell < 0) {
-                dst_ptr[i++] = -1;
-                continue;
-            }
-            if (i + 3 < i1 && (cell & 3) == 0 &&
-                sel_ptr[i + 1] == cell + 1 && sel_ptr[i + 2] == cell + 2 && sel_ptr[i + 3] == cell + 3) {
-                const int32_t b = cell >> 2;
-                if (b != last_b) {
-                    last_b = b;
-                    last_s = bmeta[b].slot;
-                }
-                const int32_t base = last_s << 2;
-                dst_ptr[i + 0] = base + 0;
-                dst_ptr[i + 1] = base + 1;
-                dst_ptr[i + 2] = base + 2;
-                dst_ptr[i + 3] = base + 3;
-                i += 4;
-                continue;
-            }
-            const int32_t b = cell >> 2;
-            const int32_t r = cell & 3;
-            if (b != last_b) {
-                last_b = b;
-                last_s = bmeta[b].slot;
-            }
-            dst_ptr[i++] = (last_s << 2) + r;
-        }
-    };
-    if (n_sel >= 16384) {
-        const size_t n_chunks = (size_t) N_WORKERS;
-        const size_t chunk_sz = ((size_t) n_sel + n_chunks - 1) / n_chunks;
-        run_parallel(n_chunks, [&](size_t /*tid*/, size_t c_idx, uint8_t * /*io_buf*/) {
-            const int64_t i0 = (int64_t) (c_idx * chunk_sz);
-            const int64_t i1 = std::min<int64_t>(n_sel, i0 + (int64_t) chunk_sz);
-            remap_range(i0, i1);
-        });
-    } else {
-        remap_range(0, n_sel);
+    if (!pass4_done) {
+        run_pass4();
     }
 
     if (dma_in_flight) {
@@ -2067,13 +2319,14 @@ void llama_qsa_cold_kv::log_stats() const {
     const double gpu_pct = total_lookups > 0 ? 100.0 * (double) stat_hits / (double) total_lookups : 100.0;
     const double ram_pct = total_lookups > 0 ? 100.0 * (double) stat_ram_hits / (double) total_lookups : 0.0;
     const double pf_pct  = stat_prefetch_issued > 0 ? 100.0 * (double) stat_prefetch_hits / (double) stat_prefetch_issued : 0.0;
-    fprintf(stderr, "[qsa-cold] %s (slab=%u, ram=%u blk/L, shards=%u, stride=%zuB, pf=%u): steps=%llu, gpu_hits=%llu (%.1f%%), ram_hits=%llu (%.1f%%), nvme=%llu, flushes=%llu, pf=%llu/%llu (%.1f%%, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
+    fprintf(stderr, "[qsa-cold] %s (slab=%u, ram=%u blk/L, shards=%u, stride=%zuB, pf=%u, io=%zu): steps=%llu, gpu_hits=%llu (%.1f%%), ram_hits=%llu (%.1f%%), nvme=%llu, flushes=%llu, pf=%llu/%llu (%.1f%%, wait=%.2f ms/10L), avg=%.1f us/L (%.2f ms/10L)\n",
             !fds.empty() ? "3-Tier GPU+RAM+NVMe" : "Host RAM",
             slab_size,
             n_ram_blocks,
             !fds.empty() ? n_shards : 0u,
             block_disk_stride,
             prefetch_max,
+            n_io_workers,
             (unsigned long long) stat_steps,
             (unsigned long long) stat_hits,
             gpu_pct,

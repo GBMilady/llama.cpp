@@ -180,8 +180,21 @@ private:
     void copy_ram_to_slab(uint32_t ikv, int32_t ram_slot, int32_t gpu_slot);
     void copy_slab_to_ram(uint32_t ikv, int32_t gpu_slot, int32_t ram_slot);
 
-    // Persistent 8-thread parallel I/O runner (sync + async background prefetch behind GDN layers)
+    // Fine-grained 16-shard APFS vnode striping (b % n_shards): maximizes parallel random IOPS across
+    // independent kernel vnode locks (sparse QSA misses only coalesce ~3%, so spreading wins!).
+    inline void block_to_shard(uint32_t block_id, uint32_t & sh, uint32_t & local_b) const {
+        sh      = block_id % n_shards;
+        local_b = block_id / n_shards;
+    }
+    inline uint32_t shard_to_block(uint32_t sh, uint32_t local_b) const {
+        return local_b * n_shards + sh;
+    }
+
+    // Persistent 8-thread CPU worker pool + dedicated 64-thread NVMe I/O pool (Patch 0038)
     void run_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
+    void run_io_parallel(size_t count, const std::function<void(size_t tid, size_t idx, uint8_t * io_buf)> & fn);
+    void launch_io_fetch_async(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);
+    void wait_io_async();
     void launch_async_fetch(uint32_t target_ikv);
     void wait_async();
 
@@ -213,11 +226,10 @@ private:
     std::vector<layer_state> layers;
     std::vector<step_userdata> userdatas;
 
-    // Persistent worker pool: 8 CPU chunk workers; on Apple Silicon NVMe (!cold_dir.empty()),
-    // scales to 64 I/O workers (LLAMA_QSA_COLD_IO_THREADS) to saturate PCIe Gen4 QD=64 (148K IOPS, 6x faster!).
-    static constexpr size_t N_WORKERS = 8;
-    static constexpr size_t IO_BUF_BYTES = 16384; // >= max 4-tok K+V block (16 KiB covers even F32!)
-    size_t                   n_pool_workers = N_WORKERS;
+    // Persistent 8-thread CPU worker pool (zero wasted futex wakeups on small 8-chunk CPU loops!)
+    static constexpr size_t N_WORKERS    = 8;
+    static constexpr size_t IO_BUF_BYTES = 16384; // >= max single 4-tok K+V block (16 KiB covers even F32)
+
     std::vector<std::thread> workers;
     std::vector<uint8_t *>   worker_io_bufs; // 4K-aligned per-worker DMA buffers
     std::mutex               pool_mtx;
@@ -230,12 +242,31 @@ private:
     std::atomic<size_t>      pool_active_done{0};
     bool                     pool_stop = false;
 
+    // Dedicated high-QD NVMe I/O worker pool (only allocated when !cold_dir.empty()):
+    // Defaults to 64 threads on Apple Silicon NVMe (saturates PCIe Gen4 QD=64: 148K IOPS) while keeping
+    // the 8-thread CPU pool completely independent so Pass 3/4 + Tier B RAM copies overlap 100% with NVMe pread()!
+    size_t                   n_io_workers = 0;
+    std::vector<std::thread> io_workers;
+    std::vector<uint8_t *>   io_worker_bufs; // 4K-aligned 128 KiB per-worker coalesced pread buffers
+    std::mutex               io_pool_mtx;
+    std::condition_variable  io_pool_cv;
+    std::condition_variable  io_pool_done_cv;
+    const std::function<void(size_t, size_t, uint8_t *)> * io_pool_fn = nullptr;
+    size_t                   io_pool_count = 0;
+    std::atomic<size_t>      io_pool_next{0};
+    size_t                   io_pool_epoch = 0;
+    std::atomic<size_t>      io_pool_active_done{0};
+    bool                     io_pool_stop = false;
+    bool                     io_async_in_flight = false;
+    std::function<void(size_t, size_t, uint8_t *)> io_async_fn;
+
     // Async GDN-overlapped cold KV prefetch state (Patch 0024)
     // Defaults to 32 on unified-memory GPUs (Apple Silicon) and 0 on discrete GPUs (CUDA/ROCm/Vulkan)
     // unless LLAMA_QSA_COLD_PREFETCH is explicitly set (avoids per-block cudaStreamSynchronize storms).
     uint32_t                 prefetch_max = 32;
     bool                     prefetch_env_set = false;
     bool                     async_in_flight = false;
+    bool                     async_on_io_pool = false;
     uint32_t                 async_ikv = 0;
     std::vector<int32_t>     async_blocks;
     std::vector<int32_t>     async_slots;

@@ -1180,13 +1180,13 @@ static ggml_metal_mma_tiling ggml_metal_op_mul_mat_mma_tiling(const ggml_tensor 
         } else if (res.nt > (res.rt == 2 ? 1 : 2)) {
             res.nt = (res.rt == 2 ? 1 : 2);
         }
-    } else if (type == GGML_TYPE_F32 && res.rt == 1) {
+    } else if (type == GGML_TYPE_F32 && (res.rt == 1 || res.rt == 2)) {
         if (ne00 >= 2048 && ne01 <= 512) {
             res.nt  = 1;
-            res.nsg = ggml_metal_halve_to_limit(16, n_steps);
+            res.nsg = ggml_metal_halve_to_limit(res.rt == 2 ? 8 : 16, n_steps);
         }
-    } else if (type == GGML_TYPE_Q4_K && res.rt == 1) {
-        // Avoid nt=4 register-spill cliff on Apple9 dense Q4_K (e.g. DFlash2 drafter 6144x2048)
+    } else if (type == GGML_TYPE_Q4_K && (res.rt == 1 || res.rt == 2)) {
+        // Avoid nt=4 register-spill cliff on Apple9 dense Q4_K (e.g. DFlash2 drafter 6144x2048 & -np 2..4 batching)
         res.nt  = 1;
         res.nsg = ne01 >= 1024 ? ggml_metal_halve_to_limit(4, n_steps) : ggml_metal_halve_to_limit(8, n_steps);
     }

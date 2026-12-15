@@ -1191,7 +1191,8 @@ static void top_k_radix_cuda(
             top_k_radix_single_cta_wide<BLOCK_SIZE><<<(int) nrows, BLOCK_SIZE, 0, stream>>>(src, dst, ncols, k);
             return;
         }
-        const int max_bpr = (nrows <= 1) ? 108 : (nrows <= 3 ? 32 : 16);
+        // Patch 0041: 108-SM full-wave saturation on A100 for nrows=1 (216 CTAs) and nrows=8 (8*27=216 CTAs = 2 exact waves!)
+        const int max_bpr = (nrows <= 1) ? 216 : (nrows <= 3 ? 54 : (nrows <= 8 ? 27 : 16));
         const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 4095) / 4096, max_bpr);
         const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
 

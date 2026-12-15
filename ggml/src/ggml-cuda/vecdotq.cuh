@@ -988,8 +988,14 @@ static __device__ __forceinline__ float vec_dot_q4_K_q8_1(
     // iqs = 12..15 -> bq8_offset = 6, want q4_offset = 96, 100, 104, 108
 
     const int * q4 = (const int *)(bq4_K->qs + 16 * bq8_offset + 4 * ((iqs/2)%4));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800 && CUDART_VERSION >= 11040
+    // Patch 0041 (qwengine-inspired): L1-bypass + L2::256B weight streaming on Ampere SM_80 protects L1/L2 for activations/KV.
+    asm("ld.global.nc.L1::no_allocate.L2::256B.s32 %0, [%1];" : "=r"(v[0]) : "l"(q4 + 0));
+    asm("ld.global.nc.L1::no_allocate.L2::256B.s32 %0, [%1];" : "=r"(v[1]) : "l"(q4 + 4));
+#else
     v[0] = q4[0];
     v[1] = q4[4];
+#endif
 
     // branchless so nvcc can hoist this out of the ncols_dst loop
     const uint16_t * scales = (const uint16_t *)bq4_K->scales;

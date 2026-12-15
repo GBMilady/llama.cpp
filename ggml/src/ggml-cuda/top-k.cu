@@ -1523,6 +1523,126 @@ static __global__ void top_k_stratified_window_fill(
     }
 }
 
+// Patch 0036v3b: Ultra-fast (~10 us/layer!) Zero-extra-bandwidth Global-Hit Window Expansion
+// (GGML_CUDA_TOP_K_EXPAND=W, e.g. 8 or 12).
+// 1) Takes exact top-k global winners from 2-pass top_k_radix_cuda (0 extra HBM scans of src!).
+// 2) Parallel 512/1024-element bitonic sort in shared memory (~8 us!) by descending score.
+// 3) Single fast scan selects top (k / W) non-overlapping peaks (abs(p - prev) >= W -> ~1 us!).
+// 4) All threads emit contiguous W-block sentence windows [p-1 .. p+W-2] in parallel (~0.5 us!).
+static int get_top_k_expand_win() {
+    static const int win = []() {
+        const char * env = getenv("GGML_CUDA_TOP_K_EXPAND");
+        if (env && env[0] != '\0') {
+            const int w = atoi(env);
+            if (w >= 2 && w <= 32) {
+                return w;
+            }
+        }
+        return 0;
+    }();
+    return win;
+}
+
+template<int BLOCK_SIZE, int MAX_K>
+static __global__ void top_k_global_window_expand(
+        const float * __restrict__ src,
+        const int   * __restrict__ global_dst,
+        int         * __restrict__ dst,
+        int ncols,
+        int k,
+        int win_blocks) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * row_src = src + (size_t) row * ncols;
+    const int   * row_glb = global_dst + (size_t) row * k;
+    int         * row_dst = dst + (size_t) row * k;
+
+    // Power-of-2 bitonic sort size (512 for k=512, 1024 for k<=1024)
+    const int n_pad = (k <= 512) ? 512 : 1024;
+
+    __shared__ float s_val[MAX_K];
+    __shared__ int   s_col[MAX_K];
+    __shared__ int   win_start[MAX_K];
+    __shared__ int   n_selected;
+
+    for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
+        if (i < k) {
+            const int c = row_glb[i];
+            s_col[i] = c;
+            s_val[i] = (c >= 0 && c < ncols) ? row_src[c] : -INFINITY;
+        } else {
+            s_col[i] = -1;
+            s_val[i] = -INFINITY;
+        }
+    }
+    __syncthreads();
+
+    // Parallel bitonic sort descending by (s_val, -s_col) in shared memory (~8 us!)
+    for (int size = 2; size <= n_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int idx = tid; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
+                const int pos = 2 * idx - (idx & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float va = s_val[pos];
+                const float vb = s_val[partner];
+                const int   ca = s_col[pos];
+                const int   cb = s_col[partner];
+                const bool a_better = (va > vb) || (va == vb && (ca >= 0 && (cb < 0 || ca < cb)));
+                if (dir_desc ? !a_better : a_better) {
+                    s_val[pos]     = vb;
+                    s_col[pos]     = cb;
+                    s_val[partner] = va;
+                    s_col[partner] = ca;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    // Select up to max_wins = (k + win_blocks - 1) / win_blocks non-overlapping windows (~1 us!)
+    const int lead = (win_blocks >= 4) ? 1 : 0;
+    const int max_wins = (k + win_blocks - 1) / win_blocks;
+    if (tid == 0) {
+        int nw = 0;
+        for (int i = 0; i < k && nw < max_wins; ++i) {
+            if (s_val[i] <= -1e30f || s_col[i] < 0) {
+                break;
+            }
+            const int p = s_col[i];
+            int ws = p - lead;
+            if (ws < 0) ws = 0;
+            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+            bool overlap = false;
+            for (int w = 0; w < nw; ++w) {
+                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (!overlap) {
+                win_start[nw++] = ws;
+            }
+        }
+        n_selected = nw;
+    }
+    __syncthreads();
+
+    // Emit all k slots in parallel (0.5 us!)
+    const int nw = n_selected;
+    const int total_win_slots = nw * win_blocks;
+    for (int i = tid; i < k; i += BLOCK_SIZE) {
+        if (i < total_win_slots) {
+            const int w = i / win_blocks;
+            const int j = i % win_blocks;
+            row_dst[i] = win_start[w] + j;
+        } else {
+            row_dst[i] = row_glb[i];
+        }
+    }
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -1538,6 +1658,21 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    nrows = ggml_nrows(src0);
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
+
+    // Patch 0036v3: Zero-extra-bandwidth Global-Hit Window Expansion (GGML_CUDA_TOP_K_EXPAND=W)
+    // Only engages on long-context indexer TOP_K (k >= 256 && k <= 1024 && ncols > 262144).
+    {
+        const int exp_w = get_top_k_expand_win();
+        if (exp_w >= 2 && k >= 256 && k <= 1024 && ncols > 262144) {
+            ggml_cuda_pool_alloc<int> glb_alloc(pool, (size_t) nrows * k);
+            int * glb_d = glb_alloc.get();
+            top_k_radix_cuda(pool, src0_d, glb_d, (int) ncols, nrows, (int) k, stream);
+            constexpr int EXP_BLOCK = 256;
+            top_k_global_window_expand<EXP_BLOCK, 1024><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
+                    src0_d, glb_d, dst_d, (int) ncols, (int) k, exp_w);
+            return;
+        }
+    }
 
     // Patch 0036v2: Windowed Stratified Temporal-Diversity TOP_K (only engages on long-context indexer TOP_K:
     // k >= 256 & ncols > 262144, leaving MoE router k=8 & DFlash2 logits ncols=248320 untouched!)

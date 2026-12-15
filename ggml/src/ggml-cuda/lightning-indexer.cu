@@ -3955,10 +3955,9 @@ bool ggml_cuda_lightning_indexer_top_k_fused_supported(int device, const ggml_te
         return -1;
     }();
     static const bool fuse_blocked = []() {
-        // Keep opt-in hier / dp4a / stratified / expand paths untouched
+        // Keep opt-in hier / dp4a / stratified paths untouched (Patch 0055: EXPAND is now supported post-finalize!)
         const char * s = std::getenv("GGML_CUDA_TOP_K_STRATIFIED");
-        const char * x = std::getenv("GGML_CUDA_TOP_K_EXPAND");
-        if ((s && s[0] != '\0' && std::atoi(s) != 0) || (x && x[0] != '\0' && std::atoi(x) > 0)) {
+        if (s && s[0] != '\0' && std::atoi(s) != 0) {
             return true;
         }
         if (get_li_hier_cfg().stride >= 4 || get_li_dp4a_enabled()) {
@@ -4031,8 +4030,8 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
     float         * sc_d  = (float         *) li_dst->data;
     int32_t       * tk_d  = (int32_t       *) top_k_dst->data;
 
-    constexpr int32_t M_SEED   = 65536;
-    constexpr int32_t MAX_CAND = 262144;
+    constexpr int32_t M_SEED   = 131072;
+    constexpr int32_t MAX_CAND = 524288;
 
     cudaStream_t stream = ctx.stream();
     const float head_bonus = get_li_head_bonus();
@@ -4107,5 +4106,10 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
     li_finalize_topk_kernel<<<(unsigned) n_batch, 512, 0, stream>>>(
             cand_cnt.get(), cand_idx.get(), cand_val.get(),
             tk_d, sc_d, k_top, MAX_CAND, top_k_dst->nb[1], li_dst->nb[1]);
+
+    // Patch 0055: Compose 10-us Global-Hit Window Expansion (GGML_CUDA_TOP_K_EXPAND) + exact causal score marking!
+    if (ggml_is_contiguous(li_dst) && ggml_is_contiguous(top_k_dst)) {
+        ggml_cuda_top_k_apply_expand(ctx.pool(), sc_d, tk_d, mb_d, m->nb[1], (int) n_kv, n_batch, k_top, stream);
+    }
 #endif
 }

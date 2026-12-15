@@ -1701,6 +1701,59 @@ void ggml_cuda_top_k_radix(ggml_cuda_pool & pool, const float * src0_d, int * ds
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 }
 
+static __global__ void top_k_mark_expanded_scores_kernel(
+        const int32_t * __restrict__ dst,
+        float         * __restrict__ score,
+        const int32_t * __restrict__ m_bounds,
+        size_t m_nb1,
+        int ncols,
+        int k) {
+    const int row = blockIdx.x;
+    const int32_t * mb = (const int32_t *) ((const char *) m_bounds + (size_t) row * m_nb1);
+    const int lo = mb[0];
+    const int hi = mb[1];
+    const int32_t * row_dst = dst + (size_t) row * k;
+    float         * row_sc  = score + (size_t) row * ncols;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) {
+        const int c = row_dst[i];
+        if (c >= 0 && c < ncols) {
+            row_sc[c] = (c >= lo && c < hi) ? 0.0f : -INFINITY;
+        }
+    }
+}
+
+void ggml_cuda_top_k_apply_expand(
+        ggml_cuda_pool & pool,
+        float * src0_d,
+        int * dst_d,
+        const int32_t * m_bounds_d,
+        size_t m_nb1,
+        int ncols,
+        int64_t nrows,
+        int k,
+        cudaStream_t stream) {
+    const top_k_expand_cfg exp_cfg = get_top_k_expand_cfg();
+    if (exp_cfg.w1 < 2 || k < 256 || k > 2048 || ncols <= 262144) {
+        return;
+    }
+    ggml_cuda_pool_alloc<int> glb_in(pool, (size_t) nrows * (size_t) k);
+    CUDA_CHECK(cudaMemcpyAsync(glb_in.get(), dst_d, (size_t) nrows * (size_t) k * sizeof(int), cudaMemcpyDeviceToDevice, stream));
+    constexpr int EXP_BLOCK = 256;
+    if (k <= 1024) {
+        top_k_global_window_expand<EXP_BLOCK, 1024><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
+                src0_d, glb_in.get(), dst_d, ncols, k,
+                exp_cfg.w1, exp_cfg.w2, exp_cfg.w3, exp_cfg.ratio);
+    } else {
+        top_k_global_window_expand<EXP_BLOCK, 2048><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
+                src0_d, glb_in.get(), dst_d, ncols, k,
+                exp_cfg.w1, exp_cfg.w2, exp_cfg.w3, exp_cfg.ratio);
+    }
+    // Mark exact causal validity (> -INFINITY vs -INFINITY) in score[c] for all newly expanded neighbor blocks
+    // so downstream top_k_rows_bitonic_dual_kernel never reads uninitialized score slots from skipped HBM writes!
+    top_k_mark_expanded_scores_kernel<<<(unsigned) nrows, 256, 0, stream>>>(
+            dst_d, src0_d, m_bounds_d, m_nb1, ncols, k);
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;

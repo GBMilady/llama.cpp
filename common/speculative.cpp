@@ -1806,7 +1806,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                     return 0.0f;
                 }
                 if (std::strcmp(env, "1") == 0) {
-                    return 2.4f;
+                    return 3.0f;
                 }
                 const float v = std::strtof(env, nullptr);
                 return v > 0.0f ? v : 0.0f;

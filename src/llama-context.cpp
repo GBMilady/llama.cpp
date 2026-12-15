@@ -638,6 +638,36 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // Patch 0056: Optional graph build/alloc timing summary (LLAMA_GRAPH_BUILD_STATS=1)
+    static const bool graph_build_stats = []() {
+        const char * e = std::getenv("LLAMA_GRAPH_BUILD_STATS");
+        return e && e[0] != '\0' && std::atoi(e) != 0;
+    }();
+    if (graph_build_stats && n_graph_builds > 0) {
+        size_t extra_bytes = 0;
+        int    n_active_slots = 0;
+        for (int s = 0; s < SMALL_SLOT_COUNT; ++s) {
+            ggml_backend_sched_t sc = (s == active_small_slot) ? sched.get() : small_slots[s].sched.get();
+            if (sc) {
+                n_active_slots++;
+                for (auto * b : backend_ptrs) {
+                    extra_bytes += ggml_backend_sched_get_buffer_size(sc, b);
+                }
+            }
+        }
+        fprintf(stderr, "[graph_stats] arch=%d builds=%d reused=%d build_ms=%.2f alloc_ms=%.2f total_ms=%.2f small_slots=%d extra_buf=%.2f MiB\n",
+                (int) model.arch, n_graph_builds, n_reused,
+                t_graph_build_us / 1000.0, t_graph_alloc_us / 1000.0,
+                (t_graph_build_us + t_graph_alloc_us) / 1000.0,
+                n_active_slots, extra_bytes / (1024.0 * 1024.0));
+    }
+
+    // Restore primary reserved scheduler slot before buffer-size check & teardown
+    reset_small_slots();
+    if (sched_slot_is_alt) {
+        select_sched_slot(false);
+    }
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -782,6 +812,8 @@ void llama_context::sched_new(const sched_params & params) {
         return;
     }
 
+    reset_small_slots();
+
     sched.reset(ggml_backend_sched_new(
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
@@ -793,6 +825,51 @@ void llama_context::sched_new(const sched_params & params) {
     sched_slot_is_alt = false;
 
     sched_params_cur = params;
+}
+
+void llama_context::select_small_slot(int slot_idx) {
+    if (slot_idx == active_small_slot) {
+        return;
+    }
+    if (!ctx_synced && sched) {
+        ggml_backend_sched_synchronize(sched.get());
+        ctx_synced = true;
+    }
+    // Park currently active small slot back into small_slots[active_small_slot]
+    if (active_small_slot >= 0) {
+        auto & cur = small_slots[active_small_slot];
+        std::swap(sched,              cur.sched);
+        std::swap(gf_res_prev[1],     cur.gf_res);
+        std::swap(gf_res_prev_active, cur.gf_res_active);
+        active_small_slot = -1;
+    }
+    if (slot_idx >= 0) {
+        GGML_ASSERT(slot_idx < SMALL_SLOT_COUNT);
+        auto & dst = small_slots[slot_idx];
+        if (!dst.sched) {
+            dst.sched.reset(ggml_backend_sched_new(
+                    backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                    sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+            ggml_backend_sched_set_copy_callback(dst.sched.get(), sched_copy_experts, this);
+            ggml_backend_sched_set_realloc_callback(dst.sched.get(), sched_graph_realloc, this);
+            dst.gf_res = std::make_unique<llm_graph_result>(sched_params_cur.max_nodes);
+            dst.gf_res_active = nullptr;
+        }
+        std::swap(sched,              dst.sched);
+        std::swap(gf_res_prev[1],     dst.gf_res);
+        std::swap(gf_res_prev_active, dst.gf_res_active);
+        active_small_slot = slot_idx;
+    }
+}
+
+void llama_context::reset_small_slots() {
+    select_small_slot(-1);
+    for (auto & s : small_slots) {
+        s.sched.reset();
+        s.gf_res.reset();
+        s.gf_res_active = nullptr;
+    }
+    primary_small_nt = -1;
 }
 
 void llama_context::select_sched_slot(bool use_alt) {
@@ -832,6 +909,7 @@ void llama_context::sched_reserve() {
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
+    reset_small_slots();
     gf_res_prev_active = nullptr;
     gf_res_alt_active  = nullptr;
     if (sched_slot_is_alt) {
@@ -1907,6 +1985,31 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     if (dflash_dual_sched_en && model.arch == LLM_ARCH_DFLASH) {
         const bool is_inject = (ubatch.embd != nullptr || ubatch.embd_row != nullptr);
         select_sched_slot(is_inject);
+    } else if (model.arch != LLM_ARCH_DFLASH) {
+        // Patch 0056: Multi-slot small-batch graph cache for dynamic speculative decode (LLAMA_DFLASH2_ADAPTIVE):
+        // First distinct T in [2..8] stays on primary reserved sched (0 extra RAM for fixed n_max=7 / AR!),
+        // subsequent distinct T in [2..8] lazily allocate tiny (~14 MiB) dedicated slots -> 90%+ graph reuse!
+        static const bool multi_slot_en = []() {
+            const char * e = std::getenv("LLAMA_MULTI_SLOT_GRAPH");
+            return !e || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        const bool small_ok = multi_slot_en && !graph_reuse_disable &&
+            gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == (int32_t) ubatch.n_tokens &&
+            ubatch.n_seqs == 1 &&
+            (int) ubatch.n_tokens >= SMALL_SLOT_MIN_T && (int) ubatch.n_tokens <= SMALL_SLOT_MAX_T;
+        if (small_ok) {
+            const int nt = (int) ubatch.n_tokens;
+            if (primary_small_nt < 0) {
+                primary_small_nt = nt;
+            }
+            if (nt == primary_small_nt) {
+                select_small_slot(-1);
+            } else {
+                select_small_slot(nt - SMALL_SLOT_MIN_T);
+            }
+        } else {
+            select_small_slot(-1);
+        }
     }
 
     auto * res = get_gf_res_prev();
@@ -1927,11 +2030,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        const int64_t t0_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        const int64_t t1_us = ggml_time_us();
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1944,6 +2047,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+
+        const int64_t t2_us = ggml_time_us();
+        t_graph_build_us += (t1_us - t0_us);
+        t_graph_alloc_us += (t2_us - t1_us);
+        n_graph_builds++;
 
         gf_res_prev_active = res;
     }

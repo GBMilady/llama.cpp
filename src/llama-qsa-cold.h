@@ -115,6 +115,14 @@ public:
             uint32_t       target_ikv,
             ggml_tensor *  sel_rows);
 
+    // Zero-split Metal mid-CB async completion hook registration (Patch 0040):
+    // Fires prefetch_from_sel_rows / prefetch_from_topk asynchronously from CB_A's addCompletedHandler
+    // while CB_B executes back-to-back on the same FIFO MTLCommandQueue (zero sched split, zero GPU stall!)
+    void clear_midcb_hooks();
+    void register_midcb_sel_rows(uint32_t target_ikv, const ggml_tensor * sel_rows);
+    void register_midcb_topk    (uint32_t target_ikv, const ggml_tensor * spec_top_k);
+    void wait_midcb();
+
     // Log cumulative hit-rate / latency telemetry (if LLAMA_QSA_COLD_STATS=1)
     void log_stats() const;
 
@@ -196,6 +204,10 @@ private:
     static void custom_step_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
     static void custom_prefetch_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
     static void custom_prefetch_rows_cb(ggml_tensor * dst, int ith, int nth, void * userdata);
+    static void midcb_sel_rows_trampoline(const ggml_tensor * tensor, void * userdata);
+    static void midcb_topk_trampoline    (const ggml_tensor * tensor, void * userdata);
+
+    std::mutex midcb_exec_mtx;
 
     void io_flush_batch(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs);
     void io_fetch_batch(uint32_t ikv, const std::vector<int32_t> & blocks, const std::vector<int32_t> & slots);

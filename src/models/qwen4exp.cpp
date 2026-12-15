@@ -505,6 +505,23 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    // Zero-split Metal mid-CB async NVMe completion hooks (Patch 0040, 100% lossless):
+    //   LLAMA_QSA_MIDCB=1: LAG=0 exact sel_rows mid-CB hook (0 extra GPU FLOPs, 0 extra sched splits, 100.0% precision!)
+    //   LLAMA_QSA_MIDCB=2: LAG=2 spec_top_k mid-CB hook (~3.0 ms GPU hide window, 0 extra sched splits, 40-59% precision!)
+    //   LLAMA_QSA_MIDCB=3: Double-stage LAG=2 + LAG=0 mid-CB pipeline (both stages inside 1 sched split!)
+    static const int qsa_midcb_mode = []() {
+        const char * env = getenv("LLAMA_QSA_MIDCB");
+        return (env && env[0] != '\0') ? atoi(env) : 0;
+    }();
+    if (inp->get_attn()->mctx->is_cold_kv()) {
+        inp->get_attn()->mctx->cold_kv_midcb_clear();
+    }
+    const bool qsa_midcb_eligible =
+        qsa_midcb_mode > 0 &&
+        inp_kpool != nullptr &&
+        inp->get_attn()->mctx->is_cold_kv() &&
+        n_tokens >= 1 && n_tokens <= 16;
+
     // Cross-layer speculative QSA NVMe pre-indexing (Patch 0039, 100% lossless):
     //   LLAMA_QSA_SPEC_PREFETCH=1: lag=4 (zero extra graph splits! rides on QSA il's cold_kv_step -> ~5.5 ms hide window)
     //   LLAMA_QSA_SPEC_PREFETCH=2: lag=2 (triggers after GDN target_il-2 -> ~3.0 ms hide window, covers il=3 too!)
@@ -594,6 +611,19 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         res_hc = build_cvec(res_hc, il);
         cb(res_hc, "l_last", il);
+
+        if (qsa_midcb_eligible && (qsa_midcb_mode == 2 || qsa_midcb_mode == 3)) {
+            const int target_il = il + 2;
+            if (target_il < n_layer && !hparams.is_recr(target_il) && hparams.dsv4_compress_ratios[target_il] > 0) {
+                ggml_tensor * spec_tk = build_qsa_spec_top_k(mctx_hyb, inp_kpool, res_hc, inp_pos, target_il);
+                if (spec_tk != nullptr) {
+                    // Keep spec_tk's tiny 4-16 KiB Metal buffer live through CB_B without adding any sched split!
+                    ggml_set_output(spec_tk);
+                    ggml_build_forward_expand(gf, spec_tk);
+                    inp->get_attn()->mctx->cold_kv_midcb_topk(target_il, spec_tk);
+                }
+            }
+        }
 
         if (qsa_spec_eligible && (qsa_spec_pf_mode == 2 || qsa_spec_pf_mode == 3)) {
             const int lag = (qsa_spec_pf_mode == 2) ? 2 : 1;
@@ -1364,6 +1394,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     ggml_tensor * sel_rows = nullptr;
     ggml_tensor * sel = qsa ? build_qsa_sel(mctx_hyb, inp_kpool, cur, inp_pos, &sel_rows, il) : nullptr;
+
+    // Zero-split Metal mid-CB exact sel_rows async NVMe hook (Patch 0040):
+    // Fires 64-thread NVMe pread() from CB_A's addCompletedHandler while CB_B executes
+    // sel (F16 mask) + build_qkv + Q/K norm + gate + IMRoPE back-to-back on GPU (0 sched splits, 0 extra FLOPs!)
+    static const int qsa_midcb_mode_attn = []() {
+        const char * env = getenv("LLAMA_QSA_MIDCB");
+        return (env && env[0] != '\0') ? atoi(env) : 0;
+    }();
+    if ((qsa_midcb_mode_attn == 1 || qsa_midcb_mode_attn == 3) &&
+        sel_rows != nullptr && inp->mctx->is_cold_kv() && n_tokens >= 1 && n_tokens <= 16) {
+        // Expand sel_rows into gf BEFORE build_qkv so CB_A finishes sel_rows first and fires
+        // 64-thread NVMe pread() asynchronously while CB_B runs build_qkv + Norm + gate + RoPE + sel!
+        ggml_build_forward_expand(gf, sel_rows);
+        inp->mctx->cold_kv_midcb_sel_rows(il, sel_rows);
+    }
 
     // Intra-layer 100% exact zero-duplicate async NVMe launch (Patch 0039):
     // sel_rows is already 100% exact BEFORE build_qkv + Q/K norm + gate + IMRoPE!

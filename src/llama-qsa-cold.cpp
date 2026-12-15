@@ -17,6 +17,35 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <dlfcn.h>
+#endif
+
+namespace {
+using midcb_cb_fn_t       = void (*)(const ggml_tensor *, void *);
+using midcb_register_fn_t = void (*)(const ggml_tensor *, midcb_cb_fn_t, void *, void *);
+using midcb_clear_fn_t    = void (*)(void *);
+using midcb_wait_all_fn_t = void (*)(void);
+
+struct midcb_api {
+    midcb_register_fn_t reg  = nullptr;
+    midcb_clear_fn_t    clr  = nullptr;
+    midcb_wait_all_fn_t wait = nullptr;
+
+    static const midcb_api & get() {
+        static const midcb_api inst = []() {
+            midcb_api a;
+#if defined(__APPLE__)
+            a.reg  = (midcb_register_fn_t) dlsym(RTLD_DEFAULT, "ggml_metal_midcb_register");
+            a.clr  = (midcb_clear_fn_t)    dlsym(RTLD_DEFAULT, "ggml_metal_midcb_clear");
+            a.wait = (midcb_wait_all_fn_t) dlsym(RTLD_DEFAULT, "ggml_metal_midcb_wait_all");
+#endif
+            return a;
+        }();
+        return inst;
+    }
+};
+} // namespace
 
 uint32_t llama_qsa_cold_kv::env_slab_cells() {
     const char * env = getenv("LLAMA_QSA_COLD_KV");
@@ -463,6 +492,8 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 }
 
 llama_qsa_cold_kv::~llama_qsa_cold_kv() {
+    clear_midcb_hooks();
+    wait_midcb();
     wait_async();
     wait_io_async();
     wait_dma_set_n();
@@ -571,6 +602,7 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
 }
 
 void llama_qsa_cold_kv::clear() {
+    wait_midcb();
     wait_async();
     wait_io_async();
     wait_dma_set_n();
@@ -1355,7 +1387,9 @@ void llama_qsa_cold_kv::step(
         const ggml_tensor *  spec_top_k_next) {
     const auto t0 = stats_enabled ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
-    // Drain any background GDN-overlapped prefetch targeting this layer before reading/mutating slabs
+    // Ensure any mid-CB async completion callback has finished launching before draining NVMe I/O
+    wait_midcb();
+    // Drain any background GDN/QKV-overlapped prefetch targeting this layer before reading/mutating slabs
     wait_async();
 
     GGML_ASSERT(ikv < n_layers);
@@ -2677,6 +2711,52 @@ ggml_tensor * llama_qsa_cold_kv::build_prefetch_rows_node(
             custom_prefetch_rows_cb,
             1,
             &userdatas[target_ikv]);
+}
+
+void llama_qsa_cold_kv::midcb_sel_rows_trampoline(const ggml_tensor * tensor, void * userdata) {
+    const auto * ud = (const step_userdata *) userdata;
+    std::lock_guard<std::mutex> lk(ud->self->midcb_exec_mtx);
+    ud->self->prefetch_from_sel_rows(ud->ikv, tensor);
+}
+
+void llama_qsa_cold_kv::midcb_topk_trampoline(const ggml_tensor * tensor, void * userdata) {
+    const auto * ud = (const step_userdata *) userdata;
+    std::lock_guard<std::mutex> lk(ud->self->midcb_exec_mtx);
+    ud->self->prefetch_from_topk(ud->ikv, tensor);
+}
+
+void llama_qsa_cold_kv::clear_midcb_hooks() {
+    const auto & api = midcb_api::get();
+    if (api.clr) {
+        api.clr((void *) this);
+    }
+}
+
+void llama_qsa_cold_kv::register_midcb_sel_rows(uint32_t target_ikv, const ggml_tensor * sel_rows) {
+    if (fds.empty() || target_ikv >= n_layers || !sel_rows) {
+        return;
+    }
+    const auto & api = midcb_api::get();
+    if (api.reg) {
+        api.reg(sel_rows, midcb_sel_rows_trampoline, (void *) &userdatas[target_ikv], (void *) this);
+    }
+}
+
+void llama_qsa_cold_kv::register_midcb_topk(uint32_t target_ikv, const ggml_tensor * spec_top_k) {
+    if (fds.empty() || target_ikv >= n_layers || !spec_top_k) {
+        return;
+    }
+    const auto & api = midcb_api::get();
+    if (api.reg) {
+        api.reg(spec_top_k, midcb_topk_trampoline, (void *) &userdatas[target_ikv], (void *) this);
+    }
+}
+
+void llama_qsa_cold_kv::wait_midcb() {
+    const auto & api = midcb_api::get();
+    if (api.wait) {
+        api.wait();
+    }
 }
 
 void llama_qsa_cold_kv::log_stats() const {

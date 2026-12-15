@@ -56,6 +56,15 @@ GGML_BACKEND_API void ggml_backend_metal_capture_next_compute(ggml_backend_t bac
 
 GGML_BACKEND_API ggml_backend_reg_t ggml_backend_metal_reg(void);
 
+// Zero-split mid-command-buffer async completion hook (Patch 0040):
+// When a registered tensor finishes inside ggml_metal_graph_compute, Metal commits CB_A with an
+// async addCompletedHandler firing `cb(tensor, userdata)` while CB_B continues immediately on the
+// same FIFO MTLCommandQueue (zero ggml_backend_sched split, zero CPU waitUntilCompleted GPU bubble).
+typedef void (*ggml_metal_midcb_cb_t)(const struct ggml_tensor * tensor, void * userdata);
+GGML_BACKEND_API void ggml_metal_midcb_register(const struct ggml_tensor * tensor, ggml_metal_midcb_cb_t cb, void * userdata, void * owner_tag);
+GGML_BACKEND_API void ggml_metal_midcb_clear   (void * owner_tag);
+GGML_BACKEND_API void ggml_metal_midcb_wait_all(void);
+
 #ifdef __cplusplus
 }
 #endif

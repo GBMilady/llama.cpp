@@ -1707,6 +1707,24 @@ ggml_tensor * llama_kv_cache::cold_kv_prefetch_rows(
     return qsa_cold->build_prefetch_rows_node(ctx, (uint32_t) ikv, sel_rows);
 }
 
+void llama_kv_cache::cold_kv_midcb_clear() const {
+    if (qsa_cold) {
+        qsa_cold->clear_midcb_hooks();
+    }
+}
+
+void llama_kv_cache::cold_kv_midcb_sel_rows(int32_t il, const ggml_tensor * sel_rows) const {
+    if (qsa_cold) {
+        qsa_cold->register_midcb_sel_rows((uint32_t) map_layer_ids.at(il), sel_rows);
+    }
+}
+
+void llama_kv_cache::cold_kv_midcb_topk(int32_t target_il, const ggml_tensor * spec_top_k) const {
+    if (qsa_cold) {
+        qsa_cold->register_midcb_topk((uint32_t) map_layer_ids.at(target_il), spec_top_k);
+    }
+}
+
 ggml_tensor * llama_kv_cache::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3517,6 +3535,18 @@ ggml_tensor * llama_kv_cache_context::cold_kv_prefetch_rows(
         ggml_tensor  * sel_rows,
         int32_t        target_il) const {
     return kv->cold_kv_prefetch_rows(ctx, sel_rows, target_il);
+}
+
+void llama_kv_cache_context::cold_kv_midcb_clear() const {
+    kv->cold_kv_midcb_clear();
+}
+
+void llama_kv_cache_context::cold_kv_midcb_sel_rows(int32_t il, const ggml_tensor * sel_rows) const {
+    kv->cold_kv_midcb_sel_rows(il, sel_rows);
+}
+
+void llama_kv_cache_context::cold_kv_midcb_topk(int32_t target_il, const ggml_tensor * spec_top_k) const {
+    kv->cold_kv_midcb_topk(target_il, spec_top_k);
 }
 
 ggml_tensor * llama_kv_cache_context::build_input_k_idxs(ggml_context * ctx, const llama_ubatch & ubatch) const {

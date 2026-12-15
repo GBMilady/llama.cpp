@@ -229,6 +229,9 @@ public:
     ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il, ggml_tensor * spec_top_k_next = nullptr) const;
     ggml_tensor * cold_kv_prefetch(ggml_context * ctx, ggml_tensor * spec_top_k, int32_t target_il) const;
     ggml_tensor * cold_kv_prefetch_rows(ggml_context * ctx, ggml_tensor * sel_rows, int32_t target_il) const;
+    void          cold_kv_midcb_clear() const;
+    void          cold_kv_midcb_sel_rows(int32_t il, const ggml_tensor * sel_rows) const;
+    void          cold_kv_midcb_topk    (int32_t target_il, const ggml_tensor * spec_top_k) const;
 
     //
     // preparation API
@@ -482,6 +485,9 @@ public:
     ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il, ggml_tensor * spec_top_k_next = nullptr) const;
     ggml_tensor * cold_kv_prefetch(ggml_context * ctx, ggml_tensor * spec_top_k, int32_t target_il) const;
     ggml_tensor * cold_kv_prefetch_rows(ggml_context * ctx, ggml_tensor * sel_rows, int32_t target_il) const;
+    void          cold_kv_midcb_clear() const;
+    void          cold_kv_midcb_sel_rows(int32_t il, const ggml_tensor * sel_rows) const;
+    void          cold_kv_midcb_topk    (int32_t target_il, const ggml_tensor * spec_top_k) const;
 
     // create destination indices for each head of the current batch for where it would be written in the KV cache
     // the indices address the global KV cache (not per stream) - this is not relevant for the user of this API, but

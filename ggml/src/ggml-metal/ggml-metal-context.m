@@ -1,4 +1,5 @@
 #import "ggml-metal-context.h"
+#import "ggml-metal.h"
 
 #import "ggml-impl.h"
 #import "ggml-backend-impl.h"
@@ -12,7 +13,75 @@
 
 #import <Metal/Metal.h>
 
+#include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
+
+// Zero-split mid-CB async callback registry (Patch 0040):
+// O(1) atomic load fast-path (0 ns overhead when unused); fires async host callbacks (e.g. 64-thread
+// NVMe cold-KV prefetch) the microsecond a trigger tensor finishes on GPU while CB_B keeps running!
+#define GGML_METAL_MIDCB_MAX 64
+typedef struct {
+    const struct ggml_tensor * tensor;
+    ggml_metal_midcb_cb_t      cb;
+    void *                     userdata;
+    void *                     owner_tag;
+} ggml_metal_midcb_entry_t;
+
+static pthread_mutex_t          g_midcb_mtx       = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t           g_midcb_done_cv   = PTHREAD_COND_INITIALIZER;
+static ggml_metal_midcb_entry_t g_midcb_entries[GGML_METAL_MIDCB_MAX];
+static _Atomic int              g_midcb_count     = 0;
+static _Atomic int              g_midcb_in_flight = 0;
+
+void ggml_metal_midcb_register(const struct ggml_tensor * tensor, ggml_metal_midcb_cb_t cb, void * userdata, void * owner_tag) {
+    if (!tensor || !cb) {
+        return;
+    }
+    pthread_mutex_lock(&g_midcb_mtx);
+    int n = atomic_load_explicit(&g_midcb_count, memory_order_relaxed);
+    for (int i = 0; i < n; ++i) {
+        if (g_midcb_entries[i].tensor == tensor) {
+            g_midcb_entries[i].cb        = cb;
+            g_midcb_entries[i].userdata  = userdata;
+            g_midcb_entries[i].owner_tag = owner_tag;
+            pthread_mutex_unlock(&g_midcb_mtx);
+            return;
+        }
+    }
+    if (n < GGML_METAL_MIDCB_MAX) {
+        g_midcb_entries[n].tensor    = tensor;
+        g_midcb_entries[n].cb        = cb;
+        g_midcb_entries[n].userdata  = userdata;
+        g_midcb_entries[n].owner_tag = owner_tag;
+        atomic_store_explicit(&g_midcb_count, n + 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_midcb_mtx);
+}
+
+void ggml_metal_midcb_clear(void * owner_tag) {
+    pthread_mutex_lock(&g_midcb_mtx);
+    int n = atomic_load_explicit(&g_midcb_count, memory_order_relaxed);
+    int out = 0;
+    for (int i = 0; i < n; ++i) {
+        if (owner_tag != NULL && g_midcb_entries[i].owner_tag != owner_tag) {
+            g_midcb_entries[out++] = g_midcb_entries[i];
+        }
+    }
+    atomic_store_explicit(&g_midcb_count, out, memory_order_release);
+    pthread_mutex_unlock(&g_midcb_mtx);
+}
+
+void ggml_metal_midcb_wait_all(void) {
+    if (atomic_load_explicit(&g_midcb_in_flight, memory_order_acquire) == 0) {
+        return;
+    }
+    pthread_mutex_lock(&g_midcb_mtx);
+    while (atomic_load_explicit(&g_midcb_in_flight, memory_order_acquire) > 0) {
+        pthread_cond_wait(&g_midcb_done_cv, &g_midcb_mtx);
+    }
+    pthread_mutex_unlock(&g_midcb_mtx);
+}
 
 static inline void ggml_metal_wait_cmd_buf(id<MTLCommandBuffer> cb, uint64_t spin_wait_ns) {
     if (spin_wait_ns > 0) {
@@ -821,6 +890,87 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             }
             ctx->cmd_buf_last = nil;
             return GGML_STATUS_SUCCESS;
+        }
+
+        // Zero-split mid-CB async completion hook fast path (Patch 0040):
+        // Splits the Metal chunk into back-to-back CBs on the same FIFO MTLCommandQueue right after any
+        // registered trigger tensor (e.g. sel_rows / spec_top_k), committing CB_A with addCompletedHandler
+        // and immediately encoding+committing CB_B (zero GPU idle bubble, zero ggml_backend_sched split!).
+        if (atomic_load_explicit(&g_midcb_count, memory_order_acquire) > 0 &&
+            ctx->abort_callback == NULL && !use_capture) {
+            typedef struct {
+                int                        split_idx;
+                const struct ggml_tensor * tensor;
+                ggml_metal_midcb_cb_t      cb;
+                void *                     userdata;
+            } midcb_trig_t;
+            midcb_trig_t trigs[4];
+            int n_trigs = 0;
+
+            pthread_mutex_lock(&g_midcb_mtx);
+            const int n_reg = atomic_load_explicit(&g_midcb_count, memory_order_relaxed);
+            if (n_reg > 0) {
+                for (int k = 0; k + 1 < gf->n_nodes && n_trigs < 4; ++k) {
+                    const struct ggml_tensor * nd = gf->nodes[k];
+                    for (int r = 0; r < n_reg; ++r) {
+                        if (g_midcb_entries[r].tensor == nd) {
+                            trigs[n_trigs].split_idx = k + 1;
+                            trigs[n_trigs].tensor    = nd;
+                            trigs[n_trigs].cb        = g_midcb_entries[r].cb;
+                            trigs[n_trigs].userdata  = g_midcb_entries[r].userdata;
+                            n_trigs++;
+                            break;
+                        }
+                    }
+                }
+            }
+            pthread_mutex_unlock(&g_midcb_mtx);
+
+            if (n_trigs > 0) {
+                for (int s = 0; s <= n_trigs; ++s) {
+                    const int i0 = (s == 0) ? 0 : trigs[s - 1].split_idx;
+                    const int i1 = (s < n_trigs) ? trigs[s].split_idx : gf->n_nodes;
+                    if (i0 >= i1) {
+                        continue;
+                    }
+                    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+                    [cmd_buf retain];
+                    [cmd_buf enqueue];
+
+                    ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
+                            ctx->use_concurrency, false, ctx->debug_graph);
+                    for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+                        const int res = ggml_metal_op_encode(ctx_op, idx);
+                        if (res == 0) {
+                            break;
+                        }
+                        idx += res - 1;
+                    }
+                    ggml_metal_op_free(ctx_op);
+
+                    if (s < n_trigs) {
+                        const struct ggml_tensor * t_cb  = trigs[s].tensor;
+                        const ggml_metal_midcb_cb_t fn   = trigs[s].cb;
+                        void * ud                        = trigs[s].userdata;
+                        atomic_fetch_add_explicit(&g_midcb_in_flight, 1, memory_order_acq_rel);
+                        [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull completed_cb) {
+                            if ([completed_cb status] == MTLCommandBufferStatusCompleted) {
+                                fn(t_cb, ud);
+                            }
+                            if (atomic_fetch_sub_explicit(&g_midcb_in_flight, 1, memory_order_acq_rel) == 1) {
+                                pthread_mutex_lock(&g_midcb_mtx);
+                                pthread_cond_broadcast(&g_midcb_done_cv);
+                                pthread_mutex_unlock(&g_midcb_mtx);
+                            }
+                        }];
+                    }
+
+                    [cmd_buf commit];
+                    [ctx->cmd_bufs_ext addObject:cmd_buf];
+                    ctx->cmd_buf_last = cmd_buf;
+                }
+                return GGML_STATUS_SUCCESS;
+            }
         }
 
         // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it

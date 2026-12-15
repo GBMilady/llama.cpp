@@ -260,7 +260,7 @@ static __global__ void top_k_radix_gather(
 // elements directly to dst and compacting threshold-bin candidates into tiny L2-resident scratch for `top_k_radix_finish_fast`.
 // Fallback Pass 2/3/Gather kernels exit on instruction #2 when `states[row].fast_use == 1` (100% CUDA-Graph safe, 0 host syncs!).
 static constexpr int TOP_K_WIDE_STRIDE   = 2048;
-static constexpr int TOP_K_FAST_CAND_CAP = 16384;
+static constexpr int TOP_K_FAST_CAND_CAP = 262144;
 
 template<int BLOCK_SIZE, int RADIX_BITS, bool FIRST_PASS = false>
 static __global__ void top_k_radix_histogram_wide(
@@ -1191,8 +1191,8 @@ static void top_k_radix_cuda(
             top_k_radix_single_cta_wide<BLOCK_SIZE><<<(int) nrows, BLOCK_SIZE, 0, stream>>>(src, dst, ncols, k);
             return;
         }
-        // Patch 0041: 108-SM full-wave saturation on A100 for nrows=1 (216 CTAs) and nrows=8 (8*27=216 CTAs = 2 exact waves!)
-        const int max_bpr = (nrows <= 1) ? 216 : (nrows <= 3 ? 54 : (nrows <= 8 ? 27 : 16));
+        // Patch 0042: 108-SM wave fit for nrows=1 (halves select_wide) + 8*27=216 CTAs (2 exact waves) for nrows=8!
+        const int max_bpr = (nrows <= 1) ? 108 : (nrows <= 3 ? 36 : (nrows <= 8 ? 27 : 16));
         const int blocks_per_row = (int) std::min<int64_t>(((int64_t) ncols + 4095) / 4096, max_bpr);
         const int block_cols = (int) (((int64_t) ncols + blocks_per_row * BLOCK_SIZE - 1) / (blocks_per_row * BLOCK_SIZE) * BLOCK_SIZE);
 

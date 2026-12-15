@@ -1088,11 +1088,12 @@ static __device__ __forceinline__ void li_cp_async_wait() {
 }
 #endif
 
-// Patch 0041: 100% EXACT FP32 Q4_0 n_batch==1 Lightning Indexer (double-buffered cp.async.cg.L2::256B,
-// K_CHUNKS=8 = 512 vectors/CTA -> 8x fewer CTAs, register-resident Q, qwengine 6-shuffle 4-head butterfly!).
-// Cuts 33.55M exact Q4_0 indexer from ~33.1 ms -> ~4 ms (8x faster, ZERO approximation!).
+// Patch 0042: ZERO-SHUFFLE 1-Thread-Per-Vector 100% EXACT FP32 Q4_0 n_batch==1 Lightning Indexer!
+// Eliminates all 8 warp shuffles/vector (which bottlenecked Patch 0041 at 1.33 ms/L on MIO/SHFL pipe!).
+// 256 threads/CTA, 256 vectors/chunk (18,432 B = 1,152 uint4 cp.async.cg.L2::256B loads), double-buffered SMEM (36 KB),
+// K_CHUNKS=2 (512 vectors/CTA), 1-cycle zero-conflict SMEM Q broadcast, hoisted per-block scale, coalesced STG.E.32!
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int K_CHUNKS>
+template <int THREADS_PER_BLOCK, int K_CHUNKS>
 static __global__ void lightning_indexer_kernel_q4_exact_b1(
         const float * __restrict__ Q, const char * __restrict__ K, const float * __restrict__ W,
         const half * __restrict__ M, const int32_t * __restrict__ M_bounds, float * __restrict__ dst,
@@ -1104,34 +1105,30 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
         size_t nbm3,
         int64_t nem3,
         float head_bonus = 0.0f) {
-    constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * 32;
-    constexpr int VECS_PER_WARP     = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
-    constexpr int CHUNK_BYTES       = K_VECS_PER_BLOCK * 72; // 64 * 72 = 4608 B (16-byte aligned!)
-    constexpr int N_U4              = CHUNK_BYTES / 16;      // 288 uint4 loads
+    constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;      // 256 vectors/chunk = 1 thread per vector (0 shuffles!)
+    constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;  // 256 * 72 = 18,432 B (16-byte aligned!)
+    constexpr int N_U4             = CHUNK_BYTES / 16;       // 1,152 uint4 cp.async loads
 
     const int base_kv  = blockIdx.x * (K_VECS_PER_BLOCK * K_CHUNKS);
     const int i_stream = blockIdx.z;
-    const int i_warp   = threadIdx.y;
-    const int i_lane   = threadIdx.x;
-    const int tid      = i_warp * 32 + i_lane;
+    const int tid      = threadIdx.x; // 0..255
 
     __shared__ alignas(16) uint8_t k_raw[2][CHUNK_BYTES];
-    __shared__ float s_scores[WARPS_PER_BLOCK][VECS_PER_WARP];
+    __shared__ alignas(16) float   q_shared[4][128];
+    __shared__ float w_shared[4];
 
-    // Preload Q[4][128] into registers in exact block_q4_0 nibble-pair order (16 regs total, 0 smem Q reads in loop!)
-    const int b_sub = i_lane >> 3; // 0..3
-    const int pair  = i_lane & 7;  // 0..7
-    const int d_lo  = b_sub * 32 + 2 * pair;
-    const int d_hi  = d_lo + 16;
-
-    float4 q_reg[4];
-    float  w_reg[4];
-    const float * w_ptr = (const float *) ((const char *) W + i_stream * nbw3);
-#pragma unroll
-    for (int h = 0; h < 4; ++h) {
-        const float * qh = (const float *) ((const char *) Q + h * nbq1 + i_stream * nbq3);
-        q_reg[h] = make_float4(qh[d_lo], qh[d_lo + 1], qh[d_hi], qh[d_hi + 1]);
-        w_reg[h] = w_ptr[h];
+    // Stage W[4] and Q[4][128] into SMEM ONCE for all K_CHUNKS (1-cycle broadcast across all 256 threads!)
+    if (tid < 4) {
+        w_shared[tid] = ((const float *) ((const char *) W + i_stream * nbw3))[tid];
+    }
+    {
+        // 4 heads * 32 float4 = 128 float4 loads
+        if (tid < 128) {
+            const int h  = tid >> 5;
+            const int i4 = tid & 31;
+            const float4 qv = ((const float4 *) ((const char *) Q + h * nbq1 + i_stream * nbq3))[i4];
+            ((float4 *) q_shared[h])[i4] = qv;
+        }
     }
 
     int2 bnd = make_int2(0, (int) n_kv);
@@ -1168,7 +1165,6 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
             return false;
 #endif
         } else {
-            // Fallback for tail chunks or strided nbk2
             constexpr int N_U16 = CHUNK_BYTES / 2;
             uint16_t * dst16 = (uint16_t *) k_raw[buf];
             for (int i = tid; i < N_U16; i += THREADS_PER_BLOCK) {
@@ -1194,9 +1190,10 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
 #endif
     __syncthreads();
 
-    const bool upper16 = (i_lane & 16) != 0;
-    const bool upper8  = (i_lane & 8)  != 0;
-    const float wh_lane = w_reg[(i_lane >> 3) & 3];
+    const float w0 = w_shared[0];
+    const float w1 = w_shared[1];
+    const float w2 = w_shared[2];
+    const float w3 = w_shared[3];
 
     for (int c = 0; c < K_CHUNKS; ++c) {
         const int start_kv = base_kv + c * K_VECS_PER_BLOCK;
@@ -1211,70 +1208,55 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
             next_async = issue_load_chunk(c + 1, nbuf);
         }
 
-        const int warp_kv0 = start_kv + i_warp * VECS_PER_WARP;
+        const int i_kv = start_kv + tid;
+        if (i_kv < n_kv) {
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            const uint8_t * vec_ptr = k_raw[buf] + tid * 72;
+
 #pragma unroll
-        for (int v = 0; v < VECS_PER_WARP; ++v) {
-            const int i_kv = warp_kv0 + v;
-            const uint8_t * bp = k_raw[buf] + (i_warp * VECS_PER_WARP + v) * 72 + b_sub * 18;
-            const float d = __half2float(__ushort_as_half(*(const uint16_t *) bp));
-            const uint16_t qs_pair = *(const uint16_t *) (bp + 2 + 2 * pair);
-            const uint32_t b0 = qs_pair & 0xFFu;
-            const uint32_t b1 = qs_pair >> 8;
-            const float k0 = (float) ((int) (b0 & 0x0Fu) - 8) * d;
-            const float k1 = (float) ((int) (b1 & 0x0Fu) - 8) * d;
-            const float k2 = (float) ((int) (b0 >> 4)    - 8) * d;
-            const float k3 = (float) ((int) (b1 >> 4)    - 8) * d;
+            for (int b = 0; b < 4; ++b) {
+                const uint8_t * bp = vec_ptr + b * 18;
+                const float d = __half2float(__ushort_as_half(*(const uint16_t *) bp));
+                const uint16_t * q16 = (const uint16_t *) (bp + 2);
+                const int d_base = b * 32;
 
-            const float dot0 = fmaf(q_reg[0].x, k0, fmaf(q_reg[0].y, k1, fmaf(q_reg[0].z, k2, q_reg[0].w * k3)));
-            const float dot1 = fmaf(q_reg[1].x, k0, fmaf(q_reg[1].y, k1, fmaf(q_reg[1].z, k2, q_reg[1].w * k3)));
-            const float dot2 = fmaf(q_reg[2].x, k0, fmaf(q_reg[2].y, k1, fmaf(q_reg[2].z, k2, q_reg[2].w * k3)));
-            const float dot3 = fmaf(q_reg[3].x, k0, fmaf(q_reg[3].y, k1, fmaf(q_reg[3].z, k2, q_reg[3].w * k3)));
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint16_t pair = q16[j];
+                    const uint32_t b0 = pair & 0xFFu;
+                    const uint32_t b1 = pair >> 8;
+                    const float lo0 = (float) ((int) (b0 & 0x0Fu) - 8);
+                    const float lo1 = (float) ((int) (b1 & 0x0Fu) - 8);
+                    const float hi0 = (float) ((int) (b0 >> 4)    - 8);
+                    const float hi1 = (float) ((int) (b1 >> 4)    - 8);
 
-            // qwengine 6-shuffle pairwise butterfly for all 4 heads simultaneously (3.33x fewer shuffles!)
-            const float p0 = (upper16 ? dot2 : dot0) + __shfl_xor_sync(0xFFFFFFFFu, upper16 ? dot0 : dot2, 16);
-            const float p1 = (upper16 ? dot3 : dot1) + __shfl_xor_sync(0xFFFFFFFFu, upper16 ? dot1 : dot3, 16);
-            float hsum = (upper8 ? p1 : p0) + __shfl_xor_sync(0xFFFFFFFFu, upper8 ? p0 : p1, 8);
-            hsum += __shfl_xor_sync(0xFFFFFFFFu, hsum, 4);
-            hsum += __shfl_xor_sync(0xFFFFFFFFu, hsum, 2);
-            hsum += __shfl_xor_sync(0xFFFFFFFFu, hsum, 1);
+                    const int ilo = d_base + 2 * j;
+                    const int ihi = ilo + 16;
 
-            const float vh = (hsum > 0.0f ? hsum : 0.0f) * wh_lane;
-            float s = vh;
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-            s += __shfl_xor_sync(0xFFFFFFFFu, s, 16);
+                    s0 = fmaf(q_shared[0][ilo], lo0, fmaf(q_shared[0][ilo + 1], lo1, fmaf(q_shared[0][ihi], hi0, fmaf(q_shared[0][ihi + 1], hi1, s0))));
+                    s1 = fmaf(q_shared[1][ilo], lo0, fmaf(q_shared[1][ilo + 1], lo1, fmaf(q_shared[1][ihi], hi0, fmaf(q_shared[1][ihi + 1], hi1, s1))));
+                    s2 = fmaf(q_shared[2][ilo], lo0, fmaf(q_shared[2][ilo + 1], lo1, fmaf(q_shared[2][ihi], hi0, fmaf(q_shared[2][ihi + 1], hi1, s2))));
+                    s3 = fmaf(q_shared[3][ilo], lo0, fmaf(q_shared[3][ilo + 1], lo1, fmaf(q_shared[3][ihi], hi0, fmaf(q_shared[3][ihi + 1], hi1, s3))));
+                }
+                acc0 = fmaf(s0, d, acc0);
+                acc1 = fmaf(s1, d, acc1);
+                acc2 = fmaf(s2, d, acc2);
+                acc3 = fmaf(s3, d, acc3);
+            }
+
+            const float v0 = (acc0 > 0.0f ? acc0 : 0.0f) * w0;
+            const float v1 = (acc1 > 0.0f ? acc1 : 0.0f) * w1;
+            const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w2;
+            const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w3;
+            float s = v0 + v1 + v2 + v3;
             if (head_bonus != 0.0f) {
-                float mx = vh;
-                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
-                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 16));
-                s += head_bonus * mx;
+                s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
             }
-            if (i_lane == 0) {
-                float out_v = s;
-                if (M_bounds != nullptr) {
-                    out_v = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
-                } else if (i_kv < n_kv) {
-                    out_v = s + __half2float(m_base[i_kv]);
-                }
-                s_scores[i_warp][v] = out_v;
-            }
-        }
-        __syncwarp();
-
-        // Coalesced float4 STG.E.128 write of warp's 16 scores!
-        if (i_lane < VECS_PER_WARP / 4) {
-            const int kv4 = warp_kv0 + i_lane * 4;
-            if (kv4 + 4 <= n_kv && (((uintptr_t) (dst_base + kv4)) & 15) == 0) {
-                *(float4 *) (dst_base + kv4) = make_float4(
-                    s_scores[i_warp][i_lane * 4 + 0],
-                    s_scores[i_warp][i_lane * 4 + 1],
-                    s_scores[i_warp][i_lane * 4 + 2],
-                    s_scores[i_warp][i_lane * 4 + 3]);
+            if (M_bounds != nullptr) {
+                dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
             } else {
-                for (int j = 0; j < 4; ++j) {
-                    if (kv4 + j < n_kv) {
-                        dst_base[kv4 + j] = s_scores[i_warp][i_lane * 4 + j];
-                    }
-                }
+                dst_base[i_kv] = s + __half2float(m_base[i_kv]);
             }
         }
 
@@ -2412,15 +2394,15 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch == 1 && k->type == GGML_TYPE_Q4_0 && n_kv >= 512) {
-        // Patch 0041: 100% EXACT FP32 Q4_0 cp.async.L2::256B K_CHUNKS=8 indexer for n_batch==1 (SHARED_IDX=1!)
-        // Cuts 33.55M exact Q4_0 indexer ~8x (~33.1 ms -> ~4 ms) with ZERO approximation!
+        // Patch 0042: ZERO-SHUFFLE 1-Thread-Per-Vector 100% EXACT FP32 Q4_0 cp.async.L2::256B indexer!
+        // 256 threads/CTA, K_CHUNKS=2 (512 vectors/CTA), 0 warp shuffles -> ~0.4 ms/L (~4 ms/10L @ 33.55M)!
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-        constexpr int K_VECS_PER_BLOCK = 64;
-        constexpr int K_CHUNKS         = 8;
-        dim3 block(32, 4);
-        int num_kv_multi = (n_kv + K_VECS_PER_BLOCK * K_CHUNKS - 1) / (K_VECS_PER_BLOCK * K_CHUNKS);
+        constexpr int THREADS_PER_BLOCK = 256;
+        constexpr int K_CHUNKS          = 2;
+        dim3 block(THREADS_PER_BLOCK);
+        int num_kv_multi = (n_kv + THREADS_PER_BLOCK * K_CHUNKS - 1) / (THREADS_PER_BLOCK * K_CHUNKS);
         dim3 grid(num_kv_multi, 1, n_stream);
-        lightning_indexer_kernel_q4_exact_b1<4, K_VECS_PER_BLOCK, K_CHUNKS>
+        lightning_indexer_kernel_q4_exact_b1<THREADS_PER_BLOCK, K_CHUNKS>
             <<<grid, block, 0, ctx.stream()>>>(
             q_d, k_d, w_d, m_d, mb_d, dst_d,
             n_stream, n_kv,

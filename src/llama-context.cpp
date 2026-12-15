@@ -990,9 +990,12 @@ void llama_context::synchronize() {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
-    if (sched_alt) {
-        ggml_backend_sched_synchronize(sched_alt.get());
+    if (!ctx_synced) {
+        ggml_backend_sched_synchronize(sched.get());
+        if (sched_alt) {
+            ggml_backend_sched_synchronize(sched_alt.get());
+        }
+        ctx_synced = true;
     }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
@@ -2428,9 +2431,14 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (inject_src) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
-            // wait on the host: a device-side wait would stall our queue for the whole target batch,
-            // which trips the Metal command buffer timeout on long prompts
-            ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            // Patch 0053: On CUDA (no Metal CB timeout!) during small decode batches, use GPU-side event wait
+            // instead of host-blocking cudaEventSynchronize!
+            const char * bname = ggml_backend_name(inject_backend);
+            if (n_tokens_all <= 32 && bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
+                ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
+            } else {
+                ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
+            }
         } else {
             inject_src->synchronize();
         }
@@ -2446,7 +2454,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
-            ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            const char * bname = state_backend ? ggml_backend_name(state_backend) : nullptr;
+            if (n_tokens_all <= 32 && bname != nullptr && std::strncmp(bname, "CUDA", 4) == 0) {
+                ggml_backend_event_wait(state_backend, state_src->ev_h_nextn_written.get());
+            } else {
+                ggml_backend_event_synchronize(state_src->ev_h_nextn_written.get());
+            }
         } else {
             state_src->synchronize();
         }
@@ -3245,6 +3258,7 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph 
 ggml_status llama_context::graph_compute(
             ggml_cgraph * gf,
                    bool   batched) {
+    ctx_synced = false;
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 

@@ -1250,7 +1250,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    if (ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES && ggml_cuda_async_set_tensor_enabled()) {
+    if (n_tensors <= 4 && ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES && ggml_cuda_async_set_tensor_enabled()) {
         size_t total_bytes = 0;
         for (size_t i = 0; i < n_tensors; ++i) {
             total_bytes += sizes[i];
@@ -3500,11 +3500,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     const int         head_raw   = ggml_cuda_graph_head_chunk_size();
-    // Patch 0047 + 0052: Never head-chunk small graphs that fit inside a single chunk (e.g. DFlash2 inject/draft ~50-250 nodes),
-    // which previously caused a 219.7 us mid-layer GPU bubble waiting for chunk 1's CPU cudaGraphLaunch!
-    // For large monolithic graphs (>1200 nodes), use a 128-node head chunk (~800 us GPU work) to hide subsequent launches.
+    // Patch 0047 + 0054: Keep head-chunking enabled for all graphs > head_chunk + 16 (vital for 10x QSA cold-KV subgraphs
+    // at 8M-33.55M where overlapping chunk-1 launch behind chunk-0 saves ~1.8 ms/step!). For large monolithic graphs (>1200 nodes),
+    // use a 128-node head chunk (~800 us GPU work) to hide subsequent launches.
     const int         head_chunk = (head_raw > 0 && head_raw < 128 && cgraph->n_nodes > 1200) ? 128 : head_raw;
-    const bool        use_head   = head_chunk > 0 && (chunk_size == 0 ? (cgraph->n_nodes > head_chunk + 16) : (cgraph->n_nodes > chunk_size)) && (chunk_size == 0 || chunk_size > head_chunk);
+    const bool        use_head   = head_chunk > 0 && cgraph->n_nodes > head_chunk + 16 && (chunk_size == 0 || chunk_size > head_chunk);
     const int         body_chunk = chunk_size > 0 ? chunk_size : (use_head ? 64 : 0);
     int               chunk_end  = use_head ? head_chunk : chunk_size;
     size_t            n_chunks   = 0;

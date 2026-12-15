@@ -469,6 +469,7 @@ private:
     ggml_backend_sched_ptr sched_alt;
     llm_graph_result *     gf_res_alt_active = nullptr;
     bool                   sched_slot_is_alt = false;
+    bool                   ctx_synced        = true; // Patch 0053: skip redundant synchronize() across 8x get_sampled_token_ith()!
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

@@ -1977,6 +1977,49 @@ void ggml_cuda_mmq_few_q8_1_cache_invalidate_ptr(int device, const void * ptr, s
     }
 }
 
+int4 * ggml_cuda_mmq_few_alloc_prequant_d4_slot(int device, const ggml_tensor * dst, cudaStream_t stream) {
+    if (!ggml_cuda_mmq_few_q8_1_cache_enabled() ||
+        device < 0 || device >= GGML_CUDA_MAX_DEVICES || !dst || !dst->data ||
+        dst->type != GGML_TYPE_F32 || (dst->ne[0] % QK_K) != 0 ||
+        dst->ne[1] <= 0 || dst->ne[1] > MMQ_FEW_NCOLS || dst->ne[2] != 1 || dst->ne[3] != 1) {
+        return nullptr;
+    }
+    const int64_t nunits   = dst->ne[0] / QK_K;
+    const size_t  q8_bytes = (size_t) (nunits * MMQ_FEW_Q8_1_INT4) * sizeof(int4);
+    if (q8_bytes == 0 || q8_bytes > ggml_cuda_mmq_few_q8_1_device_cache::MAX_CACHE_BYTES) {
+        return nullptr;
+    }
+    auto & dc = ggml_cuda_get_mmq_few_q8_1_cache(device);
+    int pick = 0;
+    for (int s = 1; s < ggml_cuda_mmq_few_q8_1_device_cache::N_SLOTS; ++s) {
+        if (!dc.slots[s].valid || dc.slots[s].lru_tick < dc.slots[pick].lru_tick) {
+            pick = s;
+        }
+    }
+    auto & sl = dc.slots[pick];
+    if (!sl.q8_buf || sl.cap_bytes < q8_bytes) {
+        return nullptr;
+    }
+    ggml_cuda_mmq_few_q8_1_cache_invalidate_ptr(device, dst->data, ggml_nbytes(dst));
+    sl.valid     = true;
+    sl.src1_data = dst->data;
+    sl.src1_span = ggml_nbytes(dst);
+    sl.src1_type = GGML_TYPE_F32;
+    sl.ds_layout = MMQ_Q8_1_DS_LAYOUT_D4;
+    sl.nvfp4     = false;
+    sl.ne10      = dst->ne[0];
+    sl.s11       = dst->nb[1] / sizeof(float);
+    sl.s12       = dst->nb[2] / sizeof(float);
+    sl.s13       = dst->nb[3] / sizeof(float);
+    sl.ne11      = dst->ne[1];
+    sl.ne12      = dst->ne[2];
+    sl.ne13      = dst->ne[3];
+    sl.stream    = stream;
+    sl.lru_tick  = ++dc.tick;
+    dc.preserve_ptr = dst->data;
+    return sl.q8_buf;
+}
+
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -2538,6 +2581,7 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
 
 void ggml_cuda_mmq_few_q8_1_cache_reset(int device) { GGML_UNUSED(device); }
 void ggml_cuda_mmq_few_q8_1_cache_invalidate_ptr(int device, const void * ptr, size_t size) { GGML_UNUSED_VARS(device, ptr, size); }
+int4 * ggml_cuda_mmq_few_alloc_prequant_d4_slot(int device, const ggml_tensor * dst, cudaStream_t stream) { GGML_UNUSED_VARS(device, dst, stream); return nullptr; }
 
 void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
         const ggml_cuda_mm_fusion_args_host * fusion) {

@@ -3278,12 +3278,62 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
+    static const bool hc_post_norm_en = []() {
+        const char * e = getenv("GGML_CUDA_HC_POST_NORM_FUSE");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    auto try_hc_post_norm = [&](int post_idx, const ggml_tensor * gs_in, const ggml_tensor * gs_out) -> bool {
+        if (!hc_post_norm_en || post_idx + 2 >= cgraph->n_nodes) {
+            return false;
+        }
+        ggml_tensor * hc_post  = cgraph->nodes[post_idx];
+        const ggml_tensor * rms = cgraph->nodes[post_idx + 1];
+        ggml_tensor * mul_dst  = cgraph->nodes[post_idx + 2];
+        if (rms->op != GGML_OP_RMS_NORM || mul_dst->op != GGML_OP_MUL || rms->src[0] != hc_post) {
+            return false;
+        }
+        if (!ggml_cuda_can_fuse(cgraph, post_idx + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+            return false;
+        }
+        const ggml_tensor * x        = hc_post->src[0];
+        const ggml_tensor * residual = hc_post->src[1];
+        const ggml_tensor * post     = gs_in  ? gs_in->src[0] :
+                                       gs_out ? gs_out->src[0]->src[0] : hc_post->src[2];
+        const ggml_tensor * norm_w   = (mul_dst->src[0] == rms) ? mul_dst->src[1] :
+                                       (mul_dst->src[1] == rms) ? mul_dst->src[0] : nullptr;
+        const bool ok = norm_w != nullptr && hc_post->src[3] == nullptr &&
+            hc_post->type == GGML_TYPE_F32 && rms->type == GGML_TYPE_F32 && mul_dst->type == GGML_TYPE_F32 &&
+            x->type == GGML_TYPE_F32 && residual->type == GGML_TYPE_F32 && post->type == GGML_TYPE_F32 && norm_w->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(hc_post, mul_dst) &&
+            norm_w->ne[0] == x->ne[0] && (norm_w->ne[1] == 1 || norm_w->ne[1] == residual->ne[1]) && norm_w->ne[2] == 1 && norm_w->ne[3] == 1 &&
+            (x->ne[0] % 4 == 0) && x->ne[0] <= 4096 && x->ne[1] <= 65535 &&
+            x->nb[0] == sizeof(float) && residual->nb[0] == sizeof(float) && norm_w->nb[0] == sizeof(float) &&
+            hc_post->nb[0] == sizeof(float) && mul_dst->nb[0] == sizeof(float) &&
+            (x->nb[1] % 16 == 0) && (residual->nb[1] % 16 == 0) && (residual->nb[2] % 16 == 0) &&
+            (norm_w->nb[1] % 16 == 0) && (hc_post->nb[1] % 16 == 0) && (hc_post->nb[2] % 16 == 0) &&
+            (mul_dst->nb[1] % 16 == 0) && (mul_dst->nb[2] % 16 == 0) &&
+            (((uintptr_t) x->data & 15) == 0) && (((uintptr_t) residual->data & 15) == 0) &&
+            (((uintptr_t) norm_w->data & 15) == 0) && (((uintptr_t) hc_post->data & 15) == 0) &&
+            (((uintptr_t) mul_dst->data & 15) == 0);
+        if (!ok) {
+            return false;
+        }
+        ggml_cuda_op_dsv4_hc_post_rms_norm_mul(*cuda_ctx, hc_post, rms, mul_dst, gs_in, gs_out);
+        return true;
+    };
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        if (try_hc_post_norm(i + 3, node, cgraph->nodes[i + 2])) {
+            return 5;
+        }
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        if (try_hc_post_norm(i + 2, nullptr, cgraph->nodes[i + 1])) {
+            return 4;
+        }
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], nullptr, cgraph->nodes[i + 1]);
         return 2;
     }
@@ -3447,7 +3497,24 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             cgraph->nodes[i + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 2]) == GGML_UNARY_OP_SILU) {
             add_alloc_deps(i, i + 2);
         }
-        // Patch 0049: Keep inputs alive across DSV4_HC_PRE -> RMS_NORM -> MUL and dual top_k_rows fusions!
+        // Patch 0049 + 0052: Keep inputs alive across DSV4_HC_PRE/POST -> RMS_NORM -> MUL and dual top_k_rows fusions!
+        if (i + 5 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 1]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 2]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 3]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 4]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 5]->op == GGML_OP_MUL) {
+            add_alloc_deps(i, i + 5);
+        }
+        if (i + 4 < cgraph->n_nodes &&
+            cgraph->nodes[i]->op == GGML_OP_UNARY && ggml_get_unary_op(cgraph->nodes[i]) == GGML_UNARY_OP_SIGMOID &&
+            cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+            cgraph->nodes[i + 2]->op == GGML_OP_DSV4_HC_POST &&
+            cgraph->nodes[i + 3]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + 4]->op == GGML_OP_MUL) {
+            add_alloc_deps(i, i + 4);
+        }
         if (i + 2 < cgraph->n_nodes &&
             cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE &&
             cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&

@@ -1081,11 +1081,10 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
-// Patch 0050 (Wave 4A): Zero-sync per-device pinned H2D ring buffer for small <= 64 KiB ggml_backend_tensor_set()!
-// Eliminates 12+ synchronous cudaStreamSynchronize() stalls/step while preserving strict stream ordering via GPU-side cudaStreamWaitEvent.
+// Patch 0050 + 0052: Zero-sync per-device pinned H2D ring buffer (8 MiB, up to 256 KiB single op) for set_tensor, set_tensor_2d, set_tensor_n & memset_tensor!
 struct ggml_cuda_async_h2d_ring {
-    static constexpr size_t RING_BYTES = 4u * 1024u * 1024u;
-    static constexpr size_t MAX_SINGLE = 65536u;
+    static constexpr size_t RING_BYTES = 8u * 1024u * 1024u;
+    static constexpr size_t MAX_SINGLE = 262144u;
 
     std::mutex            mtx;
     uint8_t             * pinned_buf = nullptr;
@@ -1148,6 +1147,16 @@ static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (size > 0 && ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES && ggml_cuda_async_set_tensor_enabled()) {
+        auto & ring = ggml_cuda_get_h2d_ring(ctx->device);
+        std::lock_guard<std::mutex> lk(ring.mtx);
+        if (ring.ensure_init(ctx->device)) {
+            CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, ring.stream));
+            CUDA_CHECK(cudaEventRecord(ring.done_ev, ring.stream));
+            ring.seq.fetch_add(1, std::memory_order_release);
+            return;
+        }
+    }
     ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1196,6 +1205,30 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    const size_t total_bytes = size * n_copies;
+    if (total_bytes > 0 && total_bytes <= ggml_cuda_async_h2d_ring::MAX_SINGLE &&
+        ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES &&
+        ggml_cuda_async_set_tensor_enabled()) {
+        auto & ring = ggml_cuda_get_h2d_ring(ctx->device);
+        std::lock_guard<std::mutex> lk(ring.mtx);
+        if (ring.ensure_init(ctx->device)) {
+            const size_t aligned = (total_bytes + 63u) & ~size_t(63u);
+            if (ring.offset + aligned > ggml_cuda_async_h2d_ring::RING_BYTES) {
+                CUDA_CHECK(cudaStreamSynchronize(ring.stream));
+                ring.offset = 0;
+            }
+            uint8_t * slot = ring.pinned_buf + ring.offset;
+            for (size_t c = 0; c < n_copies; ++c) {
+                memcpy(slot + c * size, (const char *) data + c * stride_data, size);
+            }
+            CUDA_CHECK(cudaMemcpy2DAsync(
+                (char *) tensor->data + offset, stride_tensor, slot, size, size, n_copies, cudaMemcpyHostToDevice, ring.stream));
+            CUDA_CHECK(cudaEventRecord(ring.done_ev, ring.stream));
+            ring.offset += aligned;
+            ring.seq.fetch_add(1, std::memory_order_release);
+            return;
+        }
+    }
     ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
@@ -1217,6 +1250,35 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES && ggml_cuda_async_set_tensor_enabled()) {
+        size_t total_bytes = 0;
+        for (size_t i = 0; i < n_tensors; ++i) {
+            total_bytes += sizes[i];
+        }
+        if (total_bytes > 0 && total_bytes <= ggml_cuda_async_h2d_ring::MAX_SINGLE) {
+            auto & ring = ggml_cuda_get_h2d_ring(ctx->device);
+            std::lock_guard<std::mutex> lk(ring.mtx);
+            if (ring.ensure_init(ctx->device)) {
+                const size_t aligned = (total_bytes + 63u) & ~size_t(63u);
+                if (ring.offset + aligned > ggml_cuda_async_h2d_ring::RING_BYTES) {
+                    CUDA_CHECK(cudaStreamSynchronize(ring.stream));
+                    ring.offset = 0;
+                }
+                uint8_t * slot = ring.pinned_buf + ring.offset;
+                size_t pos = 0;
+                for (size_t i = 0; i < n_tensors; ++i) {
+                    if (sizes[i] == 0) continue;
+                    memcpy(slot + pos, data[i], sizes[i]);
+                    CUDA_CHECK(cudaMemcpyAsync((char *) tensors[i]->data + offsets[i], slot + pos, sizes[i], cudaMemcpyHostToDevice, ring.stream));
+                    pos += sizes[i];
+                }
+                CUDA_CHECK(cudaEventRecord(ring.done_ev, ring.stream));
+                ring.offset += aligned;
+                ring.seq.fetch_add(1, std::memory_order_release);
+                return;
+            }
+        }
+    }
     ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
@@ -3438,11 +3500,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
     const int         chunk_size = ggml_cuda_graph_chunk_size();
     const int         head_raw   = ggml_cuda_graph_head_chunk_size();
-    // Patch 0047: For large monolithic graphs (>1200 nodes, e.g. 4K / full-HBM2e), a tiny 16-node head chunk
-    // finishes in ~30 us while CPU cudaGraphLaunch of chunk 1 takes ~365 us, causing a 333 us mid-step GPU stall.
-    // Use 128-node head chunk (~800 us GPU work) on large graphs so chunk 1..N launches hide 100% behind it!
+    // Patch 0047 + 0052: Never head-chunk small graphs that fit inside a single chunk (e.g. DFlash2 inject/draft ~50-250 nodes),
+    // which previously caused a 219.7 us mid-layer GPU bubble waiting for chunk 1's CPU cudaGraphLaunch!
+    // For large monolithic graphs (>1200 nodes), use a 128-node head chunk (~800 us GPU work) to hide subsequent launches.
     const int         head_chunk = (head_raw > 0 && head_raw < 128 && cgraph->n_nodes > 1200) ? 128 : head_raw;
-    const bool        use_head   = head_chunk > 0 && cgraph->n_nodes > head_chunk + 16 && (chunk_size == 0 || chunk_size > head_chunk);
+    const bool        use_head   = head_chunk > 0 && (chunk_size == 0 ? (cgraph->n_nodes > head_chunk + 16) : (cgraph->n_nodes > chunk_size)) && (chunk_size == 0 || chunk_size > head_chunk);
     const int         body_chunk = chunk_size > 0 ? chunk_size : (use_head ? 64 : 0);
     int               chunk_end  = use_head ? head_chunk : chunk_size;
     size_t            n_chunks   = 0;

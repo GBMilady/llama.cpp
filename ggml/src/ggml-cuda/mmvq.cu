@@ -39,7 +39,7 @@ struct ggml_cuda_q8_1_cache_slot {
 };
 
 struct ggml_cuda_q8_1_device_cache {
-    static constexpr int N_SLOTS = 2;
+    static constexpr int N_SLOTS = 4;
     static constexpr size_t DEFAULT_SLOT_BYTES = 512 * 1024; // 512 KiB covers K<=16384, N<=8
     static constexpr size_t MAX_CACHE_BYTES    = 2 * 1024 * 1024;
     ggml_cuda_q8_1_cache_slot slots[N_SLOTS];

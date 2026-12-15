@@ -3437,16 +3437,20 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 if (t->op == GGML_OP_CUSTOM) {
                     ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+                    ggml_cuda_mmq_few_q8_1_cache_reset(cuda_ctx->device);
                     return;
                 }
                 if (t->data) {
                     ggml_cuda_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->data, ggml_nbytes(t));
+                    ggml_cuda_mmq_few_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->data, ggml_nbytes(t));
                 }
                 if (t->op == GGML_OP_CPY && t->src[1] && t->src[1]->data) {
                     ggml_cuda_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->src[1]->data, ggml_nbytes(t->src[1]));
+                    ggml_cuda_mmq_few_q8_1_cache_invalidate_ptr(cuda_ctx->device, t->src[1]->data, ggml_nbytes(t->src[1]));
                 }
             };
             ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+            ggml_cuda_mmq_few_q8_1_cache_reset(cuda_ctx->device);
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3456,6 +3460,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 if (use_cuda_graph && chunk_end > 0 && i >= chunk_end && !is_concurrent_event_active && !ggml_cuda_internal_async_open(*cuda_ctx)) {
                     ggml_cuda_graph_launch_chunk(cuda_ctx, graph, n_chunks++);
                     ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+                    ggml_cuda_mmq_few_q8_1_cache_reset(cuda_ctx->device);
                     CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
                     chunk_end = body_chunk > 0 ? (i + body_chunk) : 0;
                 }
@@ -3466,6 +3471,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node == concurrent_event->join_node) {
                         cuda_ctx->curr_stream_no = 0;
                         ggml_cuda_q8_1_cache_reset(cuda_ctx->device);
+                        ggml_cuda_mmq_few_q8_1_cache_reset(cuda_ctx->device);
                         for (int i = 1; i <= concurrent_event->n_streams; ++i) {
                             // Wait on join events of forked streams in the main stream
                             CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[i - 1],

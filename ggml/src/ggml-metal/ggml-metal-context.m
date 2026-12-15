@@ -914,7 +914,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     const struct ggml_tensor * nd = gf->nodes[k];
                     for (int r = 0; r < n_reg; ++r) {
                         if (g_midcb_entries[r].tensor == nd) {
-                            trigs[n_trigs].split_idx = k + 1;
+                            int sp = k + 1;
+                            // If nd starts a consecutive top_k_rows (I32 + F16) pair, keep both nodes in CB_A
+                            // so GGML_METAL_FUSION_TOP_K_ROWS_DUAL writes both in a single sort pass!
+                            if (k + 2 < gf->n_nodes &&
+                                nd->op == GGML_OP_CUSTOM && gf->nodes[k + 1]->op == GGML_OP_CUSTOM) {
+                                const char * id0 = ggml_internal_op_id(nd);
+                                const char * id1 = ggml_internal_op_id(gf->nodes[k + 1]);
+                                if (id0 && id1 && strcmp(id0, "ggml_internal_top_k_rows") == 0 &&
+                                    strcmp(id1, "ggml_internal_top_k_rows") == 0) {
+                                    sp = k + 2;
+                                }
+                            }
+                            trigs[n_trigs].split_idx = sp;
                             trigs[n_trigs].tensor    = nd;
                             trigs[n_trigs].cb        = g_midcb_entries[r].cb;
                             trigs[n_trigs].userdata  = g_midcb_entries[r].userdata;

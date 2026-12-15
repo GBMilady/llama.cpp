@@ -1422,9 +1422,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     }();
     if ((qsa_midcb_mode_attn == 1 || qsa_midcb_mode_attn == 3) &&
         sel_rows != nullptr && inp->mctx->is_cold_kv() && n_tokens >= 1 && n_tokens <= 16) {
-        // Expand sel_rows into gf BEFORE build_qkv so CB_A finishes sel_rows first and fires
-        // 64-thread NVMe pread() asynchronously while CB_B runs build_qkv + Norm + gate + RoPE + sel!
+        // Expand sel_rows (and adjacent sel for Metal dual-output top_k_rows fusion!) into gf BEFORE build_qkv
+        // so CB_A finishes both in ONE bitonic sort pass and fires 64-thread NVMe pread() asynchronously while
+        // CB_B runs build_qkv + Norm + gate + RoPE!
         ggml_build_forward_expand(gf, sel_rows);
+        if (sel) {
+            ggml_build_forward_expand(gf, sel);
+        }
         inp->mctx->cold_kv_midcb_sel_rows(il, sel_rows);
     }
 

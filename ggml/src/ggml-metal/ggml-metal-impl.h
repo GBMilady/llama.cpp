@@ -1333,6 +1333,23 @@ typedef struct {
     int32_t  pass;
 } ggml_metal_kargs_top_k_pradix;
 
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  k;
+    int32_t  k_global;
+    int32_t  win_blocks;
+    int32_t  n_strata;
+    int32_t  chunks_per_stratum;
+    int32_t  nms_radius;
+    int32_t  strat_win;
+} ggml_metal_kargs_top_k_post;
+
 // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
 // with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup
 #define GGML_METAL_FWHT_TG_MIN_N 512
@@ -1448,6 +1465,38 @@ typedef struct {
 } ggml_metal_kargs_top_k_rows;
 
 typedef struct {
+    int32_t  n_res;
+    int32_t  ne1;
+    int32_t  ne2;
+    int32_t  n_kv;
+    int32_t  n_top;
+    int32_t  n_pick;
+    int32_t  n_blk;
+    int32_t  n_extra;
+    int32_t  blocks_identity;
+    uint64_t nb_i1;
+    uint64_t nb_i2;
+    uint64_t nb_i3;
+    uint64_t nb_f1;
+    uint64_t nb_f2;
+    uint64_t nb_f3;
+    uint64_t nbk0;
+    uint64_t nbk1;
+    uint64_t nbk2;
+    uint64_t nbk3;
+    uint64_t nbs0;
+    uint64_t nbs1;
+    uint64_t nbs2;
+    uint64_t nbs3;
+    uint64_t nbb0;
+    uint64_t nbb1;
+    uint64_t nbe0;
+    uint64_t nbe1;
+    uint64_t nbe2;
+    uint64_t nbe3;
+} ggml_metal_kargs_top_k_rows_dual;
+
+typedef struct {
     int32_t  n_tokens;
     int32_t  n_iter;
     uint64_t nb_m0;
@@ -1473,6 +1522,21 @@ typedef struct {
     uint64_t nb_d1;
     float    scale;
 } ggml_metal_kargs_dsv4_hc_pre;
+
+typedef struct {
+    int32_t  n_embd;
+    int32_t  n_tokens;
+    uint64_t nb_x0;
+    uint64_t nb_x1;
+    uint64_t nb_x2;
+    uint64_t nb_w0;
+    uint64_t nb_w1;
+    uint64_t nb_w2;
+    uint64_t nb_d0;
+    uint64_t nb_d1;
+    float    scale;
+    float    eps;
+} ggml_metal_kargs_dsv4_hc_pre_rms_norm;
 
 typedef struct {
     int32_t  n_embd;

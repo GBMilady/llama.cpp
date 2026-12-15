@@ -1556,7 +1556,6 @@ kernel void kernel_top_k_pradix_gather(
         }
     }
 }
-
 // Single-TG Prefill 3-pass float4 Radix-Select TOP_K (nrows >= 16, ncols >= 8192):
 // 1 kernel dispatch total, 0 bytes global scratch, 8 KB TG histogram reused across all 3 passes!
 kernel void kernel_top_k_pradix_single_tg(
@@ -1871,6 +1870,299 @@ kernel void kernel_top_k_pradix_single_tg(
                 dst_row[tie_dst_base + tpos] = (int32_t) col;
             }
             pos += popcount(ballot);
+        }
+    }
+}
+
+// Patch 0051: Port of CUDA Patches 0036/0036v3b/0046 —
+// 1) In-place Bitonic Global-Hit Window Expansion (GGML_METAL_TOP_K_EXPAND=W, ~10 us/layer, 0 extra scratch!)
+kernel void kernel_top_k_global_window_expand(
+        constant ggml_metal_kargs_top_k_post & args,
+        device const char    * src0,
+        device       int32_t * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int MAX_K      = 2048;
+
+    const int i01 = (int) tgpig.x;
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
+    device       int32_t * row_dst = dst + (size_t) row * args.k;
+
+    const int ncols      = args.ne00;
+    const int k          = args.k;
+    const int k_out      = args.k_global;
+    const int win_blocks = args.win_blocks;
+    const int n_pad      = (k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048);
+
+    threadgroup float   s_val[MAX_K];
+    threadgroup int32_t s_col[MAX_K];
+    threadgroup int32_t win_start[MAX_K / 2];
+    threadgroup int32_t n_selected;
+
+    for (int i = (int) tiitg; i < n_pad; i += BLOCK_SIZE) {
+        if (i < k) {
+            const int32_t c = row_dst[i];
+            s_col[i] = c;
+            s_val[i] = (c >= 0 && c < ncols) ? row_src[c] : -INFINITY;
+        } else {
+            s_col[i] = -1;
+            s_val[i] = -INFINITY;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Parallel bitonic sort descending by (s_val, -s_col)
+    for (int size = 2; size <= n_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int idx = (int) tiitg; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
+                const int pos     = 2 * idx - (idx & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float   va = s_val[pos];
+                const float   vb = s_val[partner];
+                const int32_t ca = s_col[pos];
+                const int32_t cb = s_col[partner];
+                const bool a_better = (va > vb) || (va == vb && (ca >= 0 && (cb < 0 || ca < cb)));
+                if (dir_desc ? !a_better : a_better) {
+                    s_val[pos]     = vb;
+                    s_col[pos]     = cb;
+                    s_val[partner] = va;
+                    s_col[partner] = ca;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int lead     = (win_blocks >= 4) ? 1 : 0;
+    const int max_wins = min(MAX_K / 2, (k_out + win_blocks - 1) / win_blocks);
+    if (tiitg == 0) {
+        int nw = 0;
+        for (int i = 0; i < k && nw < max_wins; ++i) {
+            if (s_val[i] <= -1e30f || s_col[i] < 0) {
+                break;
+            }
+            const int p = s_col[i];
+            int ws = p - lead;
+            if (ws < 0) ws = 0;
+            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+            bool overlap = false;
+            for (int w = 0; w < nw; ++w) {
+                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (!overlap) {
+                win_start[nw++] = ws;
+            }
+        }
+        n_selected = nw;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int nw = n_selected;
+    const int total_win_slots = nw * win_blocks;
+    for (int i = (int) tiitg; i < k_out; i += BLOCK_SIZE) {
+        if (i < total_win_slots) {
+            const int w = i / win_blocks;
+            const int j = i % win_blocks;
+            row_dst[i] = win_start[w] + j;
+        } else {
+            row_dst[i] = s_col[i];
+        }
+    }
+}
+
+// 2) Stratified Temporal-Diversity Peak Scan Pass 1 (float4 coalesced scan + NMS exclusion against global winners)
+kernel void kernel_top_k_stratified_peak_pass1(
+        constant ggml_metal_kargs_top_k_post & args,
+        device const char    * src0,
+        device const int32_t * dst,
+        device       char    * tmp,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+
+    const int total_sc = args.n_strata * args.chunks_per_stratum;
+    const int sc  = (int) tgpig.x % total_sc;
+    const int i01 = (int) tgpig.x / total_sc;
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    const int s = sc / args.chunks_per_stratum;
+    const int c = sc % args.chunks_per_stratum;
+
+    const int ncols      = args.ne00;
+    const int k_global   = args.k_global;
+    const int nms_radius = args.nms_radius;
+
+    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
+    device const int32_t * row_glb = dst + (size_t) row * args.k;
+
+    const int s_lo  = (int) (((int64_t) s * ncols) / args.n_strata);
+    const int s_hi  = (int) (((int64_t) (s + 1) * ncols) / args.n_strata);
+    const int s_len = s_hi - s_lo;
+    const int c_lo  = s_lo + (int) (((int64_t) c * s_len) / args.chunks_per_stratum);
+    const int c_hi  = s_lo + (int) (((int64_t) (c + 1) * s_len) / args.chunks_per_stratum);
+
+    threadgroup int32_t     excl_cols[2048];
+    threadgroup atomic_uint n_excl;
+    if (tiitg == 0) {
+        atomic_store_explicit(&n_excl, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = (int) tiitg; i < k_global; i += BLOCK_SIZE) {
+        const int g = row_glb[i];
+        if (g >= 0 && g + nms_radius >= c_lo && g - nms_radius < c_hi) {
+            const uint slot = atomic_fetch_add_explicit(&n_excl, 1u, memory_order_relaxed);
+            if (slot < 2048u) {
+                excl_cols[slot] = g;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int excl_cnt = (int) min(atomic_load_explicit(&n_excl, memory_order_relaxed), 2048u);
+
+    float   best_v = -INFINITY;
+    int32_t best_c = -1;
+
+    #define STRAT_CONSIDER(val_expr, col_expr) do { \
+        const float _v = (val_expr); \
+        const int _col = (col_expr); \
+        if (_v > best_v && _v > -1e30f) { \
+            bool _blocked = false; \
+            for (int _e = 0; _e < excl_cnt; ++_e) { \
+                const int _d = _col - excl_cols[_e]; \
+                if (_d >= -nms_radius && _d <= nms_radius) { \
+                    _blocked = true; \
+                    break; \
+                } \
+            } \
+            if (!_blocked) { \
+                best_v = _v; \
+                best_c = _col; \
+            } \
+        } \
+    } while (0)
+
+    const int aligned_lo = (c_lo + 3) & ~3;
+    const int aligned_hi = c_hi & ~3;
+
+    if ((int) tiitg < aligned_lo - c_lo && c_lo + (int) tiitg < c_hi) {
+        STRAT_CONSIDER(row_src[c_lo + (int) tiitg], c_lo + (int) tiitg);
+    }
+
+    const int n_vec = (aligned_hi > aligned_lo) ? ((aligned_hi - aligned_lo) >> 2) : 0;
+    device const float4 * vec_src = (device const float4 *) (row_src + aligned_lo);
+    for (int vi = (int) tiitg; vi < n_vec; vi += BLOCK_SIZE) {
+        const float4 fv = vec_src[vi];
+        const int base = aligned_lo + (vi << 2);
+        if (fv.x > best_v) STRAT_CONSIDER(fv.x, base + 0);
+        if (fv.y > best_v) STRAT_CONSIDER(fv.y, base + 1);
+        if (fv.z > best_v) STRAT_CONSIDER(fv.z, base + 2);
+        if (fv.w > best_v) STRAT_CONSIDER(fv.w, base + 3);
+    }
+
+    if (aligned_hi >= aligned_lo) {
+        const int tail_col = aligned_hi + (int) tiitg;
+        if (tail_col < c_hi) {
+            STRAT_CONSIDER(row_src[tail_col], tail_col);
+        }
+    }
+    #undef STRAT_CONSIDER
+
+    threadgroup float   s_val[BLOCK_SIZE];
+    threadgroup int32_t s_col[BLOCK_SIZE];
+    s_val[tiitg] = best_v;
+    s_col[tiitg] = best_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if ((int) tiitg < stride) {
+            const float   ov = s_val[tiitg + stride];
+            const int32_t oc = s_col[tiitg + stride];
+            const float   cv = s_val[tiitg];
+            const int32_t cc = s_col[tiitg];
+            if (oc >= 0 && (cc < 0 || ov > cv || (ov == cv && oc < cc))) {
+                s_val[tiitg] = ov;
+                s_col[tiitg] = oc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tiitg == 0) {
+        const size_t nrows   = (size_t) args.ne01 * args.ne02 * args.ne03;
+        const size_t n_slots = nrows * (size_t) total_sc;
+        device float   * part_val = (device float   *) tmp;
+        device int32_t * part_col = (device int32_t *) (part_val + n_slots);
+        const size_t out_idx = (size_t) row * (size_t) total_sc + (size_t) sc;
+        part_val[out_idx] = s_val[0];
+        part_col[out_idx] = s_col[0];
+    }
+}
+
+// 3) Stratified Temporal-Diversity Window Fill (writes S * strat_win slots into dst[k_global .. k-1])
+kernel void kernel_top_k_stratified_window_fill(
+        constant ggml_metal_kargs_top_k_post & args,
+        device const char    * tmp,
+        device       int32_t * dst,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    const int i01 = (int) tgpig.x;
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    const int total_sc = args.n_strata * args.chunks_per_stratum;
+    const size_t nrows   = (size_t) args.ne01 * args.ne02 * args.ne03;
+    const size_t n_slots = nrows * (size_t) total_sc;
+    device const float   * part_val = (device const float   *) tmp;
+    device const int32_t * part_col = (device const int32_t *) (part_val + n_slots);
+    device       int32_t * row_dst  = dst + (size_t) row * args.k;
+
+    threadgroup int32_t s_peak[64];
+    if ((int) tiitg < args.n_strata) {
+        const int s = (int) tiitg;
+        float   bv = -INFINITY;
+        int32_t bc = -1;
+        const size_t base = (size_t) row * (size_t) total_sc + (size_t) s * (size_t) args.chunks_per_stratum;
+        for (int c = 0; c < args.chunks_per_stratum; ++c) {
+            const float   v  = part_val[base + c];
+            const int32_t cl = part_col[base + c];
+            if (cl >= 0 && (bc < 0 || v > bv || (v == bv && cl < bc))) {
+                bv = v;
+                bc = cl;
+            }
+        }
+        s_peak[s] = bc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int sw   = args.strat_win;
+    const int lead = (sw >= 4) ? 2 : ((sw >= 2) ? 1 : 0);
+    const int n_strat_slots = args.n_strata * sw;
+    for (int idx = (int) tiitg; idx < n_strat_slots; idx += 256) {
+        const int out_pos = args.k_global + idx;
+        if (out_pos < args.k) {
+            const int s = idx / sw;
+            const int j = idx % sw;
+            const int p = s_peak[s];
+            if (p >= 0) {
+                int ws = p - lead;
+                if (ws < 0) ws = 0;
+                if (ws + sw > args.ne00) ws = max(0, args.ne00 - sw);
+                row_dst[out_pos] = ws + j;
+            }
         }
     }
 }

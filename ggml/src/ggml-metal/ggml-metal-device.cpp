@@ -560,15 +560,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexe
     return res;
 }
 
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer_mma_q8_0(
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_lightning_indexer_mma(
         ggml_metal_library_t lib,
+        enum ggml_type k_type,
         int  rt,
         bool prefill) {
+    const char * tname = ggml_type_name(k_type);
     char name[256];
     if (prefill) {
-        snprintf(name, 256, "kernel_lightning_indexer_mma_prefill_q8_0");
+        snprintf(name, 256, "kernel_lightning_indexer_mma_prefill_%s", tname);
     } else {
-        snprintf(name, 256, "kernel_lightning_indexer_mma_q8_0_rt%d_kc4", rt);
+        snprintf(name, 256, "kernel_lightning_indexer_mma_%s_rt%d_kc4", tname, rt);
     }
 
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
@@ -658,6 +660,52 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows(
 
     ggml_metal_cv_free(cv);
 
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_top_k_rows_dual(
+        ggml_metal_library_t lib,
+        bool has_score,
+        bool has_blocks,
+        bool has_extra) {
+    const char * base = "kernel_top_k_rows_bitonic_dual";
+    char name[256];
+    snprintf(name, 256, "%s_sc=%d_bl=%d_ex=%d", base, has_score ? 1 : 0, has_blocks ? 1 : 0, has_extra ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (res.pipeline) {
+        return res;
+    }
+
+    ggml_metal_cv_t cv = ggml_metal_cv_init();
+    ggml_metal_cv_set_bool(cv, has_score,  FC_TOP_K_ROWS + 0);
+    ggml_metal_cv_set_bool(cv, has_blocks, FC_TOP_K_ROWS + 1);
+    ggml_metal_cv_set_bool(cv, has_extra,  FC_TOP_K_ROWS + 2);
+
+    res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+    ggml_metal_cv_free(cv);
+    return res;
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_dsv4_hc_pre_rms_norm_mul(
+        ggml_metal_library_t lib,
+        int  n_hc,
+        bool gated) {
+    const char * base = "kernel_dsv4_hc_pre_rms_norm_mul_f32";
+    char name[256];
+    snprintf(name, 256, "%s_n_hc=%d_gated=%d", base, n_hc, gated ? 1 : 0);
+
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (res.pipeline) {
+        return res;
+    }
+
+    ggml_metal_cv_t cv = ggml_metal_cv_init();
+    ggml_metal_cv_set_int32(cv, n_hc,  FC_DSV4_HC + 0);
+    ggml_metal_cv_set_bool (cv, gated, FC_DSV4_HC + 2);
+
+    res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+    ggml_metal_cv_free(cv);
     return res;
 }
 

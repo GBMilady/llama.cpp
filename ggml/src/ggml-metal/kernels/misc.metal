@@ -730,6 +730,7 @@ template [[host_name("kernel_fwht_f16_8192")]] kernel kernel_fwht_f16_t kernel_f
 
 constant int  FC_dsv4_hc_n_hc      [[function_constant(FC_DSV4_HC + 0)]];
 constant bool FC_dsv4_hc_post_sig2 [[function_constant(FC_DSV4_HC + 1)]];
+constant bool FC_dsv4_hc_pre_gated [[function_constant(FC_DSV4_HC + 2)]];
 
 kernel void kernel_dsv4_hc_comb_f32(
         constant ggml_metal_kargs_dsv4_hc_comb & args,
@@ -877,6 +878,94 @@ kernel void kernel_dsv4_hc_pre_gated_f32(
     }
 
     *(device float *) (dst + i0*args.nb_d0 + it*args.nb_d1) = args.scale*result;
+}
+
+// Patch 0051: Fused DSV4_HC_PRE -> RMS_NORM -> MUL(1D weight) in registers (1 TG/token, 256 threads, VPT_MAX=4 -> n_embd<=4096)
+kernel void kernel_dsv4_hc_pre_rms_norm_mul_f32(
+        constant ggml_metal_kargs_dsv4_hc_pre_rms_norm & args,
+        device const char * x,
+        device const char * weights,
+        device const char * norm_w,
+        device       char * dst,
+        uint3   tgpig[[threadgroup_position_in_grid]],
+        ushort  tiitg[[thread_index_in_threadgroup]],
+        ushort  tiisg[[thread_index_in_simdgroup]],
+        ushort  sgitg[[simdgroup_index_in_threadgroup]]) {
+    constexpr int BLOCK   = 256;
+    constexpr int NSG     = 8;
+    constexpr int VPT_MAX = 4;
+
+    const int it      = (int) tgpig.x;
+    const int n_embd4 = args.n_embd >> 2;
+
+    float w_reg[4];
+    if (!FC_dsv4_hc_pre_gated && FC_dsv4_hc_n_hc <= 4) {
+        const float w_lane = ((int) tiisg < FC_dsv4_hc_n_hc)
+            ? *(device const float *) (weights + (uint64_t) tiisg * args.nb_w0 + (uint64_t) it * args.nb_w1)
+            : 0.0f;
+        FOR_UNROLL (int ih = 0; ih < FC_dsv4_hc_n_hc; ++ih) {
+            w_reg[ih] = simd_shuffle(w_lane, ih);
+        }
+    }
+
+    float4 xs[VPT_MAX];
+    float sum_sq = 0.0f;
+    device const char * x_it = x + (uint64_t) it * args.nb_x2;
+    device const char * w_it = weights + (uint64_t) it * (FC_dsv4_hc_pre_gated ? args.nb_w2 : args.nb_w1);
+
+    FOR_UNROLL (int k = 0; k < VPT_MAX; ++k) {
+        const int i4 = (int) tiitg + k * BLOCK;
+        if (i4 < n_embd4) {
+            device const char * xp = x_it + (uint64_t) i4 * 16;
+            float4 s = float4(0.0f);
+            if (FC_dsv4_hc_pre_gated) {
+                device const char * wp = w_it + (uint64_t) i4 * 16;
+                FOR_UNROLL (int ih = 0; ih < FC_dsv4_hc_n_hc; ++ih) {
+                    const float4 xv = *(device const float4 *) (xp + (uint64_t) ih * args.nb_x1);
+                    const float4 wv = *(device const float4 *) (wp + (uint64_t) ih * args.nb_w1);
+                    const float4 g  = 1.0f / (1.0f + exp(-wv));
+                    s = fma(xv, g, s);
+                }
+            } else {
+                FOR_UNROLL (int ih = 0; ih < FC_dsv4_hc_n_hc; ++ih) {
+                    const float4 xv = *(device const float4 *) (xp + (uint64_t) ih * args.nb_x1);
+                    const float  wv = (FC_dsv4_hc_n_hc <= 4)
+                        ? w_reg[ih]
+                        : *(device const float *) (w_it + (uint64_t) ih * args.nb_w0);
+                    s = fma(xv, float4(wv), s);
+                }
+            }
+            s *= args.scale;
+            xs[k] = s;
+            sum_sq += dot(s, s);
+        }
+    }
+
+    threadgroup float s_sum[NSG];
+    const float sg_sum = simd_sum(sum_sq);
+    if (tiisg == 0) {
+        s_sum[sgitg] = sg_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg == 0) {
+        const float v = (tiisg < NSG) ? s_sum[tiisg] : 0.0f;
+        const float tot = simd_sum(v);
+        if (tiisg == 0) {
+            s_sum[0] = rsqrt(tot / (float) args.n_embd + args.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float rms_scale = s_sum[0];
+
+    device const float4 * nw_p = (device const float4 *) norm_w;
+    device       float4 * dp   = (device float4 *) (dst + (uint64_t) it * args.nb_d1);
+    FOR_UNROLL (int k = 0; k < VPT_MAX; ++k) {
+        const int i4 = (int) tiitg + k * BLOCK;
+        if (i4 < n_embd4) {
+            dp[i4] = xs[k] * rms_scale * nw_p[i4];
+        }
+    }
 }
 
 kernel void kernel_dsv4_hc_post_nocomb_f32(
@@ -1421,6 +1510,87 @@ typedef decltype(kernel_top_k_rows_bitonic<float>)   kernel_top_k_rows_bitonic_f
 template [[host_name("kernel_top_k_rows_bitonic_i32")]] kernel kernel_top_k_rows_bitonic_i32_t kernel_top_k_rows_bitonic<int32_t>;
 template [[host_name("kernel_top_k_rows_bitonic_f16")]] kernel kernel_top_k_rows_bitonic_f16_t kernel_top_k_rows_bitonic<half>;
 template [[host_name("kernel_top_k_rows_bitonic_f32")]] kernel kernel_top_k_rows_bitonic_f32_t kernel_top_k_rows_bitonic<float>;
+
+// Patch 0051: Dual-output bitonic top_k_rows — writes BOTH I32 sel_rows AND F16 sel mask in ONE sort + ONE score scan!
+kernel void kernel_top_k_rows_bitonic_dual(
+        constant ggml_metal_kargs_top_k_rows_dual & args,
+        device const char * top_k,
+        device const char * score,
+        device const char * blocks,
+        device const char * extra,
+        device       char * dst_i32,
+        device       char * dst_f16,
+        threadgroup int32_t * picks [[threadgroup(0)]],
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+
+    const int ir = (int) tgpig.x;
+    const int i1 = ir % args.ne1;
+    const int i2 = (ir / args.ne1) % args.ne2;
+    const int i3 = ir / (args.ne1 * args.ne2);
+
+    device const char    * top_k_row   = top_k + i1*args.nbk1 + i2*args.nbk2 + i3*args.nbk3;
+    device       int32_t * dst_i32_row = (device int32_t *) (dst_i32 + i1*args.nb_i1 + i2*args.nb_i2 + i3*args.nb_i3);
+    device       half    * dst_f16_row = (device half    *) (dst_f16 + i1*args.nb_f1 + i2*args.nb_f2 + i3*args.nb_f3);
+
+    int n_pad = 1;
+    while (n_pad < args.n_top) {
+        n_pad <<= 1;
+    }
+
+    for (int j = (int) tiitg; j < n_pad; j += BLOCK_SIZE) {
+        picks[j] = (j < args.n_top) ? *(device const int32_t *) (top_k_row + j*args.nbk0) : INT_MAX;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int k_sz = 2; k_sz <= n_pad; k_sz <<= 1) {
+        for (int j_sz = k_sz >> 1; j_sz > 0; j_sz >>= 1) {
+            for (int idx = (int) tiitg; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
+                const int lo  = idx & (j_sz - 1);
+                const int i   = ((idx - lo) << 1) | lo;
+                const int ixj = i | j_sz;
+                const bool asc = ((i & k_sz) == 0);
+                const int32_t a = picks[i];
+                const int32_t b = picks[ixj];
+                if ((a > b) == asc) {
+                    picks[i]   = b;
+                    picks[ixj] = a;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int32_t id_n_pool = args.blocks_identity ? *(device const int32_t *) blocks : 0;
+    const int n_top_blk = args.n_top * args.n_blk;
+    for (int e = (int) tiitg; e < args.n_res; e += BLOCK_SIZE) {
+        int32_t c = -1;
+        if (e < n_top_blk) {
+            const int32_t p = picks[e / args.n_blk];
+            bool live = p >= 0 && p < args.n_pick;
+            if (live && FC_top_k_rows_has_score) {
+                live = *(device const float *) (score + p*args.nbs0 + i1*args.nbs1 + i2*args.nbs2 + i3*args.nbs3) > -INFINITY;
+            }
+            if (live) {
+                if (args.blocks_identity) {
+                    c = (p < id_n_pool) ? (p * args.n_blk + (e % args.n_blk)) : -1;
+                } else {
+                    c = FC_top_k_rows_has_blocks
+                        ? *(device const int32_t *) (blocks + (e % args.n_blk)*args.nbb0 + p*args.nbb1)
+                        : p;
+                }
+            }
+        } else if (FC_top_k_rows_has_extra && e < n_top_blk + args.n_extra) {
+            c = *(device const int32_t *) (extra + (e - n_top_blk)*args.nbe0 + i1*args.nbe1 + i2*args.nbe2 + i3*args.nbe3);
+        }
+        if (c < 0 || c >= args.n_kv) {
+            c = -1;
+        }
+        dst_i32_row[e] = c;
+        dst_f16_row[e] = (c >= 0) ? 0.0h : (half) (-INFINITY);
+    }
+}
 
 // O(M log^2 M) TG-memory bitonic sort+dedup grouped kernel (M = n_group * n_top <= 4096 << n_pick):
 // Eliminates O(n_pick) global rows_of DRAM allocation & scan with bit-for-bit identical output!

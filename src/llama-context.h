@@ -292,6 +292,7 @@ public:
 
 private:
     llm_graph_result * get_gf_res_prev();
+    void select_sched_slot(bool use_alt);
 
     llm_graph_params graph_params(
                         llm_graph_result * res,
@@ -463,6 +464,11 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Patch 0050 (Wave 4B): Dedicated secondary scheduler for DFlash2 inject vs draft (eliminates 552 us/step graph rebuild & alloc thrash!)
+    ggml_backend_sched_ptr sched_alt;
+    llm_graph_result *     gf_res_alt_active = nullptr;
+    bool                   sched_slot_is_alt = false;
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;

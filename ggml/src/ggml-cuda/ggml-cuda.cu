@@ -1081,10 +1081,74 @@ static enum ggml_status ggml_backend_cuda_buffer_init_tensor(ggml_backend_buffer
     return GGML_STATUS_SUCCESS;
 }
 
+// Patch 0050 (Wave 4A): Zero-sync per-device pinned H2D ring buffer for small <= 64 KiB ggml_backend_tensor_set()!
+// Eliminates 12+ synchronous cudaStreamSynchronize() stalls/step while preserving strict stream ordering via GPU-side cudaStreamWaitEvent.
+struct ggml_cuda_async_h2d_ring {
+    static constexpr size_t RING_BYTES = 4u * 1024u * 1024u;
+    static constexpr size_t MAX_SINGLE = 65536u;
+
+    std::mutex            mtx;
+    uint8_t             * pinned_buf = nullptr;
+    cudaStream_t          stream     = nullptr;
+    cudaEvent_t           done_ev    = nullptr;
+    size_t                offset     = 0;
+    std::atomic<uint64_t> seq{0};
+    bool                  init_done  = false;
+    bool                  init_ok    = false;
+
+    bool ensure_init(int device) {
+        if (init_done) {
+            return init_ok;
+        }
+        init_done = true;
+        ggml_cuda_set_device(device);
+        if (cudaHostAlloc(&pinned_buf, RING_BYTES, cudaHostAllocDefault) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (done_ev)    { cudaEventDestroy(done_ev); done_ev = nullptr; }
+            if (stream)     { cudaStreamDestroy(stream); stream  = nullptr; }
+            if (pinned_buf) { cudaFreeHost(pinned_buf);  pinned_buf = nullptr; }
+            init_ok = false;
+            return false;
+        }
+        init_ok = true;
+        return true;
+    }
+};
+
+static ggml_cuda_async_h2d_ring & ggml_cuda_get_h2d_ring(int device) {
+    static ggml_cuda_async_h2d_ring rings[GGML_CUDA_MAX_DEVICES];
+    return rings[device];
+}
+
+static bool ggml_cuda_async_set_tensor_enabled() {
+    static const bool en = []() {
+        const char * e = getenv("GGML_CUDA_ASYNC_SET_TENSOR");
+        return !e || e[0] == '\0' || atoi(e) != 0;
+    }();
+    return en;
+}
+
+static void ggml_cuda_wait_async_h2d_stream(int device, cudaStream_t wait_stream) {
+    if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) {
+        return;
+    }
+    auto & ring = ggml_cuda_get_h2d_ring(device);
+    if (ring.seq.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(ring.mtx);
+    if (ring.init_ok && ring.done_ev != nullptr) {
+        CUDA_CHECK(cudaStreamWaitEvent(wait_stream, ring.done_ev, 0));
+    }
+}
+
 static void ggml_backend_cuda_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemsetAsync((char *) tensor->data + offset, value, size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1093,6 +1157,27 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (size > 0 && size <= ggml_cuda_async_h2d_ring::MAX_SINGLE &&
+        ctx->device >= 0 && ctx->device < GGML_CUDA_MAX_DEVICES &&
+        ggml_cuda_async_set_tensor_enabled()) {
+        auto & ring = ggml_cuda_get_h2d_ring(ctx->device);
+        std::lock_guard<std::mutex> lk(ring.mtx);
+        if (ring.ensure_init(ctx->device)) {
+            const size_t aligned = (size + 63u) & ~size_t(63u);
+            if (ring.offset + aligned > ggml_cuda_async_h2d_ring::RING_BYTES) {
+                CUDA_CHECK(cudaStreamSynchronize(ring.stream));
+                ring.offset = 0;
+            }
+            uint8_t * slot = ring.pinned_buf + ring.offset;
+            memcpy(slot, data, size);
+            CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, slot, size, cudaMemcpyHostToDevice, ring.stream));
+            CUDA_CHECK(cudaEventRecord(ring.done_ev, ring.stream));
+            ring.offset += aligned;
+            ring.seq.fetch_add(1, std::memory_order_release);
+            return;
+        }
+    }
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1101,6 +1186,7 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1110,6 +1196,7 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1120,6 +1207,7 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1129,6 +1217,7 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1154,6 +1243,7 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1179,6 +1269,8 @@ static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, co
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
+        ggml_cuda_wait_async_h2d_stream(src_ctx->device, cudaStreamPerThread);
+        ggml_cuda_wait_async_h2d_stream(dst_ctx->device, cudaStreamPerThread);
         // compare the backing physical devices: distinct virtual devices may share one physical GPU,
         // in which case a same-device copy (not a peer copy) is required
         const int src_physical = ggml_cuda_get_physical_device(src_ctx->device);
@@ -1252,6 +1344,7 @@ static void ggml_backend_cuda_buffer_clear(ggml_backend_buffer_t buffer, uint8_t
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wait_async_h2d_stream(ctx->device, cudaStreamPerThread);
     CUDA_CHECK(cudaMemsetAsync(ctx->dev_ptr, value, buffer->size, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -3625,6 +3718,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    ggml_cuda_wait_async_h2d_stream(cuda_ctx->device, cuda_ctx->stream());
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;

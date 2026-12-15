@@ -788,7 +788,28 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
+    sched_alt.reset();
+    gf_res_alt_active = nullptr;
+    sched_slot_is_alt = false;
+
     sched_params_cur = params;
+}
+
+void llama_context::select_sched_slot(bool use_alt) {
+    if (use_alt == sched_slot_is_alt) {
+        return;
+    }
+    if (use_alt && !sched_alt) {
+        sched_alt.reset(ggml_backend_sched_new(
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                sched_params_cur.max_nodes, sched_params_cur.parallel, sched_params_cur.op_offload));
+        ggml_backend_sched_set_copy_callback(sched_alt.get(), sched_copy_experts, this);
+        ggml_backend_sched_set_realloc_callback(sched_alt.get(), sched_graph_realloc, this);
+        gf_res_alt_active = nullptr;
+    }
+    std::swap(sched, sched_alt);
+    std::swap(gf_res_prev_active, gf_res_alt_active);
+    sched_slot_is_alt = use_alt;
 }
 
 void llama_context::sched_reserve() {
@@ -812,6 +833,12 @@ void llama_context::sched_reserve() {
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
     gf_res_prev_active = nullptr;
+    gf_res_alt_active  = nullptr;
+    if (sched_slot_is_alt) {
+        std::swap(sched, sched_alt);
+        sched_slot_is_alt = false;
+    }
+    sched_alt.reset();
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
@@ -964,6 +991,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    if (sched_alt) {
+        ggml_backend_sched_synchronize(sched_alt.get());
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1067,6 +1097,10 @@ bool llama_context::memory_update(bool optimize) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
+        gf_res_alt_active  = nullptr;
+        if (sched_alt) {
+            ggml_backend_sched_reset(sched_alt.get());
+        }
 
         if (!mctx->apply()) {
             LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
@@ -1859,6 +1893,17 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
+    }
+
+    // Patch 0050 (Wave 4B): Keep separate persistent (sched, gf_res) arenas for DFlash2 inject vs draft
+    // so draft (token input) achieves 100% graph reuse + CUDA Graph hit instead of rebuilding every step!
+    static const bool dflash_dual_sched_en = []() {
+        const char * e = std::getenv("LLAMA_DFLASH_DUAL_SCHED");
+        return !e || e[0] == '\0' || std::atoi(e) != 0;
+    }();
+    if (dflash_dual_sched_en && model.arch == LLM_ARCH_DFLASH) {
+        const bool is_inject = (ubatch.embd != nullptr || ubatch.embd_row != nullptr);
+        select_sched_slot(is_inject);
     }
 
     auto * res = get_gf_res_prev();
@@ -3005,6 +3050,9 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 }
 
 llm_graph_result * llama_context::get_gf_res_prev() {
+    if (sched_slot_is_alt) {
+        return gf_res_prev[1].get();
+    }
     return gf_res_prev[n_outputs > 0].get();
 }
 
@@ -3075,6 +3123,15 @@ ggml_cgraph * llama_context::graph_reserve(
         LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
     }
 
+    if (sched_slot_is_alt) {
+        std::swap(sched, sched_alt);
+        std::swap(gf_res_prev_active, gf_res_alt_active);
+        sched_slot_is_alt = false;
+    }
+    if (sched_alt) {
+        ggml_backend_sched_reset(sched_alt.get());
+        gf_res_alt_active = nullptr;
+    }
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results

@@ -1223,7 +1223,7 @@ bool ggml_cuda_should_use_mmvf(const ggml_tensor * src0, ggml_type type_src1, in
                     const char * e = getenv("GGML_CUDA_MMVF_SMALL_ROWS");
                     return e == nullptr || e[0] == '\0' || atoi(e) != 0;
                 }();
-                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[1] <= 256 && src0_ne[0] >= 1024 &&
+                if (mmvf_small_rows_bf16 && ampere_mma_available(cc) && src0_ne[1] <= 512 && src0_ne[0] >= 1024 &&
                         src0_ne[2]*src0_ne[3] == 1 && ne11 <= MMVF_MAX_BATCH_SIZE) {
                     return true;
                 }

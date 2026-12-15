@@ -1327,6 +1327,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
     ggml_build_forward_expand(gf, v_cur);
     ggml_build_forward_expand(gf, k_cur);
 
+    // Patch 0050: Keep sel_rows (I32) and sel (F16) adjacent in the cgraph so CUDA's dual-output bitonic
+    // top_k_rows fusion writes both tensors in a single sort pass (zero extra splits, dense + cold KV!).
+    if (sel_rows && sel) {
+        ggml_build_forward_expand(gf, sel_rows);
+        ggml_build_forward_expand(gf, sel);
+    }
+
     const auto * mctx_cur = inp->mctx;
 
     // store to KV cache (or run fused Tiered Neural-Index QSA write + cold block fetch + slab remap)

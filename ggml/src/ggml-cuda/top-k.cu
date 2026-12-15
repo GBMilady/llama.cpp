@@ -1523,24 +1523,40 @@ static __global__ void top_k_stratified_window_fill(
     }
 }
 
-// Patch 0036v3b: Ultra-fast (~10 us/layer!) Zero-extra-bandwidth Global-Hit Window Expansion
-// (GGML_CUDA_TOP_K_EXPAND=W, e.g. 8 or 12).
-// 1) Takes exact top-k global winners from 2-pass top_k_radix_cuda (0 extra HBM scans of src!).
-// 2) Parallel 512/1024-element bitonic sort in shared memory (~8 us!) by descending score.
-// 3) Single fast scan selects top (k / W) non-overlapping peaks (abs(p - prev) >= W -> ~1 us!).
-// 4) All threads emit contiguous W-block sentence windows [p-1 .. p+W-2] in parallel (~0.5 us!).
-static int get_top_k_expand_win() {
-    static const int win = []() {
+// Patch 0036v3b + Patch 0039: Ultra-fast (~10 us/layer!) Zero-extra-bandwidth Global-Hit Window Expansion
+// Supports uniform GGML_CUDA_TOP_K_EXPAND=W (e.g. 12) OR rank-tiered W1:W2:W3 (e.g. 16:8:4)
+// plus optional GGML_CUDA_TOP_K_EXPAND_RATIO=<0..1> score-ratio gate to stop low-score decoy peaks
+// from expanding into competing attribution bleed (Fable Dr. Sato audit fix!).
+struct top_k_expand_cfg {
+    int   w1    = 0;
+    int   w2    = 0;
+    int   w3    = 0;
+    float ratio = 0.0f;
+};
+
+static top_k_expand_cfg get_top_k_expand_cfg() {
+    static const top_k_expand_cfg cfg = []() {
+        top_k_expand_cfg c{};
         const char * env = getenv("GGML_CUDA_TOP_K_EXPAND");
         if (env && env[0] != '\0') {
-            const int w = atoi(env);
-            if (w >= 2 && w <= 32) {
-                return w;
+            int a = 0, b = 0, d = 0;
+            const int n = sscanf(env, "%d:%d:%d", &a, &b, &d);
+            if (n >= 1 && a >= 2 && a <= 32) {
+                c.w1 = a;
+                c.w2 = (n >= 2 && b >= 1 && b <= 32) ? b : a;
+                c.w3 = (n >= 3 && d >= 1 && d <= 32) ? d : c.w2;
             }
         }
-        return 0;
+        const char * er = getenv("GGML_CUDA_TOP_K_EXPAND_RATIO");
+        if (er && er[0] != '\0') {
+            const float r = (float) atof(er);
+            if (r > 0.0f && r < 1.0f) {
+                c.ratio = r;
+            }
+        }
+        return c;
     }();
-    return win;
+    return cfg;
 }
 
 template<int BLOCK_SIZE, int MAX_K>
@@ -1550,7 +1566,10 @@ static __global__ void top_k_global_window_expand(
         int         * __restrict__ dst,
         int ncols,
         int k,
-        int win_blocks) {
+        int w1,
+        int w2,
+        int w3,
+        float score_ratio) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
 
@@ -1563,8 +1582,10 @@ static __global__ void top_k_global_window_expand(
 
     __shared__ float s_val[MAX_K];
     __shared__ int   s_col[MAX_K];
+    __shared__ int   out_cols[MAX_K];
     __shared__ int   win_start[MAX_K];
-    __shared__ int   n_selected;
+    __shared__ int   win_len[MAX_K];
+    __shared__ int   n_out;
 
     for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
         if (i < k) {
@@ -1601,46 +1622,62 @@ static __global__ void top_k_global_window_expand(
         }
     }
 
-    // Select up to max_wins = (k + win_blocks - 1) / win_blocks non-overlapping windows (~1 us!)
-    const int lead = (win_blocks >= 4) ? 1 : 0;
-    const int max_wins = (k + win_blocks - 1) / win_blocks;
+    // Select non-overlapping peaks with rank-tiered & score-gated window widths (~1.5 us!)
     if (tid == 0) {
         int nw = 0;
-        for (int i = 0; i < k && nw < max_wins; ++i) {
+        int filled = 0;
+        const float max_v = (s_val[0] > 0.0f) ? s_val[0] : 0.0f;
+        const float gate_v = (score_ratio > 0.0f && max_v > 0.0f) ? (score_ratio * max_v) : -1e30f;
+
+        for (int i = 0; i < k && filled < k; ++i) {
             if (s_val[i] <= -1e30f || s_col[i] < 0) {
                 break;
             }
+            // Rank-tiered window width: top 8 peaks -> w1, next 24 -> w2, tail -> w3
+            int wb = (nw < 8) ? w1 : ((nw < 32) ? w2 : w3);
+            if (score_ratio > 0.0f && s_val[i] < gate_v && wb > w3) {
+                wb = w3;
+            }
+            if (wb > k - filled) {
+                wb = k - filled;
+            }
+            if (wb <= 0) {
+                break;
+            }
+            const int lead = (wb >= 4) ? 1 : 0;
             const int p = s_col[i];
             int ws = p - lead;
             if (ws < 0) ws = 0;
-            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+            if (ws + wb > ncols) ws = max(0, ncols - wb);
             bool overlap = false;
             for (int w = 0; w < nw; ++w) {
-                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
+                if (ws < win_start[w] + win_len[w] && win_start[w] < ws + wb) {
                     overlap = true;
                     break;
                 }
             }
             if (!overlap) {
-                win_start[nw++] = ws;
+                win_start[nw] = ws;
+                win_len[nw]   = wb;
+                for (int j = 0; j < wb; ++j) {
+                    out_cols[filled++] = ws + j;
+                }
+                ++nw;
             }
         }
-        n_selected = nw;
+        n_out = filled;
     }
     __syncthreads();
 
     // Emit all k slots in parallel (0.5 us!)
-    const int nw = n_selected;
-    const int total_win_slots = nw * win_blocks;
+    const int filled = n_out;
     for (int i = tid; i < k; i += BLOCK_SIZE) {
-        if (i < total_win_slots) {
-            const int w = i / win_blocks;
-            const int j = i % win_blocks;
-            row_dst[i] = win_start[w] + j;
-        } else {
-            row_dst[i] = row_glb[i];
-        }
+        row_dst[i] = (i < filled) ? out_cols[i] : row_glb[i];
     }
+}
+
+void ggml_cuda_top_k_radix(ggml_cuda_pool & pool, const float * src0_d, int * dst_d, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 }
 
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -1659,17 +1696,18 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
-    // Patch 0036v3: Zero-extra-bandwidth Global-Hit Window Expansion (GGML_CUDA_TOP_K_EXPAND=W)
+    // Patch 0036v3b + Patch 0039: Zero-extra-bandwidth Global-Hit Window Expansion (uniform W or tiered W1:W2:W3)
     // Only engages on long-context indexer TOP_K (k >= 256 && k <= 1024 && ncols > 262144).
     {
-        const int exp_w = get_top_k_expand_win();
-        if (exp_w >= 2 && k >= 256 && k <= 1024 && ncols > 262144) {
+        const top_k_expand_cfg exp_cfg = get_top_k_expand_cfg();
+        if (exp_cfg.w1 >= 2 && k >= 256 && k <= 1024 && ncols > 262144) {
             ggml_cuda_pool_alloc<int> glb_alloc(pool, (size_t) nrows * k);
             int * glb_d = glb_alloc.get();
             top_k_radix_cuda(pool, src0_d, glb_d, (int) ncols, nrows, (int) k, stream);
             constexpr int EXP_BLOCK = 256;
             top_k_global_window_expand<EXP_BLOCK, 1024><<<(unsigned) nrows, EXP_BLOCK, 0, stream>>>(
-                    src0_d, glb_d, dst_d, (int) ncols, (int) k, exp_w);
+                    src0_d, glb_d, dst_d, (int) ncols, (int) k,
+                    exp_cfg.w1, exp_cfg.w2, exp_cfg.w3, exp_cfg.ratio);
             return;
         }
     }

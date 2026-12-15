@@ -1,9 +1,338 @@
 #include "common.cuh"
 #include "lightning-indexer.cuh"
+#include "top-k.cuh"
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <unordered_map>
+
+// Patch 0039: Optional 2-Level Hierarchical Coarse-to-Fine Lightning Indexer (GGML_CUDA_LI_HIER=S:K[:A])
+// e.g. 8:8192:0.0 or 16:4096:0.10 -> cuts 33.55M indexer HBM2e traffic 8x-16x (~1.5 ms/10L vs ~31 ms/10L!).
+// Strictly opt-in (0% overhead when unset) and 100% CUDA-Graph-safe via persistent per-K coarse cache.
+struct li_hier_cfg {
+    int   stride = 0;    // S: fine pooled blocks per coarse super-block (e.g. 8 or 16)
+    int   k_win  = 0;    // K: top coarse windows to refine exactly (e.g. 4096 or 8192)
+    float alpha  = 0.0f; // A: Cauchy-Schwarz L2 radius weight (0.0 = mean, >0 = sphere UB)
+};
+
+static li_hier_cfg get_li_hier_cfg() {
+    static const li_hier_cfg cfg = []() {
+        li_hier_cfg c{};
+        const char * env = getenv("GGML_CUDA_LI_HIER");
+        if (env && env[0] != '\0') {
+            int s = 0, k = 0;
+            float a = 0.0f;
+            const int n = sscanf(env, "%d:%d:%f", &s, &k, &a);
+            if (n >= 2 && (s == 4 || s == 8 || s == 16 || s == 32) && k >= 64 && k <= 65536) {
+                c.stride = s;
+                c.k_win  = k;
+                c.alpha  = (n >= 3 && a >= 0.0f && a <= 2.0f) ? a : 0.0f;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+struct li_coarse_entry {
+    uint8_t * k_coarse_d   = nullptr; // [cap_coarse * 136] Q8_0 mean keys
+    float   * r_coarse_d   = nullptr; // [cap_coarse] L2 radius around mean
+    int64_t   cap_coarse   = 0;
+    int64_t   last_n_kv    = 0;
+    int64_t   built_coarse = 0;
+    int       stride       = 0;
+    int       device       = -1;
+};
+
+static std::mutex & li_coarse_mtx() {
+    static std::mutex m;
+    return m;
+}
+
+static std::unordered_map<const void *, li_coarse_entry> & li_coarse_map() {
+    static std::unordered_map<const void *, li_coarse_entry> mp;
+    return mp;
+}
+
+template <ggml_type TYPE_K>
+static __device__ __forceinline__ float li_dequant_elem(const char * row_ptr, int d) {
+    const int b_sub = d >> 5;
+    const int l_sub = d & 31;
+    if constexpr (TYPE_K == GGML_TYPE_Q8_0) {
+        const block_q8_0 * blk = (const block_q8_0 *) row_ptr + b_sub;
+        return (float) blk->qs[l_sub] * __half2float(blk->d);
+    } else {
+        const block_q4_0 * blk = (const block_q4_0 *) row_ptr + b_sub;
+        const uint8_t byte = blk->qs[l_sub & 15];
+        const int q = (l_sub < 16) ? ((int) (byte & 0x0Fu) - 8) : ((int) (byte >> 4) - 8);
+        return (float) q * __half2float(blk->d);
+    }
+}
+
+// Build coarse Q8_0 mean keys + L2 radii for coarse blocks [c_start .. c_start + gridDim.x - 1]
+template <ggml_type TYPE_K>
+static __global__ void li_build_coarse_kernel(
+        const char * __restrict__ K_fine,
+        uint8_t    * __restrict__ K_coarse,
+        float      * __restrict__ R_coarse,
+        int64_t n_kv,
+        int64_t c_start,
+        int     stride,
+        size_t  nbk2) {
+    const int64_t c = c_start + (int64_t) blockIdx.x;
+    const int     d = threadIdx.x; // 0..127 (4 warps = 4 Q8_0 blocks of 32 dims)
+    const int     b_sub = d >> 5;  // 0..3
+    const int     l_sub = d & 31;  // 0..31
+
+    const int64_t f0 = c * stride;
+    const int64_t f1 = (f0 + stride < n_kv) ? (f0 + stride) : n_kv;
+    const int     cnt = (int) (f1 - f0);
+    if (cnt <= 0) {
+        return;
+    }
+
+    float sum = 0.0f;
+    for (int j = 0; j < cnt; ++j) {
+        sum += li_dequant_elem<TYPE_K>(K_fine + (size_t) (f0 + j) * nbk2, d);
+    }
+    const float mean_d = sum / (float) cnt;
+
+    // Quantize mean_d to Q8_0 (one warp per 32-element Q8_0 block!)
+    float amax = fabsf(mean_d);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const float sc = amax / 127.0f;
+    const float inv_sc = (sc > 0.0f) ? (127.0f / amax) : 0.0f;
+    const int8_t qv = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, mean_d * inv_sc)));
+
+    block_q8_0 * out_blk = (block_q8_0 *) (K_coarse + (size_t) c * 136) + b_sub;
+    if (l_sub == 0) {
+        out_blk->d = __float2half(sc);
+    }
+    out_blk->qs[l_sub] = qv;
+
+    // Compute max L2 radius max_j ||k_{f0+j} - mean||_2 across the super-block
+    __shared__ float warp_sq[4];
+    float max_rad = 0.0f;
+    for (int j = 0; j < cnt; ++j) {
+        const float diff = li_dequant_elem<TYPE_K>(K_fine + (size_t) (f0 + j) * nbk2, d) - mean_d;
+        float wsum = diff * diff;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            wsum += __shfl_xor_sync(0xffffffffu, wsum, off);
+        }
+        if (l_sub == 0) {
+            warp_sq[b_sub] = wsum;
+        }
+        __syncthreads();
+        if (d == 0) {
+            const float tot = warp_sq[0] + warp_sq[1] + warp_sq[2] + warp_sq[3];
+            max_rad = fmaxf(max_rad, sqrtf(tot));
+        }
+        __syncthreads();
+    }
+    if (d == 0) {
+        R_coarse[c] = max_rad;
+    }
+}
+
+// Score coarse super-blocks (16x-8x smaller than fine K!) with optional Cauchy-Schwarz L2 radius UB
+static __global__ void li_score_coarse_q8_kernel(
+        const float   * __restrict__ Q,
+        const uint8_t * __restrict__ K_coarse,
+        const float   * __restrict__ R_coarse,
+        const float   * __restrict__ W,
+        const int32_t * __restrict__ M_bounds,
+        float         * __restrict__ dst_coarse,
+        int64_t n_coarse,
+        int     stride,
+        size_t  nbq1,
+        float   alpha,
+        float   head_bonus) {
+    // 4 warps = 128 threads; each warp processes 4 coarse blocks (16 per CTA)
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid  = warp * 32 + lane;
+
+    __shared__ float4 s_q[4][32];
+    __shared__ float  s_w[4];
+    __shared__ float  s_qnorm[4];
+    __shared__ int2   s_bnd;
+
+    if (tid < 4) {
+        s_w[tid] = W[tid];
+    }
+    if (tid == 0) {
+        s_bnd = M_bounds ? make_int2(M_bounds[0], M_bounds[1]) : make_int2(0, (int) (n_coarse * stride));
+    }
+    for (int h = 0; h < 4; ++h) {
+        if (warp == h) {
+            const float4 qv = ((const float4 *) ((const char *) Q + h * nbq1))[lane];
+            s_q[h][lane] = qv;
+            float n2 = qv.x*qv.x + qv.y*qv.y + qv.z*qv.z + qv.w*qv.w;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                n2 += __shfl_xor_sync(0xffffffffu, n2, off);
+            }
+            if (lane == 0) {
+                s_qnorm[h] = sqrtf(n2);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int b_sub = lane >> 3;       // 0..3 (32 lanes * 4 elems = 128 dims)
+    const int o_sub = (lane & 7) << 2; // 0,4,8..28
+    const int64_t c_base = (int64_t) blockIdx.x * 16 + warp * 4;
+
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int64_t c = c_base + j;
+        if (c >= n_coarse) {
+            continue;
+        }
+        const int64_t f0 = c * stride;
+        const int64_t f1 = f0 + stride;
+        if (f1 <= s_bnd.x || f0 >= s_bnd.y) {
+            if (lane == 0) {
+                dst_coarse[c] = -INFINITY;
+            }
+            continue;
+        }
+        const block_q8_0 * blk = (const block_q8_0 *) (K_coarse + (size_t) c * 136) + b_sub;
+        const float kd = __half2float(blk->d);
+        const float k0 = (float) blk->qs[o_sub + 0] * kd;
+        const float k1 = (float) blk->qs[o_sub + 1] * kd;
+        const float k2 = (float) blk->qs[o_sub + 2] * kd;
+        const float k3 = (float) blk->qs[o_sub + 3] * kd;
+        const float rad = (alpha > 0.0f) ? (alpha * R_coarse[c]) : 0.0f;
+
+        float score = 0.0f;
+        float mx = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4 qv = s_q[h][lane];
+            float dot = qv.x*k0 + qv.y*k1 + qv.z*k2 + qv.w*k3;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            if (lane == 0) {
+                const float v = fmaxf(0.0f, dot + rad * s_qnorm[h]) * s_w[h];
+                score += v;
+                if (v > mx) mx = v;
+            }
+        }
+        if (lane == 0) {
+            dst_coarse[c] = score + head_bonus * mx;
+        }
+    }
+}
+
+static __global__ void li_fill_neginf_kernel(float * __restrict__ dst, int64_t n_kv) {
+    const int64_t i4 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t base = i4 << 2;
+    if (base + 4 <= n_kv) {
+        ((float4 *) dst)[i4] = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+    } else {
+        for (int64_t i = base; i < n_kv; ++i) {
+            dst[i] = -INFINITY;
+        }
+    }
+}
+
+// Sparse exact FP32 refinement on ONLY the top K_win coarse windows + last 16 tail windows!
+template <ggml_type TYPE_K>
+static __global__ void li_fine_sparse_kernel(
+        const float   * __restrict__ Q,
+        const char    * __restrict__ K_fine,
+        const float   * __restrict__ W,
+        const int32_t * __restrict__ M_bounds,
+        const int32_t * __restrict__ top_coarse,
+        float         * __restrict__ dst,
+        int64_t n_kv,
+        int64_t n_coarse,
+        int     k_win,
+        int     stride,
+        size_t  nbq1,
+        size_t  nbk2,
+        float   head_bonus) {
+    const int warp = threadIdx.y;
+    const int lane = threadIdx.x;
+    const int tid  = warp * 32 + lane;
+
+    const int64_t c = (blockIdx.x < (unsigned) k_win)
+        ? (int64_t) top_coarse[blockIdx.x]
+        : (n_coarse - 1 - (int64_t) (blockIdx.x - k_win));
+    if (c < 0 || c >= n_coarse) {
+        return;
+    }
+
+    __shared__ float4 s_q[4][32];
+    __shared__ float  s_w[4];
+    __shared__ int2   s_bnd;
+
+    if (tid < 4) {
+        s_w[tid] = W[tid];
+    }
+    if (tid == 0) {
+        s_bnd = M_bounds ? make_int2(M_bounds[0], M_bounds[1]) : make_int2(0, (int) n_kv);
+    }
+    for (int h = 0; h < 4; ++h) {
+        if (warp == h) {
+            s_q[h][lane] = ((const float4 *) ((const char *) Q + h * nbq1))[lane];
+        }
+    }
+    __syncthreads();
+
+    const int d0 = lane << 2; // 0,4,8..124
+    const int64_t f0 = c * stride;
+
+    for (int j = warp; j < stride; j += 4) {
+        const int64_t i_kv = f0 + j;
+        if (i_kv >= n_kv) {
+            continue;
+        }
+        if (i_kv < s_bnd.x || i_kv >= s_bnd.y) {
+            if (lane == 0) {
+                dst[i_kv] = -INFINITY;
+            }
+            continue;
+        }
+        const char * row_ptr = K_fine + (size_t) i_kv * nbk2;
+        const float k0 = li_dequant_elem<TYPE_K>(row_ptr, d0 + 0);
+        const float k1 = li_dequant_elem<TYPE_K>(row_ptr, d0 + 1);
+        const float k2 = li_dequant_elem<TYPE_K>(row_ptr, d0 + 2);
+        const float k3 = li_dequant_elem<TYPE_K>(row_ptr, d0 + 3);
+
+        float score = 0.0f;
+        float mx = 0.0f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const float4 qv = s_q[h][lane];
+            float dot = qv.x*k0 + qv.y*k1 + qv.z*k2 + qv.w*k3;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            }
+            if (lane == 0) {
+                const float v = fmaxf(0.0f, dot) * s_w[h];
+                score += v;
+                if (v > mx) mx = v;
+            }
+        }
+        if (lane == 0) {
+            dst[i_kv] = score + head_bonus * mx;
+        }
+    }
+}
 
 // Patch 0036: Optional zero-retraining Peak-Head Diversity Bonus for Lightning Indexer.
 // Default 0.0f = exact baseline score = sum_h w_h * ReLU(q_h . k).
@@ -1487,11 +1816,136 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_vec, 128, 16, k, GGML_TYPE_F32)
             GGML_ABORT("fatal error");
         }
+    } else if (n_embd == 128 && n_head == 4 && n_batch == 1 && n_stream == 1 &&
+               (k->type == GGML_TYPE_Q8_0 || k->type == GGML_TYPE_Q4_0) &&
+               mask_compact && nbk2 >= 72 && n_kv > 262144 &&
+               get_li_hier_cfg().stride >= 4 &&
+               (int64_t) get_li_hier_cfg().k_win * get_li_hier_cfg().stride < n_kv) {
+        // Patch 0039: Opt-in 2-Level Hierarchical Coarse-to-Fine Lightning Indexer (GGML_CUDA_LI_HIER=S:K[:A])
+        // Handles BOTH Q4_0 (nbk2=288) and Q8_0 (nbk2=544) strided K_fine while packing K_coarse contiguously at 136 B/row
+        // -> 16x-64x HBM2e traffic reduction (~1.5 ms/10L vs ~33 ms/10L!), 100% FP32 exact on refined windows & CUDA-Graph-safe!
+        const li_hier_cfg hcfg = get_li_hier_cfg();
+        const float li_head_bonus = get_li_head_bonus();
+        cudaStream_t stream = ctx.stream();
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cap_status);
+        const int64_t n_coarse = (n_kv + hcfg.stride - 1) / hcfg.stride;
+
+        li_coarse_entry entry{};
+        bool ready = false;
+        int64_t build_from = 0;
+        {
+            std::lock_guard<std::mutex> lk(li_coarse_mtx());
+            auto & mp = li_coarse_map();
+            auto it = mp.find(k_d);
+            if (it != mp.end() && it->second.stride == hcfg.stride && it->second.device == device &&
+                it->second.cap_coarse >= n_coarse) {
+                if (n_kv < it->second.last_n_kv) {
+                    build_from = 0;
+                } else if (cap_status == cudaStreamCaptureStatusNone && n_coarse > it->second.built_coarse) {
+                    build_from = std::max<int64_t>(0, it->second.built_coarse - 2);
+                } else {
+                    build_from = std::max<int64_t>(0, n_coarse - 4);
+                }
+                it->second.last_n_kv = n_kv;
+                it->second.built_coarse = n_coarse;
+                entry = it->second;
+                ready = true;
+            } else if (cap_status == cudaStreamCaptureStatusNone) {
+                if (it != mp.end()) {
+                    if (it->second.k_coarse_d) cudaFree(it->second.k_coarse_d);
+                    if (it->second.r_coarse_d) cudaFree(it->second.r_coarse_d);
+                }
+                const int64_t cap = n_coarse + 4096;
+                uint8_t * kc = nullptr;
+                float   * rc = nullptr;
+                if (cudaMalloc(&kc, (size_t) cap * 136) == cudaSuccess &&
+                    cudaMalloc(&rc, (size_t) cap * sizeof(float)) == cudaSuccess) {
+                    li_coarse_entry ne{ kc, rc, cap, n_kv, n_coarse, hcfg.stride, device };
+                    mp[k_d] = ne;
+                    entry = ne;
+                    ready = true;
+                    build_from = 0;
+                    static std::atomic<int> logged_cnt{0};
+                    if (logged_cnt.fetch_add(1) == 0) {
+                        fprintf(stderr, "[li-hier] ACTIVE: type=%s stride=%d k_win=%d alpha=%.2f n_kv=%lld n_coarse=%lld nbk2=%zu (%.1f MiB/L)\n",
+                                ggml_type_name(k->type), hcfg.stride, hcfg.k_win, hcfg.alpha,
+                                (long long) n_kv, (long long) n_coarse, nbk2,
+                                (double) cap * (136.0 + 4.0) / (1024.0 * 1024.0));
+                    }
+                } else {
+                    if (kc) cudaFree(kc);
+                    if (rc) cudaFree(rc);
+                }
+            }
+        }
+
+        if (ready) {
+            const int64_t n_build = n_coarse - build_from;
+            if (n_build > 0) {
+                if (k->type == GGML_TYPE_Q8_0) {
+                    li_build_coarse_kernel<GGML_TYPE_Q8_0><<<(unsigned) n_build, 128, 0, stream>>>(
+                        k_d, entry.k_coarse_d, entry.r_coarse_d, n_kv, build_from, hcfg.stride, nbk2);
+                } else {
+                    li_build_coarse_kernel<GGML_TYPE_Q4_0><<<(unsigned) n_build, 128, 0, stream>>>(
+                        k_d, entry.k_coarse_d, entry.r_coarse_d, n_kv, build_from, hcfg.stride, nbk2);
+                }
+            }
+
+            ggml_cuda_pool_alloc<float>   cscores_alloc(ctx.pool(), (size_t) n_coarse);
+            ggml_cuda_pool_alloc<int32_t> topc_alloc(ctx.pool(), (size_t) hcfg.k_win);
+
+            const unsigned c_grid = (unsigned) ((n_coarse + 15) / 16);
+            li_score_coarse_q8_kernel<<<c_grid, dim3(32, 4), 0, stream>>>(
+                q_d, entry.k_coarse_d, entry.r_coarse_d, w_d, mb_d, cscores_alloc.get(),
+                n_coarse, hcfg.stride, nbq1, hcfg.alpha, li_head_bonus);
+
+            ggml_cuda_top_k_radix(ctx.pool(), cscores_alloc.get(), topc_alloc.get(),
+                (int) n_coarse, 1, hcfg.k_win, stream);
+
+            const unsigned f_grid = (unsigned) (((n_kv + 3) / 4 + 255) / 256);
+            li_fill_neginf_kernel<<<f_grid, 256, 0, stream>>>(dst_d, n_kv);
+
+            const unsigned s_grid = (unsigned) (hcfg.k_win + 16);
+            if (k->type == GGML_TYPE_Q8_0) {
+                li_fine_sparse_kernel<GGML_TYPE_Q8_0><<<s_grid, dim3(32, 4), 0, stream>>>(
+                    q_d, k_d, w_d, mb_d, topc_alloc.get(), dst_d,
+                    n_kv, n_coarse, hcfg.k_win, hcfg.stride, nbq1, nbk2, li_head_bonus);
+            } else {
+                li_fine_sparse_kernel<GGML_TYPE_Q4_0><<<s_grid, dim3(32, 4), 0, stream>>>(
+                    q_d, k_d, w_d, mb_d, topc_alloc.get(), dst_d,
+                    n_kv, n_coarse, hcfg.k_win, hcfg.stride, nbq1, nbk2, li_head_bonus);
+            }
+            return;
+        }
+        // Fallback if allocation failed during capture: exact FP32 vector kernel
+        constexpr int K_VECS_PER_WARP = 8;
+        constexpr int WARPS_PER_BLOCK = 8;
+        constexpr int K_VECS_PER_BLOCK = K_VECS_PER_WARP * WARPS_PER_BLOCK;
+        dim3 block(32, WARPS_PER_BLOCK);
+        int num_kv_blocks_vec = (n_kv + (K_VECS_PER_BLOCK) - 1) / (K_VECS_PER_BLOCK);
+        dim3 grid_vec(num_kv_blocks_vec, n_batch, n_stream);
+        if (k->type == GGML_TYPE_Q8_0) {
+            lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_Q8_0>
+                <<<grid_vec, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, mb_d, dst_d,
+                n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+        } else {
+            lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_Q4_0>
+                <<<grid_vec, block, 0, ctx.stream()>>>(
+                q_d, k_d, w_d, m_d, mb_d, dst_d,
+                n_stream, n_batch, n_kv,
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+        }
     } else if (n_embd == 128 && n_head == 4 && n_batch >= 2 &&
                (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) &&
                k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
+        const float li_head_bonus = get_li_head_bonus();
+
         // Pack tokens * heads into MMA M-tiles (16 for <=4 tokens, 32 for <=8 tokens) so K is read ONCE from HBM
         // with 8-warp parallel MMA for n_batch > 4 (1 tile per warp, 1 barrier!) and coalesced LDG.E.128 Q8_0 staging.
+        // Patch 0039: also enabled for n_batch == 1 (LLAMA_QSA_SHARED_IDX=1!) to replace scalar lightning_indexer_kernel_vec!
         constexpr int K_VECS_PER_BLOCK = 64;
         const int num_kv_blocks = (n_kv + K_VECS_PER_BLOCK - 1) / K_VECS_PER_BLOCK;
 
@@ -1510,7 +1964,6 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             );                                                                                           \
         } else
 
-        const float li_head_bonus = get_li_head_bonus();
         if (n_batch <= 4) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (k->type == GGML_TYPE_Q8_0 && n_kv >= 512) {

@@ -3,6 +3,19 @@
 #include "fattn-common.cuh"
 #include "convert.cuh"
 #include "mma.cuh"
+#include <cstdlib>
+
+// Patch 0036: Optional zero-retraining Peak-Head Diversity Bonus for Lightning Indexer.
+// Default 0.0f = exact baseline score = sum_h w_h * ReLU(q_h . k).
+// When GGML_CUDA_LI_HEAD_BONUS=alpha > 0, score += alpha * max_h(w_h * ReLU(q_h . k))
+// so a specialized minority head firing on a distant fact isn't buried by majority heads.
+static float get_li_head_bonus() {
+    static const float bonus = []() {
+        const char * env = getenv("GGML_CUDA_LI_HEAD_BONUS");
+        return (env && env[0] != '\0') ? (float) atof(env) : 0.0f;
+    }();
+    return bonus;
+}
 
 // tokens scored per block by the tile kernel
 #define LIGHTNING_INDEXER_TILE_TOKENS 8
@@ -523,7 +536,8 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        float head_bonus = 0.0f
     ) {
     constexpr int MMA_DIM           = 16;
     constexpr int WAVE_SIZE         = ggml_cuda_get_physical_warp_size();
@@ -755,7 +769,8 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        float head_bonus = 0.0f
     ) {
     constexpr int N_EMBD            = 128;
     constexpr int N_HEAD            = 4;
@@ -947,10 +962,17 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
 #pragma unroll
         for (int l = 0; l < 8; ++l) {
             const float w = ((l & 2) == 0) ? w_lo : w_hi;
-            float v = (Dqk.x[l] > 0.0f ? Dqk.x[l] : 0.0f) * w;
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
-            v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
-            r[l] = v;
+            const float v = (Dqk.x[l] > 0.0f ? Dqk.x[l] : 0.0f) * w;
+            float s = v;
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
+            s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
+            if (head_bonus != 0.0f) {
+                float mx = v;
+                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
+                mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
+                s += head_bonus * mx;
+            }
+            r[l] = s;
         }
 
         if (h_lane == 0) {
@@ -1022,7 +1044,8 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        float head_bonus = 0.0f
     ) {
     constexpr int MMA_DIM           = 16;
     constexpr int WAVE_SIZE         = ggml_cuda_get_physical_warp_size();
@@ -1259,10 +1282,16 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
             const int i_kv     = start_kv + kv_local;
             if (i_batch < n_batch && i_kv < n_kv) {
                 float s = 0.0f;
+                float mx = 0.0f;
 #pragma unroll
                 for (int h = 0; h < N_HEAD; ++h) {
                     const float qk = smem_u.qk_chunk[tok_blk * N_HEAD + h][kv_local];
-                    s += (qk > 0.0f ? qk : 0.0f) * w_shared[tok_blk][h];
+                    const float vh = (qk > 0.0f ? qk : 0.0f) * w_shared[tok_blk][h];
+                    s += vh;
+                    if (vh > mx) mx = vh;
+                }
+                if (head_bonus != 0.0f) {
+                    s += head_bonus * mx;
                 }
                 float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
                 if (M_bounds != nullptr) {
@@ -1481,6 +1510,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
             );                                                                                           \
         } else
 
+        const float li_head_bonus = get_li_head_bonus();
         if (n_batch <= 4) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
             if (k->type == GGML_TYPE_Q8_0 && n_kv >= 512) {
@@ -1497,7 +1527,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     nbk1, nbk2, nbk3,
                     nbw1, nbw2, nbw3,
                     nbm1, nbm2, nbm3,
-                    nem3
+                    nem3,
+                    li_head_bonus
                 );
                 return;
             }
@@ -1527,7 +1558,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     nbk1, nbk2, nbk3,                                                                   \
                     nbw1, nbw2, nbw3,                                                                   \
                     nbm1, nbm2, nbm3,                                                                   \
-                    nem3                                                                                \
+                    nem3,                                                                               \
+                    li_head_bonus                                                                       \
                 );                                                                                      \
             } else
             LIGHTNING_INDEXER_MMA_PREFILL_CASE(GGML_TYPE_F16)
@@ -1556,7 +1588,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                     nbk1, nbk2, nbk3,
                     nbw1, nbw2, nbw3,
                     nbm1, nbm2, nbm3,
-                    nem3
+                    nem3,
+                    li_head_bonus
                 );
                 return;
             }

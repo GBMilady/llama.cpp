@@ -8,8 +8,25 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
+
+// Patch 0062: Backward-compatible Per-Head LI_HEAD_BONUS Vector (extends Patch 0036).
+// GGML_CUDA_LI_HEAD_BONUS (fallback GGML_LI_HEAD_BONUS):
+//   - Single float "alpha"    -> legacy Patch 0036: score = sum_h v_h + alpha * max_h v_h
+//   - 4 floats "b0,b1,b2,b3"  -> per-head scaling:  w_eff[h] = w[h] * (1.0f + b_h)
+// Default (unset): {0, {0,0,0,0}, 0} -> zero overhead & bit-identical baseline.
+struct li_head_bonus_params {
+    float scalar;
+    float vec[4];
+    int   use_vec;
+};
+
+static __device__ __host__ __forceinline__ float li_apply_head_weight(
+        float w, int h, const li_head_bonus_params & hb) {
+    return (hb.use_vec && h >= 0 && h < 4) ? (w * (1.0f + hb.vec[h])) : w;
+}
 
 // Patch 0039: Optional 2-Level Hierarchical Coarse-to-Fine Lightning Indexer (GGML_CUDA_LI_HIER=S:K[:A])
 // e.g. 8:8192:0.0 or 16:4096:0.10 -> cuts 33.55M indexer HBM2e traffic 8x-16x (~1.5 ms/10L vs ~31 ms/10L!).
@@ -155,7 +172,7 @@ static __global__ void li_score_coarse_q8_kernel(
         int     stride,
         size_t  nbq1,
         float   alpha,
-        float   head_bonus) {
+        li_head_bonus_params head_bonus) {
     // 4 warps = 128 threads; each warp processes 4 coarse blocks (16 per CTA)
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
@@ -167,7 +184,7 @@ static __global__ void li_score_coarse_q8_kernel(
     __shared__ int2   s_bnd;
 
     if (tid < 4) {
-        s_w[tid] = W[tid];
+        s_w[tid] = li_apply_head_weight(W[tid], tid, head_bonus);
     }
     if (tid == 0) {
         s_bnd = M_bounds ? make_int2(M_bounds[0], M_bounds[1]) : make_int2(0, (int) (n_coarse * stride));
@@ -231,7 +248,7 @@ static __global__ void li_score_coarse_q8_kernel(
             }
         }
         if (lane == 0) {
-            dst_coarse[c] = score + head_bonus * mx;
+            dst_coarse[c] = score + head_bonus.scalar * mx;
         }
     }
 }
@@ -263,7 +280,7 @@ static __global__ void li_fine_sparse_kernel(
         int     stride,
         size_t  nbq1,
         size_t  nbk2,
-        float   head_bonus) {
+        li_head_bonus_params head_bonus) {
     const int warp = threadIdx.y;
     const int lane = threadIdx.x;
     const int tid  = warp * 32 + lane;
@@ -280,7 +297,7 @@ static __global__ void li_fine_sparse_kernel(
     __shared__ int2   s_bnd;
 
     if (tid < 4) {
-        s_w[tid] = W[tid];
+        s_w[tid] = li_apply_head_weight(W[tid], tid, head_bonus);
     }
     if (tid == 0) {
         s_bnd = M_bounds ? make_int2(M_bounds[0], M_bounds[1]) : make_int2(0, (int) n_kv);
@@ -329,19 +346,37 @@ static __global__ void li_fine_sparse_kernel(
             }
         }
         if (lane == 0) {
-            dst[i_kv] = score + head_bonus * mx;
+            dst[i_kv] = score + head_bonus.scalar * mx;
         }
     }
 }
 
-// Patch 0036: Optional zero-retraining Peak-Head Diversity Bonus for Lightning Indexer.
-// Default 0.0f = exact baseline score = sum_h w_h * ReLU(q_h . k).
-// When GGML_CUDA_LI_HEAD_BONUS=alpha > 0, score += alpha * max_h(w_h * ReLU(q_h . k))
-// so a specialized minority head firing on a distant fact isn't buried by majority heads.
-static float get_li_head_bonus() {
-    static const float bonus = []() {
+// Patch 0036 + Patch 0062: Optional zero-retraining Peak-Head Diversity Bonus & Per-Head Vector for Lightning Indexer.
+// Default {0, {0,0,0,0}, 0} = exact baseline score = sum_h w_h * ReLU(q_h . k).
+// Single float "alpha" -> score += alpha * max_h(w_h * ReLU(q_h . k)).
+// 4 floats "b0,b1,b2,b3" -> w_eff[h] = w[h] * (1.0f + b_h) at zero inner-loop cost.
+static li_head_bonus_params get_li_head_bonus() {
+    static const li_head_bonus_params bonus = []() {
+        li_head_bonus_params p{0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0};
         const char * env = getenv("GGML_CUDA_LI_HEAD_BONUS");
-        return (env && env[0] != '\0') ? (float) atof(env) : 0.0f;
+        if (!env || env[0] == '\0') {
+            env = getenv("GGML_LI_HEAD_BONUS");
+        }
+        if (env && env[0] != '\0') {
+            if (std::strchr(env, ',') != nullptr) {
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                if (std::sscanf(env, "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
+                    p.vec[0]  = b0;
+                    p.vec[1]  = b1;
+                    p.vec[2]  = b2;
+                    p.vec[3]  = b3;
+                    p.use_vec = (b0 != 0.0f || b1 != 0.0f || b2 != 0.0f || b3 != 0.0f) ? 1 : 0;
+                }
+            } else {
+                p.scalar = (float) atof(env);
+            }
+        }
+        return p;
     }();
     return bonus;
 }
@@ -367,7 +402,8 @@ static __global__ void lightning_indexer_kernel_mma(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
     constexpr int MMA_DIM = 16;
     constexpr int WAVE_SIZE = ggml_cuda_get_physical_warp_size();
@@ -405,12 +441,14 @@ static __global__ void lightning_indexer_kernel_mma(
     __shared__ half  k_shared[K_VECS_PER_BLOCK][N_EMBD_PADDED];
     __shared__ float qk_chunk[HEAD_CHUNK][K_VECS_PADDED];
     __shared__ float score_shared[K_VECS_PER_BLOCK];
+    __shared__ float max_shared[K_VECS_PER_BLOCK];
 
     for (int i = tid; i < N_HEAD; i += THREADS_PER_BLOCK) {
-        w_shared[i] = w_base[i];
+        w_shared[i] = li_apply_head_weight(w_base[i], i, head_bonus);
     }
     for (int i = tid; i < K_VECS_PER_BLOCK; i += THREADS_PER_BLOCK) {
         score_shared[i] = 0.0f;
+        max_shared[i]   = 0.0f;
     }
 
     constexpr int N_K_VEC = K_VECS_PER_BLOCK * (N_EMBD / 4);
@@ -503,12 +541,16 @@ static __global__ void lightning_indexer_kernel_mma(
 
         for (int kv = tid; kv < K_VECS_PER_BLOCK; kv += THREADS_PER_BLOCK) {
             float s = 0.0f;
+            float mx = max_shared[kv];
 #pragma unroll
             for (int h = 0; h < HEAD_CHUNK; ++h) {
                 const float qk = qk_chunk[h][kv];
-                s += (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + h];
+                const float vh = (qk > 0.0f ? qk : 0.0f) * w_shared[hc*HEAD_CHUNK + h];
+                s += vh;
+                if (vh > mx) mx = vh;
             }
             score_shared[kv] += s;
+            max_shared[kv]    = mx;
         }
 
         __syncthreads();
@@ -517,13 +559,17 @@ static __global__ void lightning_indexer_kernel_mma(
     for (int i_kv_local = tid; i_kv_local < K_VECS_PER_BLOCK; i_kv_local += THREADS_PER_BLOCK) {
         const int i_kv = start_kv + i_kv_local;
         if (i_kv < n_kv) {
+            float sc = score_shared[i_kv_local];
+            if (head_bonus.scalar != 0.0f) {
+                sc += head_bonus.scalar * max_shared[i_kv_local];
+            }
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
             if (M_bounds != nullptr) {
                 const int32_t * mb = (const int32_t *) ((const char *) M_bounds + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-                dst_base[i_kv] = (i_kv >= mb[0] && i_kv < mb[1]) ? score_shared[i_kv_local] : -INFINITY;
+                dst_base[i_kv] = (i_kv >= mb[0] && i_kv < mb[1]) ? sc : -INFINITY;
             } else {
                 const half * m_base = (const half *) ((const char *) M + i_batch*nbm1 + (i_stream%nem3)*nbm3);
-                dst_base[i_kv] = score_shared[i_kv_local] + __half2float(m_base[i_kv]);
+                dst_base[i_kv] = sc + __half2float(m_base[i_kv]);
             }
         }
     }
@@ -542,7 +588,8 @@ static __global__ void lightning_indexer_kernel_vec(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
 
     constexpr int K_VECS_PER_WARP = K_VECS_PER_BLOCK / WARPS_PER_BLOCK;
@@ -593,6 +640,7 @@ static __global__ void lightning_indexer_kernel_vec(
     }
 
     float score_k[K_VECS_PER_WARP] = { 0.0f };
+    float max_k[K_VECS_PER_WARP]   = { 0.0f };
 
     // load weights and Q only for N_HEAD_INNER heads at once to reduce shared memory usage
     // for small head counts (e.g. N_HEAD == 4), load all heads in one pass (1 barrier instead of 4)
@@ -605,7 +653,7 @@ static __global__ void lightning_indexer_kernel_vec(
         __shared__ float4 q_shared_f[N_HEAD_INNER][N_EMBD / 4];
 
         if (tid < N_HEAD_INNER) {
-            w_shared[tid] = w_base[i_head_0 + tid];
+            w_shared[tid] = li_apply_head_weight(w_base[i_head_0 + tid], i_head_0 + tid, head_bonus);
         }
 
         constexpr int n_q = N_HEAD_INNER * (N_EMBD / 4);
@@ -642,8 +690,9 @@ static __global__ void lightning_indexer_kernel_vec(
 
                 // ReLU, weight
                 if (i_lane == 0) {
-                    sum = (sum > 0.0f) ? sum : 0.0f;
-                    score_k[k] += sum * w_val;
+                    const float vh = ((sum > 0.0f) ? sum : 0.0f) * w_val;
+                    score_k[k] += vh;
+                    if (vh > max_k[k]) max_k[k] = vh;
                 }
             }
         }
@@ -658,7 +707,11 @@ static __global__ void lightning_indexer_kernel_vec(
     if (i_lane == 0) {
 #pragma unroll
         for (int k = 0; k < K_VECS_PER_WARP; ++k) {
-            dst_shared[i_warp * K_VECS_PER_WARP + k] = score_k[k];
+            float sc = score_k[k];
+            if (head_bonus.scalar != 0.0f) {
+                sc += head_bonus.scalar * max_k[k];
+            }
+            dst_shared[i_warp * K_VECS_PER_WARP + k] = sc;
         }
     }
 
@@ -694,7 +747,8 @@ static __global__ void lightning_indexer_kernel_tile(
         size_t nbk1, size_t nbk2, size_t nbk3,
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
-        int64_t nem3
+        int64_t nem3,
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
 
     constexpr int THREADS_PER_BLOCK = WARPS_PER_BLOCK * WARP_SIZE;
@@ -755,7 +809,7 @@ static __global__ void lightning_indexer_kernel_tile(
         const int h = tid / TOKENS_PER_BLOCK;
         const int r = tid % TOKENS_PER_BLOCK;
         w_shared[h][r] = start_batch + r < n_batch ?
-            ((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h] : 0.0f;
+            li_apply_head_weight(((const float *) ((const char *) W + (start_batch + r)*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
     }
 
     const int kl = tid % KEY_LANES;
@@ -813,12 +867,21 @@ static __global__ void lightning_indexer_kernel_tile(
     // phase 5 - ReLU, weight, add the mask and write, consecutive threads write consecutive keys
 
     float score[KEYS_PER_THREAD] = { 0.0f };
+    float mx_k[KEYS_PER_THREAD]  = { 0.0f };
 
 #pragma unroll
     for (int h = 0; h < N_HEAD; ++h) {
 #pragma unroll
         for (int j = 0; j < KEYS_PER_THREAD; ++j) {
-            score[j] += fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
+            const float vh = fmaxf(qk[h][j], 0.0f) * w_shared[h][tl];
+            score[j] += vh;
+            if (vh > mx_k[j]) mx_k[j] = vh;
+        }
+    }
+    if (head_bonus.scalar != 0.0f) {
+#pragma unroll
+        for (int j = 0; j < KEYS_PER_THREAD; ++j) {
+            score[j] += head_bonus.scalar * mx_k[j];
         }
     }
 
@@ -866,7 +929,7 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
     constexpr int MMA_DIM           = 16;
     constexpr int WAVE_SIZE         = ggml_cuda_get_physical_warp_size();
@@ -913,7 +976,7 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         const int h   = tid % N_HEAD;
         const int ib  = start_batch + tok;
         w_shared[tok][h] = ib < n_batch ?
-            ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
+            li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
     }
     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
         const int ib = start_batch + tid;
@@ -1052,10 +1115,16 @@ static __global__ void lightning_indexer_kernel_mma_tok(
         const int i_kv     = start_kv + kv_local;
         if (i_batch < n_batch && i_kv < n_kv) {
             float s = 0.0f;
+            float mx = 0.0f;
 #pragma unroll
             for (int h = 0; h < N_HEAD; ++h) {
                 const float qk = smem_u.qk_chunk[tok_blk * N_HEAD + h][kv_local];
-                s += (qk > 0.0f ? qk : 0.0f) * w_shared[tok_blk][h];
+                const float vh = (qk > 0.0f ? qk : 0.0f) * w_shared[tok_blk][h];
+                s += vh;
+                if (vh > mx) mx = vh;
+            }
+            if (head_bonus.scalar != 0.0f) {
+                s += head_bonus.scalar * mx;
             }
             float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
             if (M_bounds != nullptr) {
@@ -1104,7 +1173,7 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
         size_t nbw3,
         size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f) {
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}) {
     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;      // 256 vectors/chunk = 1 thread per vector (0 shuffles!)
     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;  // 256 * 72 = 18,432 B (16-byte aligned!)
     constexpr int N_U4             = CHUNK_BYTES / 16;       // 1,152 uint4 cp.async loads
@@ -1119,7 +1188,7 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
 
     // Stage W[4] and Q[4][128] into SMEM ONCE for all K_CHUNKS (1-cycle broadcast across all 256 threads!)
     if (tid < 4) {
-        w_shared[tid] = ((const float *) ((const char *) W + i_stream * nbw3))[tid];
+        w_shared[tid] = li_apply_head_weight(((const float *) ((const char *) W + i_stream * nbw3))[tid], tid, head_bonus);
     }
     {
         // 4 heads * 32 float4 = 128 float4 loads
@@ -1250,8 +1319,8 @@ static __global__ void lightning_indexer_kernel_q4_exact_b1(
             const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w2;
             const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w3;
             float s = v0 + v1 + v2 + v3;
-            if (head_bonus != 0.0f) {
-                s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+            if (head_bonus.scalar != 0.0f) {
+                s += head_bonus.scalar * fmaxf(0.0f, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
             }
             if (M_bounds != nullptr) {
                 dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
@@ -1333,7 +1402,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
         size_t nbw3,
         size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f,
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0},
         const float * __restrict__ g_thresh = nullptr,
         int32_t * __restrict__ cand_cnt = nullptr,
         int32_t * __restrict__ gt_cnt = nullptr,
@@ -1400,7 +1469,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
     bool pending_async = issue_load_chunk(0, 0);
 
     if (tid < 4) {
-        w_shared[tid] = ((const float *) ((const char *) W + i_stream * nbw3))[tid];
+        w_shared[tid] = li_apply_head_weight(((const float *) ((const char *) W + i_stream * nbw3))[tid], tid, head_bonus);
     }
     if (tid < 128) {
         const int h  = tid >> 5;
@@ -1490,8 +1559,8 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
             const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w2;
             const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w3;
             float s = v0 + v1 + v2 + v3;
-            if (head_bonus != 0.0f) {
-                s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+            if (head_bonus.scalar != 0.0f) {
+                s += head_bonus.scalar * fmaxf(0.0f, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
             }
             if constexpr (PRUNE_TOPK) {
                 if (i_kv >= bnd.x && i_kv < bnd.y) {
@@ -1543,7 +1612,7 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f,
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0},
         const float * __restrict__ g_thresh = nullptr,
         int32_t * __restrict__ cand_cnt = nullptr,
         int32_t * __restrict__ gt_cnt = nullptr,
@@ -1628,7 +1697,7 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
         const int h   = tid % N_HEAD;
         const int ib  = start_batch + tok;
         w_shared[tok][h] = ib < n_batch ?
-            ((const float *) ((const char *) W + ib * nbw1 + i_stream * nbw3))[h] : 0.0f;
+            li_apply_head_weight(((const float *) ((const char *) W + ib * nbw1 + i_stream * nbw3))[h], h, head_bonus) : 0.0f;
     }
     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
         const int ib = start_batch + tid;
@@ -1782,11 +1851,11 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
                 float sum = v;
                 sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 4);
                 sum += __shfl_xor_sync(0xFFFFFFFFu, sum, 8);
-                if (head_bonus != 0.0f) {
-                    float mx = v;
+                if (head_bonus.scalar != 0.0f) {
+                    float mx = fmaxf(0.0f, v);
                     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
                     mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
-                    sum += head_bonus * mx;
+                    sum += head_bonus.scalar * mx;
                 }
                 r[l] = sum;
             }
@@ -1880,7 +1949,7 @@ static __global__ void lightning_indexer_kernel_q4_dp4a(
         size_t nbw1, size_t nbw3,
         size_t nbm1, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f) {
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}) {
     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;      // 256 vectors/chunk = 1 thread per vector (0 shuffles!)
     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;  // 256 * 72 = 18,432 B (16-byte aligned!)
     constexpr int N_U4             = CHUNK_BYTES / 16;       // 1,152 uint4 cp.async loads
@@ -1948,7 +2017,7 @@ static __global__ void lightning_indexer_kernel_q4_dp4a(
     if (tid < n_tok * 4) {
         const int t = tid >> 2;
         const int h = tid & 3;
-        w_shared[t][h] = ((const float *) ((const char *) W + (start_batch + t) * nbw1 + i_stream * nbw3))[h];
+        w_shared[t][h] = li_apply_head_weight(((const float *) ((const char *) W + (start_batch + t) * nbw1 + i_stream * nbw3))[h], h, head_bonus);
     }
     if (M_bounds != nullptr && tid < n_tok) {
         const int32_t * mb = (const int32_t *) ((const char *) M_bounds + (start_batch + tid) * nbm1 + (i_stream % nem3) * nbm3);
@@ -2069,8 +2138,8 @@ static __global__ void lightning_indexer_kernel_q4_dp4a(
                 const float v2 = (acc[t][2] > 0.0f ? acc[t][2] : 0.0f) * w_shared[t][2];
                 const float v3 = (acc[t][3] > 0.0f ? acc[t][3] : 0.0f) * w_shared[t][3];
                 float s = v0 + v1 + v2 + v3;
-                if (head_bonus != 0.0f) {
-                    s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                if (head_bonus.scalar != 0.0f) {
+                    s += head_bonus.scalar * fmaxf(0.0f, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
                 }
                 const int ib = start_batch + t;
                 float * dst_base = (float *) ((char *) dst + ib * nb1 + i_stream * nb3);
@@ -2107,7 +2176,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q4_multi(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
     constexpr int N_EMBD            = 128;
     constexpr int N_HEAD            = 4;
@@ -2147,7 +2216,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q4_multi(
         const int h   = tid % N_HEAD;
         const int ib  = start_batch + tok;
         w_shared[tok][h] = ib < n_batch ?
-            ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
+            li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
     }
     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
         const int ib = start_batch + tid;
@@ -2298,11 +2367,11 @@ static __global__ void lightning_indexer_kernel_mma_tok_q4_multi(
             float s = v;
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-            if (head_bonus != 0.0f) {
-                float mx = v;
+            if (head_bonus.scalar != 0.0f) {
+                float mx = fmaxf(0.0f, v);
                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
-                s += head_bonus * mx;
+                s += head_bonus.scalar * mx;
             }
             r[l] = s;
         }
@@ -2378,7 +2447,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
     constexpr int N_EMBD            = 128;
     constexpr int N_HEAD            = 4;
@@ -2418,7 +2487,7 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
         const int h   = tid % N_HEAD;
         const int ib  = start_batch + tok;
         w_shared[tok][h] = ib < n_batch ?
-            ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
+            li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
     }
     if (M_bounds != nullptr && tid < TOKENS_PER_BLOCK) {
         const int ib = start_batch + tid;
@@ -2574,11 +2643,11 @@ static __global__ void lightning_indexer_kernel_mma_tok_q8_multi(
             float s = v;
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 4);
             s += __shfl_xor_sync(0xFFFFFFFFu, s, 8);
-            if (head_bonus != 0.0f) {
-                float mx = v;
+            if (head_bonus.scalar != 0.0f) {
+                float mx = fmaxf(0.0f, v);
                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 4));
                 mx = fmaxf(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, 8));
-                s += head_bonus * mx;
+                s += head_bonus.scalar * mx;
             }
             r[l] = s;
         }
@@ -2653,7 +2722,7 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
         size_t nbw1, size_t nbw2, size_t nbw3,
         size_t nbm1, size_t nbm2, size_t nbm3,
         int64_t nem3,
-        float head_bonus = 0.0f
+        li_head_bonus_params head_bonus = {0.0f, {0.0f, 0.0f, 0.0f, 0.0f}, 0}
     ) {
     constexpr int MMA_DIM           = 16;
     constexpr int WAVE_SIZE         = ggml_cuda_get_physical_warp_size();
@@ -2843,7 +2912,7 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
             const int h   = tid % N_HEAD;
             const int ib  = start_batch + tok;
             w_shared[tok][h] = ib < n_batch ?
-                ((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h] : 0.0f;
+                li_apply_head_weight(((const float *) ((const char *) W + ib*nbw1 + i_stream*nbw3))[h], h, head_bonus) : 0.0f;
         }
 
         for (int i = tid; i < N_Q_VEC; i += THREADS_PER_BLOCK) {
@@ -2898,8 +2967,8 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
                     s += vh;
                     if (vh > mx) mx = vh;
                 }
-                if (head_bonus != 0.0f) {
-                    s += head_bonus * mx;
+                if (head_bonus.scalar != 0.0f) {
+                    s += head_bonus.scalar * mx;
                 }
                 float * dst_base = (float *) ((char *) dst + i_batch*nb1 + i_stream*nb3);
                 if (M_bounds != nullptr) {
@@ -2926,7 +2995,8 @@ static __global__ void lightning_indexer_kernel_mma_prefill(
             nbk1, nbk2, nbk3,                                                               \
             nbw1, nbw2, nbw3,                                                               \
             nbm1, nbm2, nbm3,                                                               \
-            nem3                                                                            \
+            nem3,                                                                           \
+            get_li_head_bonus()                                                             \
         );                                                                                  \
     } else
 
@@ -3104,7 +3174,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
         // Handles BOTH Q4_0 (nbk2=288) and Q8_0 (nbk2=544) strided K_fine while packing K_coarse contiguously at 136 B/row
         // -> 16x-64x HBM2e traffic reduction (~1.5 ms/10L vs ~33 ms/10L!), 100% FP32 exact on refined windows & CUDA-Graph-safe!
         const li_hier_cfg hcfg = get_li_hier_cfg();
-        const float li_head_bonus = get_li_head_bonus();
+        const li_head_bonus_params li_head_bonus = get_li_head_bonus();
         cudaStream_t stream = ctx.stream();
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_status);
@@ -3209,13 +3279,15 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 <<<grid_vec, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, mb_d, dst_d,
                 n_stream, n_batch, n_kv,
-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                li_head_bonus);
         } else {
             lightning_indexer_kernel_vec<WARPS_PER_BLOCK, K_VECS_PER_BLOCK, 128, 4, GGML_TYPE_Q4_0>
                 <<<grid_vec, block, 0, ctx.stream()>>>(
                 q_d, k_d, w_d, m_d, mb_d, dst_d,
                 n_stream, n_batch, n_kv,
-                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3);
+                nb1, nb2, nb3, nbq1, nbq2, nbq3, nbk1, nbk2, nbk3, nbw1, nbw2, nbw3, nbm1, nbm2, nbm3, nem3,
+                li_head_bonus);
         }
     } else if (n_embd == 128 && n_head == 4 && n_batch == 1 && k->type == GGML_TYPE_Q4_0 && n_kv >= 512) {
         // Patch 0043 opt-in __dp4a (GGML_CUDA_LI_DP4A=1) -> Patch 0044 Marlin LOP3 FP16x2 (__hfma2 78 TFLOPS, default for n_kv >= 65536)
@@ -3265,7 +3337,7 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
     } else if (n_embd == 128 && n_head == 4 && n_batch >= 2 &&
                (turing_mma_available(cc) || amd_mfma_available(cc) || amd_wmma_available(cc)) &&
                k->type != GGML_TYPE_F32 && k->type != GGML_TYPE_BF16) {
-        const float li_head_bonus = get_li_head_bonus();
+        const li_head_bonus_params li_head_bonus = get_li_head_bonus();
 
         // Pack tokens * heads into MMA M-tiles (16 for <=4 tokens, 32 for <=8 tokens) so K is read ONCE from HBM
         // with 8-warp parallel MMA for n_batch > 4 (1 tile per warp, 1 barrier!) and coalesced LDG.E.128 Q8_0 staging.
@@ -3284,7 +3356,8 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * 
                 nbk1, nbk2, nbk3,                                                                        \
                 nbw1, nbw2, nbw3,                                                                        \
                 nbm1, nbm2, nbm3,                                                                        \
-                nem3                                                                                     \
+                nem3,                                                                                    \
+                li_head_bonus                                                                            \
             );                                                                                           \
         } else
 
@@ -3609,7 +3682,7 @@ static __global__ void li_seed_sample_q4_kernel(
         size_t nbk2,
         size_t nbw1,
         size_t nbm1,
-        float head_bonus) {
+        li_head_bonus_params head_bonus) {
     const int tid = threadIdx.x;
     const int j   = blockIdx.x * blockDim.x + tid;
 
@@ -3629,7 +3702,7 @@ static __global__ void li_seed_sample_q4_kernel(
     if (tid < n_batch * 4) {
         const int ib = tid >> 2;
         const int h  = tid & 3;
-        w_s[ib][h] = ((const float *) ((const char *) W + ib * nbw1))[h];
+        w_s[ib][h] = li_apply_head_weight(((const float *) ((const char *) W + ib * nbw1))[h], h, head_bonus);
     }
     if (tid < n_batch) {
         const int32_t * mb = (const int32_t *) ((const char *) M_bounds + tid * nbm1);
@@ -3756,8 +3829,8 @@ static __global__ void li_seed_sample_q4_kernel(
         const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w_s[0][2];
         const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w_s[0][3];
         float s = v0 + v1 + v2 + v3;
-        if (head_bonus != 0.0f) {
-            s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+        if (head_bonus.scalar != 0.0f) {
+            s += head_bonus.scalar * fmaxf(0.0f, fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)));
         }
         seed_scores[j] = (i_kv >= bnd0.x && i_kv < bnd0.y) ? s : -INFINITY;
     } else {
@@ -3802,8 +3875,8 @@ static __global__ void li_seed_sample_q4_kernel(
                 sum += v;
                 if (v > mx) mx = v;
             }
-            if (head_bonus != 0.0f) {
-                sum += head_bonus * mx;
+            if (head_bonus.scalar != 0.0f) {
+                sum += head_bonus.scalar * mx;
             }
             seed_scores[(size_t) ib * m_seed + j] = sum;
         }
@@ -4307,9 +4380,21 @@ bool ggml_cuda_lightning_indexer_top_k_fused_supported(int device, const ggml_te
         return -1;
     }();
     static const bool fuse_blocked = []() {
-        // Keep opt-in hier / dp4a / stratified paths untouched (Patch 0055: EXPAND is now supported post-finalize!)
+        // Keep opt-in hier / dp4a / stratified / morse-shield / cvsa-stats paths untouched
+        // (Patch 0055: EXPAND is supported post-finalize; Morse/CVSA require the full score row).
         const char * s = std::getenv("GGML_CUDA_TOP_K_STRATIFIED");
         if (s && s[0] != '\0' && std::atoi(s) != 0) {
+            return true;
+        }
+        const char * ms = std::getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
+        if (!ms || ms[0] == '\0') {
+            ms = std::getenv("GGML_TOP_K_MORSE_SHIELD");
+        }
+        if (ms && ms[0] != '\0' && std::atoi(ms) > 0) {
+            return true;
+        }
+        const char * cv = std::getenv("GGML_TOP_K_CVSA_STATS");
+        if (cv && cv[0] != '\0' && std::atoi(cv) != 0) {
             return true;
         }
         if (get_li_hier_cfg().stride >= 4 || get_li_dp4a_enabled()) {
@@ -4387,7 +4472,7 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
     constexpr int32_t TIE_CAP  = 65536;
 
     cudaStream_t stream = ctx.stream();
-    const float head_bonus = get_li_head_bonus();
+    const li_head_bonus_params head_bonus = get_li_head_bonus();
 
     ggml_cuda_pool_alloc<float>   seed_scores(ctx.pool(), (size_t) n_batch * M_SEED);
     ggml_cuda_pool_alloc<int32_t> seed_top_idx(ctx.pool(), (size_t) n_batch * k_top);

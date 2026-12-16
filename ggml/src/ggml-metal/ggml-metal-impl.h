@@ -1350,6 +1350,25 @@ typedef struct {
     int32_t  strat_win;
 } ggml_metal_kargs_top_k_post;
 
+// Patch 0062: Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding & CVSA Proxy Coverage
+typedef struct {
+    int32_t  ne00;
+    int32_t  ne01;
+    int32_t  ne02;
+    int32_t  ne03;
+    uint64_t nb01;
+    uint64_t nb02;
+    uint64_t nb03;
+    int32_t  k;
+    int32_t  k_global;
+    int32_t  n_peaks;
+    int32_t  win_blocks;
+    int32_t  n_chunks;
+    int32_t  do_cvsa;
+    float    inv_temp;
+    float    warn_thresh;
+} ggml_metal_kargs_top_k_morse;
+
 // widths at or above this use the threadgroup FWHT kernel, one row per threadgroup
 // with GGML_METAL_FWHT_TG_NT threads, instead of one row per simdgroup
 #define GGML_METAL_FWHT_TG_MIN_N 512
@@ -1399,9 +1418,12 @@ typedef struct {
     uint64_t nbw3;
     uint64_t nbm1;
     uint64_t nbm3;
+    float    head_bonus_scalar;
+    float    head_bonus_vec[4];
+    int32_t  head_bonus_use_vec;
 } ggml_metal_kargs_lightning_indexer;
 
-// Patch 0057 + Patch 0063: Fused LIGHTNING_INDEXER + TOP_K + EXPAND (Wave 8 Metal port + deterministic tie-break)
+// Patch 0057 + Patch 0063 + Patch 0064: Fused LIGHTNING_INDEXER + TOP_K + EXPAND + Deterministic Tie-Break + Per-Head LI_HEAD_BONUS
 typedef struct {
     int32_t  n_kv;
     int32_t  n_batch;
@@ -1418,6 +1440,9 @@ typedef struct {
     uint64_t nbk2;
     uint64_t nbw1;
     uint64_t nbm1;
+    float    head_bonus_scalar;
+    float    head_bonus_vec[4];
+    int32_t  head_bonus_use_vec;
 } ggml_metal_kargs_li_fuse;
 
 typedef struct {

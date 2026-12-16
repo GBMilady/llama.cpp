@@ -14,6 +14,9 @@
 #include <algorithm>
 #include <limits>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 // threadgroups needed to fill the GPU
 // TODO: dedup
@@ -1611,6 +1614,137 @@ struct ggml_metal_top_k_post_cfg {
     int strat_win  = 0;
 };
 
+// Patch 0062: Per-Head LI_HEAD_BONUS Vector (backward-compatible with single-float Patch 0036)
+struct ggml_metal_li_head_bonus_cfg {
+    float scalar  = 0.0f;
+    float vec[4]  = {0.0f, 0.0f, 0.0f, 0.0f};
+    int32_t use_vec = 0;
+};
+
+static ggml_metal_li_head_bonus_cfg ggml_metal_get_li_head_bonus_cfg() {
+    static const ggml_metal_li_head_bonus_cfg cfg = []() {
+        ggml_metal_li_head_bonus_cfg c;
+        const char * env = getenv("GGML_METAL_LI_HEAD_BONUS");
+        if (!env || env[0] == '\0') {
+            env = getenv("GGML_CUDA_LI_HEAD_BONUS");
+        }
+        if (!env || env[0] == '\0') {
+            env = getenv("GGML_LI_HEAD_BONUS");
+        }
+        if (env && env[0] != '\0') {
+            if (std::strchr(env, ',') != nullptr) {
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                if (std::sscanf(env, "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
+                    c.vec[0]  = b0;
+                    c.vec[1]  = b1;
+                    c.vec[2]  = b2;
+                    c.vec[3]  = b3;
+                    c.use_vec = (b0 != 0.0f || b1 != 0.0f || b2 != 0.0f || b3 != 0.0f) ? 1 : 0;
+                }
+            } else {
+                c.scalar = (float) std::atof(env);
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+// Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding & CVSA Telemetry
+struct ggml_metal_top_k_morse_cfg {
+    int  n_shield         = 0;
+    int  win_blocks       = 1;
+    int  n_peaks          = 0;
+    int  eff_shield       = 0;
+    int  min_cols         = 262145; // default GPU production guard: ncols > 262144
+    bool has_min_override = false;
+};
+
+static ggml_metal_top_k_morse_cfg ggml_metal_get_top_k_morse_cfg() {
+    static const ggml_metal_top_k_morse_cfg cfg = []() {
+        ggml_metal_top_k_morse_cfg c;
+        const char * env = getenv("GGML_METAL_TOP_K_MORSE_SHIELD");
+        if (!env || env[0] == '\0') {
+            env = getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
+        }
+        if (!env || env[0] == '\0') {
+            env = getenv("GGML_TOP_K_MORSE_SHIELD");
+        }
+        if (env && env[0] != '\0') {
+            int m = 0, w = 1;
+            if (std::strchr(env, ':') != nullptr) {
+                if (std::sscanf(env, "%d:%d", &m, &w) != 2) {
+                    m = 0;
+                    w = 1;
+                }
+            } else {
+                m = std::atoi(env);
+                w = 1;
+            }
+            if (m > 0 && m <= 512 && w >= 1 && w <= 16 && (m / w) >= 1) {
+                c.n_shield   = m;
+                c.win_blocks = w;
+                c.n_peaks    = m / w;
+                c.eff_shield = c.n_peaks * w;
+            }
+        }
+        const char * env_min = getenv("GGML_TOP_K_MORSE_MIN_COLS");
+        if (env_min && env_min[0] != '\0') {
+            const int mc = std::atoi(env_min);
+            if (mc > 0) {
+                c.min_cols         = mc;
+                c.has_min_override = true;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static bool ggml_metal_top_k_morse_active(const ggml_tensor * op, const ggml_metal_top_k_morse_cfg & mcfg) {
+    if (mcfg.eff_shield <= 0) {
+        return false;
+    }
+    const int64_t ncols = op->src[0]->ne[0];
+    const int64_t k     = op->ne[0];
+    if (k <= mcfg.eff_shield || k > 2048 || ncols < 4) {
+        return false;
+    }
+    return mcfg.has_min_override ? (ncols >= mcfg.min_cols && k >= 4) : (ncols > 262144 && k >= 256);
+}
+
+struct ggml_metal_top_k_cvsa_cfg {
+    bool  enabled     = false;
+    float temp        = 1.0f;
+    float warn_thresh = 0.85f;
+};
+
+static ggml_metal_top_k_cvsa_cfg ggml_metal_get_top_k_cvsa_cfg() {
+    static const ggml_metal_top_k_cvsa_cfg cfg = []() {
+        ggml_metal_top_k_cvsa_cfg c;
+        const char * env = getenv("GGML_TOP_K_CVSA_STATS");
+        if (env && env[0] != '\0' && std::atoi(env) != 0) {
+            c.enabled = true;
+        }
+        const char * env_t = getenv("GGML_TOP_K_CVSA_TEMP");
+        if (env_t && env_t[0] != '\0') {
+            const float t = (float) std::atof(env_t);
+            if (std::isfinite(t) && t >= 1e-6f) {
+                c.temp = t;
+            }
+        }
+        const char * env_w = getenv("GGML_TOP_K_CVSA_WARN");
+        if (env_w && env_w[0] != '\0') {
+            const float w = (float) std::atof(env_w);
+            if (std::isfinite(w) && w >= 0.0f && w <= 1.0f) {
+                c.warn_thresh = w;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
@@ -1667,22 +1801,26 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
             constexpr int k_chunks = 4;
             constexpr int nkptg    = nsg * 8 * k_chunks; // 128 keys/TG
 
+            const ggml_metal_li_head_bonus_cfg hb = ggml_metal_get_li_head_bonus_cfg();
             ggml_metal_kargs_li_fuse fargs = {
-                /*.n_kv     =*/ n_kv,
-                /*.n_batch  =*/ n_batch,
-                /*.mask_ne3 =*/ (int32_t) m->ne[3],
-                /*.m_seed   =*/ m_seed,
-                /*.k_top    =*/ k_top,
-                /*.max_cand =*/ max_cand,
-                /*.tie_cap  =*/ tie_cap,
-                /*.pad0     =*/ 0,
-                /*.nb1      =*/ op->nb[1],
-                /*.nb_tk1   =*/ top_k_op->nb[1],
-                /*.nbq1     =*/ q->nb[1],
-                /*.nbq2     =*/ q->nb[2],
-                /*.nbk2     =*/ k->nb[2],
-                /*.nbw1     =*/ w->nb[1],
-                /*.nbm1     =*/ m->nb[1],
+                /*.n_kv               =*/ n_kv,
+                /*.n_batch            =*/ n_batch,
+                /*.mask_ne3           =*/ (int32_t) m->ne[3],
+                /*.m_seed             =*/ m_seed,
+                /*.k_top              =*/ k_top,
+                /*.max_cand           =*/ max_cand,
+                /*.tie_cap            =*/ tie_cap,
+                /*.pad0               =*/ 0,
+                /*.nb1                =*/ op->nb[1],
+                /*.nb_tk1             =*/ top_k_op->nb[1],
+                /*.nbq1               =*/ q->nb[1],
+                /*.nbq2               =*/ q->nb[2],
+                /*.nbk2               =*/ k->nb[2],
+                /*.nbw1               =*/ w->nb[1],
+                /*.nbm1               =*/ m->nb[1],
+                /*.head_bonus_scalar  =*/ hb.scalar,
+                /*.head_bonus_vec     =*/ { hb.vec[0], hb.vec[1], hb.vec[2], hb.vec[3] },
+                /*.head_bonus_use_vec =*/ hb.use_vec,
             };
 
             const ggml_metal_buffer_id bid_q   = ggml_metal_get_buffer_id(q);
@@ -1829,22 +1967,26 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         }
     }
 
+    const ggml_metal_li_head_bonus_cfg hb = ggml_metal_get_li_head_bonus_cfg();
     ggml_metal_kargs_lightning_indexer args = {
-        /*.n_kv         =*/ (int32_t) k->ne[2],
-        /*.n_batch      =*/ (int32_t) q->ne[2],
-        /*.mask_ne3     =*/ (int32_t) m->ne[3],
-        /*.mask_compact =*/ mask_compact ? 1 : 0,
-        /*.nb1          =*/ op->nb[1],
-        /*.nb3       =*/ op->nb[3],
-        /*.nbq1      =*/ q->nb[1],
-        /*.nbq2      =*/ q->nb[2],
-        /*.nbq3      =*/ q->nb[3],
-        /*.nbk2      =*/ k->nb[2],
-        /*.nbk3      =*/ k->nb[3],
-        /*.nbw1      =*/ w->nb[1],
-        /*.nbw3      =*/ w->nb[3],
-        /*.nbm1      =*/ m->nb[1],
-        /*.nbm3      =*/ m->nb[3],
+        /*.n_kv               =*/ (int32_t) k->ne[2],
+        /*.n_batch            =*/ (int32_t) q->ne[2],
+        /*.mask_ne3           =*/ (int32_t) m->ne[3],
+        /*.mask_compact       =*/ mask_compact ? 1 : 0,
+        /*.nb1                =*/ op->nb[1],
+        /*.nb3                =*/ op->nb[3],
+        /*.nbq1               =*/ q->nb[1],
+        /*.nbq2               =*/ q->nb[2],
+        /*.nbq3               =*/ q->nb[3],
+        /*.nbk2               =*/ k->nb[2],
+        /*.nbk3               =*/ k->nb[3],
+        /*.nbw1               =*/ w->nb[1],
+        /*.nbw3               =*/ w->nb[3],
+        /*.nbm1               =*/ m->nb[1],
+        /*.nbm3               =*/ m->nb[3],
+        /*.head_bonus_scalar  =*/ hb.scalar,
+        /*.head_bonus_vec     =*/ { hb.vec[0], hb.vec[1], hb.vec[2], hb.vec[3] },
+        /*.head_bonus_use_vec =*/ hb.use_vec,
     };
 
     ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(q),  1);
@@ -8078,6 +8220,20 @@ size_t ggml_metal_op_top_k_extra(const ggml_tensor * op) {
         }
     }
 
+    const ggml_metal_top_k_morse_cfg mcfg = ggml_metal_get_top_k_morse_cfg();
+    if (ggml_metal_top_k_morse_active(op, mcfg)) {
+        constexpr int n_chunks = 128;
+        const size_t base_pad = GGML_PAD(tensor_bytes, 16);
+        const size_t sz_glb   = GGML_PAD((size_t) nrows * (size_t) op->ne[0] * sizeof(int32_t), 16);
+        const size_t sz_stats = GGML_PAD((size_t) nrows * 3 * sizeof(float), 16);
+        const size_t sz_part  = GGML_PAD((size_t) nrows * (size_t) n_chunks * 4 * sizeof(float), 16);
+        const size_t sz_lse   = GGML_PAD((size_t) nrows * (size_t) n_chunks * 2 * sizeof(float), 16);
+        const size_t morse_total = base_pad + sz_glb + sz_stats + 3 * sz_part + sz_lse;
+        if (morse_total > total) {
+            total = morse_total;
+        }
+    }
+
     return total - tensor_bytes;
 }
 
@@ -8094,6 +8250,106 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
         ggml_metal_op_top_k_radix(ctx, idx);
     } else {
         ggml_metal_op_top_k_bitonic(ctx, idx);
+    }
+
+    // Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding
+    // (+ zero-extra-pass CVSA proxy coverage telemetry when GGML_TOP_K_CVSA_STATS=1).
+    const ggml_metal_top_k_morse_cfg mcfg = ggml_metal_get_top_k_morse_cfg();
+    const ggml_metal_top_k_cvsa_cfg  ccfg = ggml_metal_get_top_k_cvsa_cfg();
+    ggml_metal_buffer_id bid_cvsa = { nullptr, 0 };
+    const bool cvsa_ready = ccfg.enabled && ggml_metal_device_cvsa_acquire(ctx->dev, ccfg.warn_thresh, ccfg.temp, &bid_cvsa);
+
+    if (ggml_metal_top_k_morse_active(op, mcfg)) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * dst  = op;
+        GGML_TENSOR_UNARY_OP_LOCALS;
+        GGML_UNUSED(ne0); GGML_UNUSED(ne1); GGML_UNUSED(ne2); GGML_UNUSED(ne3);
+        GGML_UNUSED(nb0); GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(nb3);
+        GGML_UNUSED(nb00);
+        ggml_metal_library_t lib = ctx->lib;
+        ggml_metal_encoder_t enc = ctx->enc;
+
+        constexpr int n_chunks = 128;
+        const int64_t nrows    = ggml_nrows(src0);
+        const int k            = (int) op->ne[0];
+        const int k_global     = k - mcfg.eff_shield;
+
+        ggml_metal_kargs_top_k_morse margs = {
+            /*.ne00        =*/ (int32_t) ne00,
+            /*.ne01        =*/ (int32_t) ne01,
+            /*.ne02        =*/ (int32_t) ne02,
+            /*.ne03        =*/ (int32_t) ne03,
+            /*.nb01        =*/ nb01,
+            /*.nb02        =*/ nb02,
+            /*.nb03        =*/ nb03,
+            /*.k           =*/ k,
+            /*.k_global    =*/ k_global,
+            /*.n_peaks     =*/ mcfg.n_peaks,
+            /*.win_blocks  =*/ mcfg.win_blocks,
+            /*.n_chunks    =*/ n_chunks,
+            /*.do_cvsa     =*/ cvsa_ready ? 1 : 0,
+            /*.inv_temp    =*/ 1.0f / ccfg.temp,
+            /*.warn_thresh =*/ ccfg.warn_thresh,
+        };
+
+        ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+        ggml_metal_buffer_id bid_dst  = ggml_metal_get_buffer_id(op);
+
+        const size_t sz_glb   = GGML_PAD((size_t) nrows * (size_t) k * sizeof(int32_t), 16);
+        const size_t sz_stats = GGML_PAD((size_t) nrows * 3 * sizeof(float), 16);
+        const size_t sz_part  = GGML_PAD((size_t) nrows * (size_t) n_chunks * 4 * sizeof(float), 16);
+
+        size_t offs = bid_dst.offs + GGML_PAD(ggml_nbytes(op), 16);
+        ggml_metal_buffer_id bid_glb   = { bid_dst.metal, offs }; offs += sz_glb;
+        ggml_metal_buffer_id bid_stats = { bid_dst.metal, offs }; offs += sz_stats;
+        ggml_metal_buffer_id bid_pz    = { bid_dst.metal, offs }; offs += sz_part;
+        ggml_metal_buffer_id bid_pv    = { bid_dst.metal, offs }; offs += sz_part;
+        ggml_metal_buffer_id bid_pc    = { bid_dst.metal, offs }; offs += sz_part;
+        ggml_metal_buffer_id bid_lse   = { bid_dst.metal, offs };
+        ggml_metal_buffer_id bid_cv    = cvsa_ready ? bid_cvsa : bid_stats;
+
+        ggml_metal_op_concurrency_reset(ctx);
+        {
+            auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_morse_mad_stats");
+            ggml_metal_encoder_set_pipeline(enc, p);
+            ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0,  1);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,   2);
+            ggml_metal_encoder_set_buffer  (enc, bid_glb,   3);
+            ggml_metal_encoder_set_buffer  (enc, bid_stats, 4);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
+        }
+        ggml_metal_op_concurrency_reset(ctx);
+        {
+            auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_morse_peak_scan");
+            ggml_metal_encoder_set_pipeline(enc, p);
+            ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0,  1);
+            ggml_metal_encoder_set_buffer  (enc, bid_glb,   2);
+            ggml_metal_encoder_set_buffer  (enc, bid_stats, 3);
+            ggml_metal_encoder_set_buffer  (enc, bid_pz,    4);
+            ggml_metal_encoder_set_buffer  (enc, bid_pv,    5);
+            ggml_metal_encoder_set_buffer  (enc, bid_pc,    6);
+            ggml_metal_encoder_set_buffer  (enc, bid_lse,   7);
+            ggml_metal_encoder_dispatch_threadgroups(enc, n_chunks * ne01, ne02, ne03, 256, 1, 1);
+        }
+        ggml_metal_op_concurrency_reset(ctx);
+        {
+            auto p = ggml_metal_library_get_pipeline_top_k_pradix(lib, "kernel_top_k_morse_window_fill");
+            ggml_metal_encoder_set_pipeline(enc, p);
+            ggml_metal_encoder_set_bytes   (enc, &margs, sizeof(margs), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_glb,  2);
+            ggml_metal_encoder_set_buffer  (enc, bid_pz,   3);
+            ggml_metal_encoder_set_buffer  (enc, bid_pv,   4);
+            ggml_metal_encoder_set_buffer  (enc, bid_pc,   5);
+            ggml_metal_encoder_set_buffer  (enc, bid_lse,  6);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+            ggml_metal_encoder_set_buffer  (enc, bid_cv,   8);
+            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
+        }
+
+        return 1;
     }
 
     // Patch 0051: Opt-in Global-Hit Window Expansion (EXPAND=W) and/or Temporal Stratification (STRATIFIED=S:W), composable!
@@ -8167,6 +8423,41 @@ int ggml_metal_op_top_k(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne02, ne03, 256, 1, 1);
             }
         }
+    }
+
+    // Patch 0062: Standalone CVSA telemetry when GGML_TOP_K_CVSA_STATS=1 without Morse Shield
+    if (cvsa_ready && op->ne[0] >= 256) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * dst  = op;
+        GGML_TENSOR_UNARY_OP_LOCALS;
+        GGML_UNUSED(ne0); GGML_UNUSED(ne1); GGML_UNUSED(ne2); GGML_UNUSED(ne3);
+        GGML_UNUSED(nb0); GGML_UNUSED(nb1); GGML_UNUSED(nb2); GGML_UNUSED(nb3);
+        GGML_UNUSED(nb00);
+        ggml_metal_kargs_top_k_morse cargs = {
+            /*.ne00        =*/ (int32_t) ne00,
+            /*.ne01        =*/ (int32_t) ne01,
+            /*.ne02        =*/ (int32_t) ne02,
+            /*.ne03        =*/ (int32_t) ne03,
+            /*.nb01        =*/ nb01,
+            /*.nb02        =*/ nb02,
+            /*.nb03        =*/ nb03,
+            /*.k           =*/ (int32_t) op->ne[0],
+            /*.k_global    =*/ (int32_t) op->ne[0],
+            /*.n_peaks     =*/ 0,
+            /*.win_blocks  =*/ 1,
+            /*.n_chunks    =*/ 1,
+            /*.do_cvsa     =*/ 1,
+            /*.inv_temp    =*/ 1.0f / ccfg.temp,
+            /*.warn_thresh =*/ ccfg.warn_thresh,
+        };
+        ggml_metal_op_concurrency_reset(ctx);
+        auto p = ggml_metal_library_get_pipeline_top_k_pradix(ctx->lib, "kernel_top_k_cvsa_standalone");
+        ggml_metal_encoder_set_pipeline(ctx->enc, p);
+        ggml_metal_encoder_set_bytes   (ctx->enc, &cargs, sizeof(cargs), 0);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op->src[0]), 1);
+        ggml_metal_encoder_set_buffer  (ctx->enc, ggml_metal_get_buffer_id(op),         2);
+        ggml_metal_encoder_set_buffer  (ctx->enc, bid_cvsa,                             3);
+        ggml_metal_encoder_dispatch_threadgroups(ctx->enc, ne01, ne02, ne03, 256, 1, 1);
     }
 
     return 1;

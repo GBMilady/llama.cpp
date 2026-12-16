@@ -950,6 +950,13 @@ struct ggml_metal_li_fuse_cache {
     size_t        size;
 };
 
+struct ggml_metal_cvsa_cache {
+    NSLock * lock;
+    id<MTLBuffer> buf; // 64-byte shared buffer: [0]=rows, [1]=low_rows, [2]=sum_cov_milli, [3]=min_cov_u32, [4]=max_cov_u32
+    float warn_thresh;
+    float temp;
+};
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -972,6 +979,9 @@ struct ggml_metal_device {
 
     // lazy private scratch buffer for fused LIGHTNING_INDEXER + TOP_K
     struct ggml_metal_li_fuse_cache * li_fuse_cache;
+
+    // lazy shared telemetry buffer for opt-in CVSA proxy coverage stats (Patch 0062)
+    struct ggml_metal_cvsa_cache * cvsa_cache;
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -1477,6 +1487,11 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->li_fuse_cache = calloc(1, sizeof(struct ggml_metal_li_fuse_cache));
                 dev->li_fuse_cache->lock = [[NSLock alloc] init];
 
+                dev->cvsa_cache = calloc(1, sizeof(struct ggml_metal_cvsa_cache));
+                dev->cvsa_cache->lock = [[NSLock alloc] init];
+                dev->cvsa_cache->warn_thresh = 0.85f;
+                dev->cvsa_cache->temp = 1.0f;
+
                 dev->library = ggml_metal_library_init(dev);
                 if (!dev->library) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
@@ -1564,6 +1579,35 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
             [dev->li_fuse_cache->lock release];
             free(dev->li_fuse_cache);
             dev->li_fuse_cache = NULL;
+        }
+
+        if (dev->cvsa_cache) {
+            [dev->cvsa_cache->lock lock];
+            if (dev->cvsa_cache->buf) {
+                const uint32_t * st = (const uint32_t *) [dev->cvsa_cache->buf contents];
+                if (st) {
+                    const uint64_t rows = ((uint64_t) st[6] << 32) | (uint64_t) st[0];
+                    if (rows > 0ULL) {
+                        const uint64_t low       = ((uint64_t) st[7] << 32) | (uint64_t) st[1];
+                        const uint64_t sum_milli = ((uint64_t) st[5] << 32) | (uint64_t) st[2];
+                        const double mean_cov = ((double) sum_milli * 1e-3) / (double) rows;
+                        float min_c = 1.0f, max_c = 0.0f;
+                        memcpy(&min_c, &st[3], sizeof(float));
+                        memcpy(&max_c, &st[4], sizeof(float));
+                        fprintf(stderr,
+                            "[cvsa-metal] summary: rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu (%.2f%%) temp=%.4g\n",
+                            (unsigned long long) rows, mean_cov, (double) min_c, (double) max_c,
+                            (double) dev->cvsa_cache->warn_thresh, (unsigned long long) low,
+                            100.0 * (double) low / (double) rows, (double) dev->cvsa_cache->temp);
+                    }
+                }
+                [dev->cvsa_cache->buf release];
+                dev->cvsa_cache->buf = nil;
+            }
+            [dev->cvsa_cache->lock unlock];
+            [dev->cvsa_cache->lock release];
+            free(dev->cvsa_cache);
+            dev->cvsa_cache = NULL;
         }
 
         ggml_metal_fusion_info_free(dev->finfo);
@@ -1739,6 +1783,34 @@ bool ggml_metal_device_li_fuse_acquire(
     out->cand_idx    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_cand_idx;
     out->cand_val    = (struct ggml_metal_buffer_id) { c->buf, offs };
 
+    [c->lock unlock];
+    return true;
+}
+
+bool ggml_metal_device_cvsa_acquire(
+        ggml_metal_device_t dev,
+        float warn_thresh,
+        float temp,
+        struct ggml_metal_buffer_id * out) {
+    if (!dev || !dev->cvsa_cache || !out) {
+        return false;
+    }
+    struct ggml_metal_cvsa_cache * c = dev->cvsa_cache;
+    [c->lock lock];
+    if (c->buf == nil) {
+        c->buf = [dev->mtl_device newBufferWithLength:64 options:MTLResourceStorageModeShared];
+        if (!c->buf) {
+            [c->lock unlock];
+            return false;
+        }
+        uint32_t * st = (uint32_t *) [c->buf contents];
+        memset(st, 0, 64);
+        st[3] = 0x3F800000u; // min_cov = 1.0f
+        st[4] = 0u;          // max_cov = 0.0f
+        c->warn_thresh = warn_thresh;
+        c->temp        = temp;
+    }
+    *out = (struct ggml_metal_buffer_id) { c->buf, 0 };
     [c->lock unlock];
     return true;
 }

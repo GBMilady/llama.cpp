@@ -2221,3 +2221,664 @@ kernel void kernel_top_k_mark_expanded_scores(
         }
     }
 }
+
+// ============================================================================
+// Patch 0062: DarkSnail Disjoint 3-Point Discrete Morse + Strided Robust MAD
+// Peak Shielding & Free CVSA-Style Proxy Coverage Telemetry (Metal 3)
+// ============================================================================
+static inline void metal_cvsa_online_add(thread float & m, thread float & s, float x) {
+    if (s == 0.0f) {
+        m = x;
+        s = 1.0f;
+    } else if (x > m) {
+        s = s * exp(m - x) + 1.0f;
+        m = x;
+    } else {
+        s += exp(x - m);
+    }
+}
+
+static inline void metal_cvsa_online_merge(thread float & m, thread float & s, float om, float os) {
+    if (os <= 0.0f) {
+        return;
+    }
+    if (s <= 0.0f) {
+        m = om;
+        s = os;
+    } else if (om > m) {
+        s = s * exp(m - om) + os;
+        m = om;
+    } else {
+        s += os * exp(om - m);
+    }
+}
+
+static inline bool metal_morse_cand_better(
+        float za, float va, int32_t ca, float zb, float vb, int32_t cb) {
+    if (ca < 0) return false;
+    if (cb < 0) return true;
+    if (za != zb) return za > zb;
+    if (va != vb) return va > vb;
+    return ca < cb;
+}
+
+static inline void metal_cvsa_record(
+        device atomic_uint * stats, float cov, float warn_thresh) {
+    float c = clamp(isnan(cov) ? 0.0f : cov, 0.0f, 1.0f);
+    c = (c == 0.0f) ? 0.0f : c; // normalize -0.0f to +0.0f before unsigned bit atomic
+    const uint32_t old_rows = atomic_fetch_add_explicit(&stats[0], 1u, memory_order_relaxed);
+    if (old_rows == 0xFFFFFFFFu) {
+        atomic_fetch_add_explicit(&stats[6], 1u, memory_order_relaxed);
+    }
+    if (c < warn_thresh) {
+        const uint32_t old_low = atomic_fetch_add_explicit(&stats[1], 1u, memory_order_relaxed);
+        if (old_low == 0xFFFFFFFFu) {
+            atomic_fetch_add_explicit(&stats[7], 1u, memory_order_relaxed);
+        }
+    }
+    const uint32_t milli = (uint32_t) rint(c * 1000.0f);
+    const uint32_t old_sum = atomic_fetch_add_explicit(&stats[2], milli, memory_order_relaxed);
+    if (old_sum + milli < old_sum) {
+        atomic_fetch_add_explicit(&stats[5], 1u, memory_order_relaxed);
+    }
+    const uint32_t bits = as_type<uint32_t>(c);
+    atomic_fetch_min_explicit(&stats[3], bits, memory_order_relaxed);
+    atomic_fetch_max_explicit(&stats[4], bits, memory_order_relaxed);
+}
+
+// Kernel 1: 256-sample strided median/MAD + descending bitonic sort of k global winners
+kernel void kernel_top_k_morse_mad_stats(
+        constant ggml_metal_kargs_top_k_morse & args,
+        device const char    * src0,
+        device const int32_t * dst_in,
+        device       int32_t * glb_sorted,
+        device       float   * row_stats,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+    constexpr int MAX_K      = 2048;
+
+    const int i01 = (int) tgpig.x;
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
+    device const int32_t * row_in  = dst_in + (size_t) row * args.k;
+    device       int32_t * row_out = glb_sorted + (size_t) row * args.k;
+
+    const int ncols = args.ne00;
+    const int k     = args.k;
+
+    threadgroup float       s_samp[256];
+    threadgroup float       s_dev[256];
+    threadgroup float       s_sum[256];
+    threadgroup atomic_uint s_n_samp;
+
+    if (tiitg == 0) {
+        atomic_store_explicit(&s_n_samp, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+        const int idx = (ncols >= 256) ? (int) (((int64_t) tiitg * ncols) / 256) : ((int) tiitg % ncols);
+        const float v = row_src[idx];
+        if (isfinite(v) && v > -1e30f) {
+            s_samp[tiitg] = v;
+            atomic_fetch_add_explicit(&s_n_samp, 1u, memory_order_relaxed);
+        } else {
+            s_samp[tiitg] = INFINITY;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int size = 2; size <= 256; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = (int) tiitg; i < 128; i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_asc = ((pos & size) == 0);
+                const float va = s_samp[pos];
+                const float vb = s_samp[partner];
+                if (dir_asc ? (va > vb) : (va < vb)) {
+                    s_samp[pos]     = vb;
+                    s_samp[partner] = va;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int n_samp = (int) atomic_load_explicit(&s_n_samp, memory_order_relaxed);
+    const float med  = (n_samp > 0) ? s_samp[n_samp >> 1] : 0.0f;
+
+    if ((int) tiitg < n_samp) {
+        const float d = fabs(s_samp[tiitg] - med);
+        s_dev[tiitg] = d;
+        s_sum[tiitg] = d;
+    } else {
+        s_dev[tiitg] = INFINITY;
+        s_sum[tiitg] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int size = 2; size <= 256; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = (int) tiitg; i < 128; i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_asc = ((pos & size) == 0);
+                const float va = s_dev[pos];
+                const float vb = s_dev[partner];
+                if (dir_asc ? (va > vb) : (va < vb)) {
+                    s_dev[pos]     = vb;
+                    s_dev[partner] = va;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if ((int) tiitg < stride) {
+            s_sum[tiitg] += s_sum[tiitg + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tiitg == 0) {
+        if (n_samp > 0) {
+            const float mad      = s_dev[n_samp >> 1];
+            const float mean_dev = s_sum[0] / (float) n_samp;
+            row_stats[row * 3 + 0] = med;
+            row_stats[row * 3 + 1] = (mad > 1e-6f) ? (1.4826f * mad) : max(mean_dev, 1e-6f);
+            row_stats[row * 3 + 2] = 1.0f;
+        } else {
+            row_stats[row * 3 + 0] = 0.0f;
+            row_stats[row * 3 + 1] = 1.0f;
+            row_stats[row * 3 + 2] = 0.0f;
+        }
+    }
+
+    const int n_pad = (k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048);
+    threadgroup float   s_val[MAX_K];
+    threadgroup int32_t s_col[MAX_K];
+
+    for (int i = (int) tiitg; i < n_pad; i += BLOCK_SIZE) {
+        if (i < k) {
+            const int32_t c = row_in[i];
+            s_col[i] = c;
+            const float raw_v = (c >= 0 && c < ncols) ? row_src[c] : -INFINITY;
+            s_val[i] = isnan(raw_v) ? -INFINITY : raw_v;
+        } else {
+            s_col[i] = -1;
+            s_val[i] = -INFINITY;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int size = 2; size <= n_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int idx = (int) tiitg; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
+                const int pos     = 2 * idx - (idx & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float   va = s_val[pos];
+                const float   vb = s_val[partner];
+                const int32_t ca = s_col[pos];
+                const int32_t cb = s_col[partner];
+                const bool a_better = (va > vb) || (va == vb && (ca >= 0 && (cb < 0 || ca < cb)));
+                if (dir_desc ? !a_better : a_better) {
+                    s_val[pos]     = vb;
+                    s_col[pos]     = cb;
+                    s_val[partner] = va;
+                    s_col[partner] = ca;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int i = (int) tiitg; i < k; i += BLOCK_SIZE) {
+        row_out[i] = s_col[i];
+    }
+}
+
+// Kernel 2: Multi-TG local-detrended 3-point Discrete Morse peak scan + optional zero-extra-pass CVSA LSE
+kernel void kernel_top_k_morse_peak_scan(
+        constant ggml_metal_kargs_top_k_morse & args,
+        device const char    * src0,
+        device const int32_t * glb_sorted,
+        device const float   * row_stats,
+        device       float   * part_z,
+        device       float   * part_v,
+        device       int32_t * part_c,
+        device       float   * chunk_ms,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+
+    const int n_chunks = args.n_chunks;
+    const int chunk    = (int) tgpig.x % n_chunks;
+    const int i01      = (int) tgpig.x / n_chunks;
+    const int i02      = (int) tgpig.y;
+    const int i03      = (int) tgpig.z;
+    const int row      = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    const int ncols      = args.ne00;
+    const int k_global   = args.k_global;
+    const int win_blocks = args.win_blocks;
+
+    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
+    device const int32_t * row_glb = glb_sorted + (size_t) row * args.k;
+
+    const int c_lo = (int) (((int64_t) chunk * ncols) / n_chunks);
+    const int c_hi = (int) (((int64_t) (chunk + 1) * ncols) / n_chunks);
+
+    threadgroup int32_t     excl_cols[2048];
+    threadgroup atomic_uint n_excl;
+    if (tiitg == 0) {
+        atomic_store_explicit(&n_excl, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = (int) tiitg; i < k_global; i += BLOCK_SIZE) {
+        const int g = row_glb[i];
+        if (g >= 0 && g + win_blocks >= c_lo && g - win_blocks < c_hi) {
+            const uint slot = atomic_fetch_add_explicit(&n_excl, 1u, memory_order_relaxed);
+            if (slot < 2048u) {
+                excl_cols[slot] = g;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int   excl_cnt  = (int) min(atomic_load_explicit(&n_excl, memory_order_relaxed), 2048u);
+    const float med       = row_stats[row * 3 + 0];
+    const float scale     = row_stats[row * 3 + 1];
+    const bool  valid_row = (row_stats[row * 3 + 2] > 0.5f);
+    const int   lead      = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
+    const int   detrend_r = min(max(1, ncols / 4), max(4, win_blocks));
+
+    float   best_z = -INFINITY;
+    float   best_v = -INFINITY;
+    int32_t best_c = -1;
+
+    float lse_m = -INFINITY;
+    float lse_s = 0.0f;
+
+    for (int col = c_lo + (int) tiitg; col < c_hi; col += BLOCK_SIZE) {
+        const float v = row_src[col];
+        const bool v_ok = isfinite(v) && v > -1e30f;
+        if (args.do_cvsa && v_ok) {
+            metal_cvsa_online_add(lse_m, lse_s, v * args.inv_temp);
+        }
+        if (valid_row && v_ok && col >= 1 && col + 1 < ncols && v > med) {
+            const float vl = row_src[col - 1];
+            const float vr = row_src[col + 1];
+            if (isfinite(vl) && vl > -1e30f && isfinite(vr) && vr > -1e30f && v > vl && v > vr) {
+                float sL = vl;
+                if (col >= detrend_r) {
+                    const float cl = row_src[col - detrend_r];
+                    if (isfinite(cl) && cl > -1e30f) {
+                        sL = cl;
+                    }
+                }
+                float sR = vr;
+                if (col + detrend_r < ncols) {
+                    const float cr = row_src[col + detrend_r];
+                    if (isfinite(cr) && cr > -1e30f) {
+                        sR = cr;
+                    }
+                }
+                const float prom = v - max(sL, sR);
+                if (prom > 0.0f) {
+                    const float z = prom / scale;
+                    if (metal_morse_cand_better(z, v, col, best_z, best_v, best_c)) {
+                        int ws = col - lead;
+                        if (ws < 0) ws = 0;
+                        if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+                        bool blocked = false;
+                        for (int e = 0; e < excl_cnt; ++e) {
+                            const int g = excl_cols[e];
+                            if (g >= ws && g < ws + win_blocks) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if (!blocked) {
+                            best_z = z;
+                            best_v = v;
+                            best_c = col;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    threadgroup float   s_z[BLOCK_SIZE];
+    threadgroup float   s_v[BLOCK_SIZE];
+    threadgroup int32_t s_c[BLOCK_SIZE];
+    s_z[tiitg] = best_z;
+    s_v[tiitg] = best_v;
+    s_c[tiitg] = best_c;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int size = 2; size <= BLOCK_SIZE; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = (int) tiitg; i < (BLOCK_SIZE >> 1); i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float   za = s_z[pos], zb = s_z[partner];
+                const float   va = s_v[pos], vb = s_v[partner];
+                const int32_t ca = s_c[pos], cb = s_c[partner];
+                const bool a_better = metal_morse_cand_better(za, va, ca, zb, vb, cb);
+                if (dir_desc ? !a_better : a_better) {
+                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
+                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (tiitg < 4) {
+        const size_t out_idx = ((size_t) row * n_chunks + chunk) * 4 + (size_t) tiitg;
+        part_z[out_idx] = s_z[tiitg];
+        part_v[out_idx] = s_v[tiitg];
+        part_c[out_idx] = s_c[tiitg];
+    }
+
+    if (args.do_cvsa) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        s_z[tiitg] = lse_m;
+        s_v[tiitg] = lse_s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+            if ((int) tiitg < stride) {
+                float cm = s_z[tiitg];
+                float cs = s_v[tiitg];
+                metal_cvsa_online_merge(cm, cs, s_z[tiitg + stride], s_v[tiitg + stride]);
+                s_z[tiitg] = cm;
+                s_v[tiitg] = cs;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tiitg == 0) {
+            const size_t cidx = ((size_t) row * n_chunks + chunk) * 2;
+            chunk_ms[cidx + 0] = s_z[0];
+            chunk_ms[cidx + 1] = s_v[0];
+        }
+    }
+}
+
+// Kernel 3: Finalize disjoint Morse shield windows + exact pigeonhole fallback + optional CVSA stats update
+kernel void kernel_top_k_morse_window_fill(
+        constant ggml_metal_kargs_top_k_morse & args,
+        device const char       * src0,
+        device const int32_t    * glb_sorted,
+        device const float      * part_z,
+        device const float      * part_v,
+        device const int32_t    * part_c,
+        device const float      * chunk_ms,
+        device       int32_t    * dst,
+        device       atomic_uint * cvsa_stats,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+
+    const int i01 = (int) tgpig.x;
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    const int ncols      = args.ne00;
+    const int k          = args.k;
+    const int k_global   = args.k_global;
+    const int win_blocks = args.win_blocks;
+    const int n_chunks   = args.n_chunks;
+    const int n_cands    = n_chunks * 4;
+
+    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
+    device const int32_t * row_glb = glb_sorted + (size_t) row * k;
+    device       int32_t * row_dst = dst + (size_t) row * k;
+    const size_t pbase = (size_t) row * n_cands;
+
+    threadgroup float   s_z[512];
+    threadgroup float   s_v[512];
+    threadgroup int32_t s_c[512];
+    threadgroup int32_t win_start[512];
+    threadgroup int32_t n_selected;
+
+    for (int i = (int) tiitg; i < 512; i += BLOCK_SIZE) {
+        if (i < n_cands) {
+            s_z[i] = part_z[pbase + i];
+            s_v[i] = part_v[pbase + i];
+            s_c[i] = part_c[pbase + i];
+        } else {
+            s_z[i] = -INFINITY;
+            s_v[i] = -INFINITY;
+            s_c[i] = -1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int size = 2; size <= 512; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = (int) tiitg; i < 256; i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float   za = s_z[pos], zb = s_z[partner];
+                const float   va = s_v[pos], vb = s_v[partner];
+                const int32_t ca = s_c[pos], cb = s_c[partner];
+                const bool a_better = metal_morse_cand_better(za, va, ca, zb, vb, cb);
+                if (dir_desc ? !a_better : a_better) {
+                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
+                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    const int lead = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
+    if (tiitg == 0) {
+        int nw = 0;
+        for (int i = 0; i < 512 && nw < args.n_peaks; ++i) {
+            const int col = s_c[i];
+            if (col < 0) {
+                break;
+            }
+            int ws = col - lead;
+            if (ws < 0) ws = 0;
+            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+            bool overlap = false;
+            for (int w = 0; w < nw; ++w) {
+                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (!overlap) {
+                win_start[nw++] = ws;
+            }
+        }
+        n_selected = nw;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int i = (int) tiitg; i < k_global; i += BLOCK_SIZE) {
+        row_dst[i] = row_glb[i];
+    }
+
+    const int nw          = n_selected;
+    const int shield_fill = nw * win_blocks;
+    for (int i = (int) tiitg; i < shield_fill; i += BLOCK_SIZE) {
+        const int w = i / win_blocks;
+        const int j = i % win_blocks;
+        row_dst[k_global + i] = win_start[w] + j;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tiitg == 0 && k_global + shield_fill < k) {
+        int out_pos = k_global + shield_fill;
+        for (int j = k_global; j < k && out_pos < k; ++j) {
+            const int f_idx = row_glb[j];
+            bool in_shield = false;
+            for (int w = 0; w < nw; ++w) {
+                if (f_idx >= win_start[w] && f_idx < win_start[w] + win_blocks) {
+                    in_shield = true;
+                    break;
+                }
+            }
+            if (!in_shield) {
+                row_dst[out_pos++] = f_idx;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (args.do_cvsa) {
+        float ma = -INFINITY, sa = 0.0f;
+        const size_t cbase = (size_t) row * n_chunks;
+        for (int c = (int) tiitg; c < n_chunks; c += BLOCK_SIZE) {
+            const size_t off = (cbase + c) * 2;
+            metal_cvsa_online_merge(ma, sa, chunk_ms[off + 0], chunk_ms[off + 1]);
+        }
+        s_z[tiitg] = ma;
+        s_v[tiitg] = sa;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+            if ((int) tiitg < stride) {
+                float cm = s_z[tiitg], cs = s_v[tiitg];
+                metal_cvsa_online_merge(cm, cs, s_z[tiitg + stride], s_v[tiitg + stride]);
+                s_z[tiitg] = cm;
+                s_v[tiitg] = cs;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float m_all = s_z[0];
+        const float s_all = s_v[0];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float ms = -INFINITY, ss = 0.0f;
+        for (int i = (int) tiitg; i < k; i += BLOCK_SIZE) {
+            const int idx = row_dst[i];
+            if (idx >= 0 && idx < ncols) {
+                const float v = row_src[idx];
+                if (isfinite(v) && v > -1e30f) {
+                    metal_cvsa_online_add(ms, ss, v * args.inv_temp);
+                }
+            }
+        }
+        s_z[tiitg] = ms;
+        s_v[tiitg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+            if ((int) tiitg < stride) {
+                float cm = s_z[tiitg], cs = s_v[tiitg];
+                metal_cvsa_online_merge(cm, cs, s_z[tiitg + stride], s_v[tiitg + stride]);
+                s_z[tiitg] = cm;
+                s_v[tiitg] = cs;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tiitg == 0) {
+            float cov = 1.0f;
+            if (s_all > 0.0f) {
+                if (s_v[0] <= 0.0f) {
+                    cov = 0.0f;
+                } else {
+                    const float lse_all = m_all + log(s_all);
+                    const float lse_sel = s_z[0] + log(s_v[0]);
+                    cov = exp(min(0.0f, lse_sel - lse_all));
+                }
+            }
+            metal_cvsa_record(cvsa_stats, cov, args.warn_thresh);
+        }
+    }
+}
+
+// Standalone 1-pass CVSA telemetry kernel (when GGML_TOP_K_CVSA_STATS=1 without Morse Shield)
+kernel void kernel_top_k_cvsa_standalone(
+        constant ggml_metal_kargs_top_k_morse & args,
+        device const char        * src0,
+        device const int32_t     * dst,
+        device       atomic_uint * cvsa_stats,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]]) {
+    constexpr int BLOCK_SIZE = 256;
+    const int i01 = (int) tgpig.x;
+    const int i02 = (int) tgpig.y;
+    const int i03 = (int) tgpig.z;
+    const int row = i01 + args.ne01 * (i02 + args.ne02 * i03);
+
+    const int ncols = args.ne00;
+    const int k     = args.k;
+    device const float   * row_src = (device const float *) (src0 + i01 * args.nb01 + i02 * args.nb02 + i03 * args.nb03);
+    device const int32_t * row_dst = dst + (size_t) row * k;
+
+    float ma = -INFINITY, sa = 0.0f;
+    for (int col = (int) tiitg; col < ncols; col += BLOCK_SIZE) {
+        const float v = row_src[col];
+        if (isfinite(v) && v > -1e30f) {
+            metal_cvsa_online_add(ma, sa, v * args.inv_temp);
+        }
+    }
+    threadgroup float s_m[BLOCK_SIZE];
+    threadgroup float s_s[BLOCK_SIZE];
+    s_m[tiitg] = ma;
+    s_s[tiitg] = sa;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if ((int) tiitg < stride) {
+            float cm = s_m[tiitg], cs = s_s[tiitg];
+            metal_cvsa_online_merge(cm, cs, s_m[tiitg + stride], s_s[tiitg + stride]);
+            s_m[tiitg] = cm;
+            s_s[tiitg] = cs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float m_all = s_m[0];
+    const float s_all = s_s[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float ms = -INFINITY, ss = 0.0f;
+    for (int i = (int) tiitg; i < k; i += BLOCK_SIZE) {
+        const int idx = row_dst[i];
+        if (idx >= 0 && idx < ncols) {
+            const float v = row_src[idx];
+            if (isfinite(v) && v > -1e30f) {
+                metal_cvsa_online_add(ms, ss, v * args.inv_temp);
+            }
+        }
+    }
+    s_m[tiitg] = ms;
+    s_s[tiitg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if ((int) tiitg < stride) {
+            float cm = s_m[tiitg], cs = s_s[tiitg];
+            metal_cvsa_online_merge(cm, cs, s_m[tiitg + stride], s_s[tiitg + stride]);
+            s_m[tiitg] = cm;
+            s_s[tiitg] = cs;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tiitg == 0) {
+        float cov = 1.0f;
+        if (s_all > 0.0f) {
+            if (s_s[0] <= 0.0f) {
+                cov = 0.0f;
+            } else {
+                const float lse_all = m_all + log(s_all);
+                const float lse_sel = s_m[0] + log(s_s[0]);
+                cov = exp(min(0.0f, lse_sel - lse_all));
+            }
+        }
+        metal_cvsa_record(cvsa_stats, cov, args.warn_thresh);
+    }
+}

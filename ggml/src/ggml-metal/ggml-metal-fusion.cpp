@@ -1893,13 +1893,30 @@ static bool ggml_metal_fusion_check_lightning_indexer_top_k(
         return -1;
     }();
     static const bool fuse_blocked = []() {
-        // STRATIFIED scans the full score array across strata, so keep it on the unfused path.
+        // STRATIFIED, MORSE_SHIELD, and CVSA_STATS scan the full score array, so keep them on the unfused path.
         // EXPAND=W IS composed in-place post-finalize with exact causal score marking!
         const char * s = getenv("GGML_METAL_TOP_K_STRATIFIED");
         if (!s || s[0] == '\0') {
             s = getenv("GGML_CUDA_TOP_K_STRATIFIED");
         }
-        return s && s[0] != '\0' && atoi(s) != 0;
+        if (s && s[0] != '\0' && atoi(s) != 0) {
+            return true;
+        }
+        const char * ms = getenv("GGML_METAL_TOP_K_MORSE_SHIELD");
+        if (!ms || ms[0] == '\0') {
+            ms = getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
+        }
+        if (!ms || ms[0] == '\0') {
+            ms = getenv("GGML_TOP_K_MORSE_SHIELD");
+        }
+        if (ms && ms[0] != '\0' && atoi(ms) > 0) {
+            return true;
+        }
+        const char * cv = getenv("GGML_TOP_K_CVSA_STATS");
+        if (cv && cv[0] != '\0' && atoi(cv) != 0) {
+            return true;
+        }
+        return false;
     }();
     if (fuse_mode == 0 || fuse_blocked) {
         return false;

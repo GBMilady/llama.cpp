@@ -1,7 +1,10 @@
 #include "argsort.cuh"
 #include "top-k.cuh"
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 
 // Adjusted implementation thresholds from #28547, can be overridden at build time
 #ifndef GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC
@@ -1697,6 +1700,794 @@ static __global__ void top_k_global_window_expand(
     }
 }
 
+// ============================================================================
+// Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided Robust
+// MAD Peak Shielding & Free CVSA-Style Proxy Coverage Telemetry (CUDA-Graph safe)
+// ============================================================================
+struct top_k_morse_cfg {
+    int  n_shield         = 0;
+    int  win_blocks       = 1;
+    int  n_peaks          = 0;
+    int  eff_shield       = 0;
+    int  min_cols         = 262145; // default GPU production guard: ncols > 262144
+    bool has_min_override = false;
+};
+
+static top_k_morse_cfg get_top_k_morse_cfg() {
+    static const top_k_morse_cfg cfg = []() {
+        top_k_morse_cfg c;
+        const char * env = getenv("GGML_CUDA_TOP_K_MORSE_SHIELD");
+        if (!env || env[0] == '\0') {
+            env = getenv("GGML_TOP_K_MORSE_SHIELD");
+        }
+        if (env && env[0] != '\0') {
+            int m = 0, w = 1;
+            if (std::strchr(env, ':') != nullptr) {
+                if (sscanf(env, "%d:%d", &m, &w) != 2) {
+                    m = 0;
+                    w = 1;
+                }
+            } else {
+                m = atoi(env);
+                w = 1;
+            }
+            if (m > 0 && m <= 512 && w >= 1 && w <= 16 && (m / w) >= 1) {
+                c.n_shield   = m;
+                c.win_blocks = w;
+                c.n_peaks    = m / w;
+                c.eff_shield = c.n_peaks * w;
+            }
+        }
+        const char * env_min = getenv("GGML_TOP_K_MORSE_MIN_COLS");
+        if (env_min && env_min[0] != '\0') {
+            const int mc = atoi(env_min);
+            if (mc > 0) {
+                c.min_cols         = mc;
+                c.has_min_override = true;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+struct top_k_cvsa_cfg {
+    bool  enabled     = false;
+    float temp        = 1.0f;
+    float warn_thresh = 0.85f;
+};
+
+static top_k_cvsa_cfg get_top_k_cvsa_cfg() {
+    static const top_k_cvsa_cfg cfg = []() {
+        top_k_cvsa_cfg c;
+        const char * env = getenv("GGML_TOP_K_CVSA_STATS");
+        if (env && env[0] != '\0' && atoi(env) != 0) {
+            c.enabled = true;
+        }
+        const char * env_t = getenv("GGML_TOP_K_CVSA_TEMP");
+        if (env_t && env_t[0] != '\0') {
+            const float t = (float) atof(env_t);
+            if (std::isfinite(t) && t >= 1e-6f) {
+                c.temp = t;
+            }
+        }
+        const char * env_w = getenv("GGML_TOP_K_CVSA_WARN");
+        if (env_w && env_w[0] != '\0') {
+            const float w = (float) atof(env_w);
+            if (std::isfinite(w) && w >= 0.0f && w <= 1.0f) {
+                c.warn_thresh = w;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+struct top_k_cvsa_dev_stats {
+    unsigned long long rows;
+    unsigned long long low_rows;
+    unsigned long long sum_cov_micro;
+    unsigned int       min_cov_u32;
+    unsigned int       max_cov_u32;
+};
+
+static top_k_cvsa_dev_stats * get_cuda_cvsa_stats_dev(const top_k_cvsa_cfg & cfg, cudaStream_t stream) {
+#if defined(GGML_USE_HIP) || defined(GGML_USE_MUSA)
+    GGML_UNUSED(cfg);
+    GGML_UNUSED(stream);
+    return nullptr;
+#else
+    static top_k_cvsa_dev_stats * d_ptr = nullptr;
+    static bool initialized = false;
+    static float s_warn = 0.85f;
+    static float s_temp = 1.0f;
+    if (!initialized) {
+        // Never issue synchronous cudaMalloc/cudaMemcpy while a CUDA Graph capture is active
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        initialized = true;
+        s_warn = cfg.warn_thresh;
+        s_temp = cfg.temp;
+        if (cudaMalloc((void **) &d_ptr, sizeof(top_k_cvsa_dev_stats)) == cudaSuccess) {
+            top_k_cvsa_dev_stats init_st{};
+            init_st.rows          = 0ULL;
+            init_st.low_rows      = 0ULL;
+            init_st.sum_cov_micro = 0ULL;
+            init_st.min_cov_u32   = 0x3F800000u; // 1.0f
+            init_st.max_cov_u32   = 0u;          // 0.0f
+            if (cudaMemcpy(d_ptr, &init_st, sizeof(top_k_cvsa_dev_stats), cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(d_ptr);
+                d_ptr = nullptr;
+            } else {
+                std::atexit([]() {
+                    if (d_ptr) {
+                        top_k_cvsa_dev_stats h{};
+                        if (cudaMemcpy(&h, d_ptr, sizeof(top_k_cvsa_dev_stats), cudaMemcpyDeviceToHost) == cudaSuccess && h.rows > 0ULL) {
+                            const double mean_cov = ((double) h.sum_cov_micro * 1e-6) / (double) h.rows;
+                            float min_c = 1.0f, max_c = 0.0f;
+                            std::memcpy(&min_c, &h.min_cov_u32, sizeof(float));
+                            std::memcpy(&max_c, &h.max_cov_u32, sizeof(float));
+                            std::fprintf(stderr,
+                                "[cvsa-cuda] summary: rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu (%.2f%%) temp=%.4g\n",
+                                h.rows, mean_cov, min_c, max_c,
+                                s_warn, h.low_rows,
+                                100.0 * (double) h.low_rows / (double) h.rows, s_temp);
+                        }
+                    }
+                });
+            }
+        }
+    }
+    return d_ptr;
+#endif
+}
+
+static __device__ __forceinline__ void cvsa_online_add(float & m, float & s, float x) {
+    if (s == 0.0f) {
+        m = x;
+        s = 1.0f;
+    } else if (x > m) {
+        s = s * expf(m - x) + 1.0f;
+        m = x;
+    } else {
+        s += expf(x - m);
+    }
+}
+
+static __device__ __forceinline__ void cvsa_online_merge(float & m, float & s, float om, float os) {
+    if (os <= 0.0f) {
+        return;
+    }
+    if (s <= 0.0f) {
+        m = om;
+        s = os;
+    } else if (om > m) {
+        s = s * expf(m - om) + os;
+        m = om;
+    } else {
+        s += os * expf(om - m);
+    }
+}
+
+static __device__ __forceinline__ bool morse_cand_better_dev(
+        float za, float va, int ca, float zb, float vb, int cb) {
+    if (ca < 0) return false;
+    if (cb < 0) return true;
+    if (za != zb) return za > zb;
+    if (va != vb) return va > vb;
+    return ca < cb;
+}
+
+static __device__ __forceinline__ void cvsa_record_dev(
+        top_k_cvsa_dev_stats * stats, float cov, float warn_thresh) {
+    if (!stats) {
+        return;
+    }
+    float c = fminf(1.0f, fmaxf(0.0f, isnan(cov) ? 0.0f : cov));
+    c = (c == 0.0f) ? 0.0f : c; // normalize -0.0f to +0.0f before unsigned bit atomic
+    atomicAdd(&stats->rows, 1ULL);
+    if (c < warn_thresh) {
+        atomicAdd(&stats->low_rows, 1ULL);
+    }
+    atomicAdd(&stats->sum_cov_micro, (unsigned long long) llroundf(c * 1e6f));
+    const unsigned int bits = __float_as_uint(c);
+    atomicMin(&stats->min_cov_u32, bits);
+    atomicMax(&stats->max_cov_u32, bits);
+}
+
+// Kernel 1: 256-sample strided median/MAD + descending bitonic sort of k global winners
+template<int BLOCK_SIZE, int MAX_K>
+static __global__ void top_k_morse_mad_stats_kernel(
+        const float * __restrict__ src,
+        const int   * __restrict__ glb_in,
+        int         * __restrict__ glb_sorted,
+        float       * __restrict__ row_med,
+        float       * __restrict__ row_scale,
+        int         * __restrict__ row_valid,
+        int ncols,
+        int k) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * row_src = src + (size_t) row * ncols;
+    const int   * row_in  = glb_in + (size_t) row * k;
+    int         * row_out = glb_sorted + (size_t) row * k;
+
+    __shared__ float s_samp[256];
+    __shared__ float s_dev[256];
+    __shared__ float s_sum[256];
+    __shared__ int   s_n_samp;
+
+    if (tid == 0) {
+        s_n_samp = 0;
+    }
+    __syncthreads();
+
+    if (tid < 256) {
+        const int idx = (ncols >= 256) ? (int) (((int64_t) tid * ncols) / 256) : (tid % ncols);
+        const float v = row_src[idx];
+        if (isfinite(v) && v > -1e30f) {
+            s_samp[tid] = v;
+            atomicAdd(&s_n_samp, 1);
+        } else {
+            s_samp[tid] = INFINITY;
+        }
+    }
+    __syncthreads();
+
+    // 256-element ascending bitonic sort of s_samp (+INF sorts to end)
+    for (int size = 2; size <= 256; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < 128; i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_asc = ((pos & size) == 0);
+                const float va = s_samp[pos];
+                const float vb = s_samp[partner];
+                if (dir_asc ? (va > vb) : (va < vb)) {
+                    s_samp[pos]     = vb;
+                    s_samp[partner] = va;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int n_samp = s_n_samp;
+    const float med  = (n_samp > 0) ? s_samp[n_samp >> 1] : 0.0f;
+
+    if (tid < 256) {
+        if (tid < n_samp) {
+            const float d = fabsf(s_samp[tid] - med);
+            s_dev[tid] = d;
+            s_sum[tid] = d;
+        } else {
+            s_dev[tid] = INFINITY;
+            s_sum[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    for (int size = 2; size <= 256; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < 128; i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_asc = ((pos & size) == 0);
+                const float va = s_dev[pos];
+                const float vb = s_dev[partner];
+                if (dir_asc ? (va > vb) : (va < vb)) {
+                    s_dev[pos]     = vb;
+                    s_dev[partner] = va;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        if (n_samp > 0) {
+            const float mad      = s_dev[n_samp >> 1];
+            const float mean_dev = s_sum[0] / (float) n_samp;
+            row_med[row]   = med;
+            row_scale[row] = (mad > 1e-6f) ? (1.4826f * mad) : fmaxf(mean_dev, 1e-6f);
+            row_valid[row] = 1;
+        } else {
+            row_med[row]   = 0.0f;
+            row_scale[row] = 1.0f;
+            row_valid[row] = 0;
+        }
+    }
+
+    // Sort k global winners descending by (score, -col) so G = [0..k_global-1] and F = [k_global..k-1]
+    const int n_pad = (k <= 512) ? 512 : ((k <= 1024) ? 1024 : 2048);
+    __shared__ float s_val[MAX_K];
+    __shared__ int   s_col[MAX_K];
+
+    for (int i = tid; i < n_pad; i += BLOCK_SIZE) {
+        if (i < k) {
+            const int c = row_in[i];
+            s_col[i] = c;
+            const float raw_v = (c >= 0 && c < ncols) ? row_src[c] : -INFINITY;
+            s_val[i] = isnan(raw_v) ? -INFINITY : raw_v;
+        } else {
+            s_col[i] = -1;
+            s_val[i] = -INFINITY;
+        }
+    }
+    __syncthreads();
+
+    for (int size = 2; size <= n_pad; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int idx = tid; idx < (n_pad >> 1); idx += BLOCK_SIZE) {
+                const int pos     = 2 * idx - (idx & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float va = s_val[pos];
+                const float vb = s_val[partner];
+                const int   ca = s_col[pos];
+                const int   cb = s_col[partner];
+                const bool a_better = (va > vb) || (va == vb && (ca >= 0 && (cb < 0 || ca < cb)));
+                if (dir_desc ? !a_better : a_better) {
+                    s_val[pos]     = vb;
+                    s_col[pos]     = cb;
+                    s_val[partner] = va;
+                    s_col[partner] = ca;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    for (int i = tid; i < k; i += BLOCK_SIZE) {
+        row_out[i] = s_col[i];
+    }
+}
+
+// Kernel 2: Multi-CTA local-detrended 3-point Discrete Morse peak scan + optional zero-extra-pass CVSA LSE
+template<int BLOCK_SIZE>
+static __global__ void top_k_morse_peak_scan_kernel(
+        const float * __restrict__ src,
+        const int   * __restrict__ glb_sorted,
+        const float * __restrict__ row_med,
+        const float * __restrict__ row_scale,
+        const int   * __restrict__ row_valid,
+        float       * __restrict__ part_z,
+        float       * __restrict__ part_v,
+        int         * __restrict__ part_c,
+        float       * __restrict__ chunk_m,
+        float       * __restrict__ chunk_s,
+        int ncols,
+        int k,
+        int k_global,
+        int win_blocks,
+        int n_chunks,
+        int do_cvsa,
+        float inv_temp) {
+    const int chunk = blockIdx.x;
+    const int row   = blockIdx.y;
+    const int tid   = threadIdx.x;
+
+    const float * row_src = src + (size_t) row * ncols;
+    const int   * row_glb = glb_sorted + (size_t) row * k;
+
+    const int c_lo = (int) (((int64_t) chunk * ncols) / n_chunks);
+    const int c_hi = (int) (((int64_t) (chunk + 1) * ncols) / n_chunks);
+
+    __shared__ int excl_cols[2048];
+    __shared__ int n_excl;
+    if (tid == 0) {
+        n_excl = 0;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < k_global; i += BLOCK_SIZE) {
+        const int g = row_glb[i];
+        if (g >= 0 && g + win_blocks >= c_lo && g - win_blocks < c_hi) {
+            const int slot = atomicAdd(&n_excl, 1);
+            if (slot < 2048) {
+                excl_cols[slot] = g;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int   excl_cnt  = min(n_excl, 2048);
+    const float med       = row_med[row];
+    const float scale     = row_scale[row];
+    const int   valid_row = row_valid[row];
+    const int   lead      = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
+    const int   detrend_r = min(max(1, ncols / 4), max(4, win_blocks));
+
+    float best_z = -INFINITY;
+    float best_v = -INFINITY;
+    int   best_c = -1;
+
+    float lse_m = -INFINITY;
+    float lse_s = 0.0f;
+
+    for (int col = c_lo + tid; col < c_hi; col += BLOCK_SIZE) {
+        const float v = row_src[col];
+        const bool v_ok = isfinite(v) && v > -1e30f;
+        if (do_cvsa && v_ok) {
+            cvsa_online_add(lse_m, lse_s, v * inv_temp);
+        }
+        if (valid_row && v_ok && col >= 1 && col + 1 < ncols && v > med) {
+            const float vl = row_src[col - 1];
+            const float vr = row_src[col + 1];
+            if (isfinite(vl) && vl > -1e30f && isfinite(vr) && vr > -1e30f && v > vl && v > vr) {
+                float sL = vl;
+                if (col >= detrend_r) {
+                    const float cl = row_src[col - detrend_r];
+                    if (isfinite(cl) && cl > -1e30f) {
+                        sL = cl;
+                    }
+                }
+                float sR = vr;
+                if (col + detrend_r < ncols) {
+                    const float cr = row_src[col + detrend_r];
+                    if (isfinite(cr) && cr > -1e30f) {
+                        sR = cr;
+                    }
+                }
+                const float prom = v - fmaxf(sL, sR);
+                if (prom > 0.0f) {
+                    const float z = prom / scale;
+                    if (morse_cand_better_dev(z, v, col, best_z, best_v, best_c)) {
+                        int ws = col - lead;
+                        if (ws < 0) ws = 0;
+                        if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+                        bool blocked = false;
+                        for (int e = 0; e < excl_cnt; ++e) {
+                            const int g = excl_cols[e];
+                            if (g >= ws && g < ws + win_blocks) {
+                                blocked = true;
+                                break;
+                            }
+                        }
+                        if (!blocked) {
+                            best_z = z;
+                            best_v = v;
+                            best_c = col;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    __shared__ float s_z[BLOCK_SIZE];
+    __shared__ float s_v[BLOCK_SIZE];
+    __shared__ int   s_c[BLOCK_SIZE];
+    s_z[tid] = best_z;
+    s_v[tid] = best_v;
+    s_c[tid] = best_c;
+    __syncthreads();
+
+    // 256-element bitonic sort descending by (z, v, -c) to extract top-4 peaks per chunk
+    for (int size = 2; size <= BLOCK_SIZE; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < (BLOCK_SIZE >> 1); i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float za = s_z[pos], zb = s_z[partner];
+                const float va = s_v[pos], vb = s_v[partner];
+                const int   ca = s_c[pos], cb = s_c[partner];
+                const bool a_better = morse_cand_better_dev(za, va, ca, zb, vb, cb);
+                if (dir_desc ? !a_better : a_better) {
+                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
+                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (tid < 4) {
+        const size_t out_idx = ((size_t) row * n_chunks + chunk) * 4 + tid;
+        part_z[out_idx] = s_z[tid];
+        part_v[out_idx] = s_v[tid];
+        part_c[out_idx] = s_c[tid];
+    }
+
+    if (do_cvsa) {
+        __syncthreads();
+        s_z[tid] = lse_m;
+        s_v[tid] = lse_s;
+        __syncthreads();
+        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float cm = s_z[tid];
+                float cs = s_v[tid];
+                cvsa_online_merge(cm, cs, s_z[tid + stride], s_v[tid + stride]);
+                s_z[tid] = cm;
+                s_v[tid] = cs;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            const size_t cidx = (size_t) row * n_chunks + chunk;
+            chunk_m[cidx] = s_z[0];
+            chunk_s[cidx] = s_v[0];
+        }
+    }
+}
+
+// Kernel 3: Finalize disjoint Morse shield windows + exact pigeonhole fallback + optional CVSA stats update
+template<int BLOCK_SIZE>
+static __global__ void top_k_morse_window_fill_kernel(
+        const float * __restrict__ src,
+        const int   * __restrict__ glb_sorted,
+        const float * __restrict__ part_z,
+        const float * __restrict__ part_v,
+        const int   * __restrict__ part_c,
+        const float * __restrict__ chunk_m,
+        const float * __restrict__ chunk_s,
+        int         * __restrict__ dst,
+        top_k_cvsa_dev_stats * cvsa_stats,
+        int ncols,
+        int k,
+        int k_global,
+        int n_peaks,
+        int win_blocks,
+        int n_chunks,
+        int do_cvsa,
+        float inv_temp,
+        float warn_thresh) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    const float * row_src = src + (size_t) row * ncols;
+    const int   * row_glb = glb_sorted + (size_t) row * k;
+    int         * row_dst = dst + (size_t) row * k;
+
+    const int n_cands = n_chunks * 4; // 128 * 4 = 512
+    const size_t pbase = (size_t) row * n_cands;
+
+    __shared__ float s_z[512];
+    __shared__ float s_v[512];
+    __shared__ int   s_c[512];
+    __shared__ int   win_start[512];
+    __shared__ int   n_selected;
+
+    for (int i = tid; i < 512; i += BLOCK_SIZE) {
+        if (i < n_cands) {
+            s_z[i] = part_z[pbase + i];
+            s_v[i] = part_v[pbase + i];
+            s_c[i] = part_c[pbase + i];
+        } else {
+            s_z[i] = -INFINITY;
+            s_v[i] = -INFINITY;
+            s_c[i] = -1;
+        }
+    }
+    __syncthreads();
+
+    for (int size = 2; size <= 512; size <<= 1) {
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            for (int i = tid; i < 256; i += BLOCK_SIZE) {
+                const int pos     = 2 * i - (i & (stride - 1));
+                const int partner = pos ^ stride;
+                const bool dir_desc = ((pos & size) == 0);
+                const float za = s_z[pos], zb = s_z[partner];
+                const float va = s_v[pos], vb = s_v[partner];
+                const int   ca = s_c[pos], cb = s_c[partner];
+                const bool a_better = morse_cand_better_dev(za, va, ca, zb, vb, cb);
+                if (dir_desc ? !a_better : a_better) {
+                    s_z[pos] = zb; s_v[pos] = vb; s_c[pos] = cb;
+                    s_z[partner] = za; s_v[partner] = va; s_c[partner] = ca;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int lead = (win_blocks >= 2) ? ((win_blocks - 1) / 2) : 0;
+    if (tid == 0) {
+        int nw = 0;
+        for (int i = 0; i < 512 && nw < n_peaks; ++i) {
+            const int col = s_c[i];
+            if (col < 0) {
+                break;
+            }
+            int ws = col - lead;
+            if (ws < 0) ws = 0;
+            if (ws + win_blocks > ncols) ws = max(0, ncols - win_blocks);
+            bool overlap = false;
+            for (int w = 0; w < nw; ++w) {
+                if (ws < win_start[w] + win_blocks && win_start[w] < ws + win_blocks) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (!overlap) {
+                win_start[nw++] = ws;
+            }
+        }
+        n_selected = nw;
+    }
+    __syncthreads();
+
+    // Emit top k_global winners G
+    for (int i = tid; i < k_global; i += BLOCK_SIZE) {
+        row_dst[i] = row_glb[i];
+    }
+
+    const int nw          = n_selected;
+    const int shield_fill = nw * win_blocks;
+    for (int i = tid; i < shield_fill; i += BLOCK_SIZE) {
+        const int w = i / win_blocks;
+        const int j = i % win_blocks;
+        row_dst[k_global + i] = win_start[w] + j;
+    }
+    __syncthreads();
+
+    // Pigeonhole fallback from F \ S when fewer than eff_shield disjoint Morse slots found
+    if (tid == 0 && k_global + shield_fill < k) {
+        int out_pos = k_global + shield_fill;
+        for (int j = k_global; j < k && out_pos < k; ++j) {
+            const int f_idx = row_glb[j];
+            bool in_shield = false;
+            for (int w = 0; w < nw; ++w) {
+                if (f_idx >= win_start[w] && f_idx < win_start[w] + win_blocks) {
+                    in_shield = true;
+                    break;
+                }
+            }
+            if (!in_shield) {
+                row_dst[out_pos++] = f_idx;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (do_cvsa && cvsa_stats != nullptr) {
+        float ma = -INFINITY, sa = 0.0f;
+        const size_t cbase = (size_t) row * n_chunks;
+        for (int c = tid; c < n_chunks; c += BLOCK_SIZE) {
+            cvsa_online_merge(ma, sa, chunk_m[cbase + c], chunk_s[cbase + c]);
+        }
+        s_z[tid] = ma;
+        s_v[tid] = sa;
+        __syncthreads();
+        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float cm = s_z[tid], cs = s_v[tid];
+                cvsa_online_merge(cm, cs, s_z[tid + stride], s_v[tid + stride]);
+                s_z[tid] = cm;
+                s_v[tid] = cs;
+            }
+            __syncthreads();
+        }
+        const float m_all = s_z[0];
+        const float s_all = s_v[0];
+        __syncthreads();
+
+        float ms = -INFINITY, ss = 0.0f;
+        for (int i = tid; i < k; i += BLOCK_SIZE) {
+            const int idx = row_dst[i];
+            if (idx >= 0 && idx < ncols) {
+                const float v = row_src[idx];
+                if (isfinite(v) && v > -1e30f) {
+                    cvsa_online_add(ms, ss, v * inv_temp);
+                }
+            }
+        }
+        s_z[tid] = ms;
+        s_v[tid] = ss;
+        __syncthreads();
+        for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+            if (tid < stride) {
+                float cm = s_z[tid], cs = s_v[tid];
+                cvsa_online_merge(cm, cs, s_z[tid + stride], s_v[tid + stride]);
+                s_z[tid] = cm;
+                s_v[tid] = cs;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) {
+            float cov = 1.0f;
+            if (s_all > 0.0f) {
+                if (s_v[0] <= 0.0f) {
+                    cov = 0.0f;
+                } else {
+                    const float lse_all = m_all + logf(s_all);
+                    const float lse_sel = s_z[0] + logf(s_v[0]);
+                    cov = expf(fminf(0.0f, lse_sel - lse_all));
+                }
+            }
+            cvsa_record_dev(cvsa_stats, cov, warn_thresh);
+        }
+    }
+}
+
+// Standalone 1-pass CVSA telemetry kernel (only runs when GGML_TOP_K_CVSA_STATS=1 without Morse Shield)
+template<int BLOCK_SIZE>
+static __global__ void top_k_cvsa_standalone_kernel(
+        const float * __restrict__ src,
+        const int   * __restrict__ dst,
+        top_k_cvsa_dev_stats * cvsa_stats,
+        int ncols,
+        int k,
+        float inv_temp,
+        float warn_thresh) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * row_src = src + (size_t) row * ncols;
+    const int   * row_dst = dst + (size_t) row * k;
+
+    float ma = -INFINITY, sa = 0.0f;
+    for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+        const float v = row_src[col];
+        if (isfinite(v) && v > -1e30f) {
+            cvsa_online_add(ma, sa, v * inv_temp);
+        }
+    }
+    __shared__ float s_m[BLOCK_SIZE];
+    __shared__ float s_s[BLOCK_SIZE];
+    s_m[tid] = ma;
+    s_s[tid] = sa;
+    __syncthreads();
+    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float cm = s_m[tid], cs = s_s[tid];
+            cvsa_online_merge(cm, cs, s_m[tid + stride], s_s[tid + stride]);
+            s_m[tid] = cm;
+            s_s[tid] = cs;
+        }
+        __syncthreads();
+    }
+    const float m_all = s_m[0];
+    const float s_all = s_s[0];
+    __syncthreads();
+
+    float ms = -INFINITY, ss = 0.0f;
+    for (int i = tid; i < k; i += BLOCK_SIZE) {
+        const int idx = row_dst[i];
+        if (idx >= 0 && idx < ncols) {
+            const float v = row_src[idx];
+            if (isfinite(v) && v > -1e30f) {
+                cvsa_online_add(ms, ss, v * inv_temp);
+            }
+        }
+    }
+    s_m[tid] = ms;
+    s_s[tid] = ss;
+    __syncthreads();
+    for (int stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            float cm = s_m[tid], cs = s_s[tid];
+            cvsa_online_merge(cm, cs, s_m[tid + stride], s_s[tid + stride]);
+            s_m[tid] = cm;
+            s_s[tid] = cs;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float cov = 1.0f;
+        if (s_all > 0.0f) {
+            if (s_s[0] <= 0.0f) {
+                cov = 0.0f;
+            } else {
+                const float lse_all = m_all + logf(s_all);
+                const float lse_sel = s_m[0] + logf(s_s[0]);
+                cov = expf(fminf(0.0f, lse_sel - lse_all));
+            }
+        }
+        cvsa_record_dev(cvsa_stats, cov, warn_thresh);
+    }
+}
+
 void ggml_cuda_top_k_radix(ggml_cuda_pool & pool, const float * src0_d, int * dst_d, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 }
@@ -2092,6 +2883,66 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const int64_t    k     = dst->ne[0];
     ggml_cuda_pool & pool  = ctx.pool();
 
+    const top_k_cvsa_cfg cvsa_cfg = get_top_k_cvsa_cfg();
+    top_k_cvsa_dev_stats * cvsa_stats = cvsa_cfg.enabled ? get_cuda_cvsa_stats_dev(cvsa_cfg, stream) : nullptr;
+
+    // Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided MAD Peak Shielding
+    // (+ zero-extra-pass CVSA proxy coverage telemetry when GGML_TOP_K_CVSA_STATS=1).
+    {
+        const top_k_morse_cfg mcfg = get_top_k_morse_cfg();
+        const bool do_morse = (mcfg.eff_shield > 0) && (k > mcfg.eff_shield) && (k <= 2048) && (ncols >= 4) &&
+            (mcfg.has_min_override ? (ncols >= mcfg.min_cols && k >= 4) : (ncols > 262144 && k >= 256));
+        if (do_morse) {
+            constexpr int MORSE_BLOCK  = 256;
+            constexpr int MORSE_CHUNKS = 128; // 128 CTAs/row -> saturates all 108 A100 SMs
+            const int k_global = (int) k - mcfg.eff_shield;
+
+            ggml_cuda_pool_alloc<int>   glb_raw(pool, (size_t) nrows * (size_t) k);
+            ggml_cuda_pool_alloc<int>   glb_srt(pool, (size_t) nrows * (size_t) k);
+            ggml_cuda_pool_alloc<float> r_med(pool, (size_t) nrows);
+            ggml_cuda_pool_alloc<float> r_scale(pool, (size_t) nrows);
+            ggml_cuda_pool_alloc<int>   r_valid(pool, (size_t) nrows);
+            ggml_cuda_pool_alloc<float> p_z(pool, (size_t) nrows * MORSE_CHUNKS * 4);
+            ggml_cuda_pool_alloc<float> p_v(pool, (size_t) nrows * MORSE_CHUNKS * 4);
+            ggml_cuda_pool_alloc<int>   p_c(pool, (size_t) nrows * MORSE_CHUNKS * 4);
+            ggml_cuda_pool_alloc<float> c_m(pool, cvsa_cfg.enabled ? (size_t) nrows * MORSE_CHUNKS : 1);
+            ggml_cuda_pool_alloc<float> c_s(pool, cvsa_cfg.enabled ? (size_t) nrows * MORSE_CHUNKS : 1);
+
+            top_k_radix_cuda(pool, src0_d, glb_raw.get(), (int) ncols, nrows, (int) k, stream);
+
+            if (k <= 1024) {
+                top_k_morse_mad_stats_kernel<MORSE_BLOCK, 1024><<<(unsigned) nrows, MORSE_BLOCK, 0, stream>>>(
+                        src0_d, glb_raw.get(), glb_srt.get(), r_med.get(), r_scale.get(), r_valid.get(),
+                        (int) ncols, (int) k);
+            } else {
+                top_k_morse_mad_stats_kernel<MORSE_BLOCK, 2048><<<(unsigned) nrows, MORSE_BLOCK, 0, stream>>>(
+                        src0_d, glb_raw.get(), glb_srt.get(), r_med.get(), r_scale.get(), r_valid.get(),
+                        (int) ncols, (int) k);
+            }
+
+            const dim3 grid_scan(MORSE_CHUNKS, (unsigned) nrows);
+            top_k_morse_peak_scan_kernel<MORSE_BLOCK><<<grid_scan, MORSE_BLOCK, 0, stream>>>(
+                    src0_d, glb_srt.get(), r_med.get(), r_scale.get(), r_valid.get(),
+                    p_z.get(), p_v.get(), p_c.get(), c_m.get(), c_s.get(),
+                    (int) ncols, (int) k, k_global, mcfg.win_blocks, MORSE_CHUNKS,
+                    cvsa_cfg.enabled ? 1 : 0, 1.0f / cvsa_cfg.temp);
+
+            top_k_morse_window_fill_kernel<MORSE_BLOCK><<<(unsigned) nrows, MORSE_BLOCK, 0, stream>>>(
+                    src0_d, glb_srt.get(), p_z.get(), p_v.get(), p_c.get(), c_m.get(), c_s.get(),
+                    dst_d, cvsa_stats, (int) ncols, (int) k, k_global, mcfg.n_peaks, mcfg.win_blocks, MORSE_CHUNKS,
+                    cvsa_cfg.enabled ? 1 : 0, 1.0f / cvsa_cfg.temp, cvsa_cfg.warn_thresh);
+            return;
+        }
+    }
+
+    auto maybe_record_cvsa = [&]() {
+        if (cvsa_cfg.enabled && cvsa_stats != nullptr && k >= 256) {
+            top_k_cvsa_standalone_kernel<256><<<(unsigned) nrows, 256, 0, stream>>>(
+                    src0_d, dst_d, cvsa_stats, (int) ncols, (int) k,
+                    1.0f / cvsa_cfg.temp, cvsa_cfg.warn_thresh);
+        }
+    };
+
     // Patch 0036v2/v3b + Patch 0039 + Patch 0046:
     // Global-Hit Window Expansion (GGML_CUDA_TOP_K_EXPAND), Temporal Stratification (GGML_CUDA_TOP_K_STRATIFIED),
     // OR Composed EXPAND + STRATIFIED (expands global hits into contiguous sentence windows AND guarantees
@@ -2142,6 +2993,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
             top_k_stratified_window_fill<<<(unsigned) nrows, STRAT_BLOCK, 0, stream>>>(
                     glb_exp_d, pval_d, pcol_d, dst_d, (int) ncols, (int) k, k_global, scfg.n_strata, CHUNKS_PER_STRATUM, scfg.win_blocks);
+            maybe_record_cvsa();
             return;
         }
 
@@ -2150,6 +3002,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
             int * glb_d = glb_alloc.get();
             top_k_radix_cuda(pool, src0_d, glb_d, (int) ncols, nrows, (int) k, stream);
             launch_expand(glb_d, dst_d, (int) k);
+            maybe_record_cvsa();
             return;
         }
 
@@ -2174,6 +3027,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
             top_k_stratified_window_fill<<<(unsigned) nrows, STRAT_BLOCK, 0, stream>>>(
                     glb_d, pval_d, pcol_d, dst_d, (int) ncols, (int) k, k_global, scfg.n_strata, CHUNKS_PER_STRATUM, scfg.win_blocks);
+            maybe_record_cvsa();
             return;
         }
     }
@@ -2204,6 +3058,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD && nrows <= ggml_cuda_info().devices[device].nsm &&
         k >= 1 && k <= ncols) {
         top_k_smem_radix_kernel<<<(unsigned) nrows, 256, 0, stream>>>(src0_d, dst_d, (int) ncols, (int) k);
+        maybe_record_cvsa();
         return;
     }
     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
@@ -2215,12 +3070,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const int ncols_pad = next_power_of_2(ncols);
         if (ncols_pad * sizeof(int) <= ggml_cuda_info().devices[device].smpb) {
             top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, false, stream);
+            maybe_record_cvsa();
             return;
         }
     }
 
     if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
         top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
+        maybe_record_cvsa();
         return;
     }
 
@@ -2238,4 +3095,5 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #else                             // GGML_CUDA_USE_CUB
     top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
 #endif                            // CUB_TOP_K_AVAILABLE
+    maybe_record_cvsa();
 }

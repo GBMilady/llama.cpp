@@ -436,6 +436,13 @@ bool ggml_metal_device_li_fuse_acquire(
         uint32_t max_cand,
         struct ggml_metal_li_fuse_buffers * out);
 
+// Patch 0062: Lazy shared 64-byte CVSA proxy coverage telemetry buffer (zero overhead when unset)
+bool ggml_metal_device_cvsa_acquire(
+        ggml_metal_device_t dev,
+        float warn_thresh,
+        float temp,
+        struct ggml_metal_buffer_id * out);
+
 //
 // device buffers
 //

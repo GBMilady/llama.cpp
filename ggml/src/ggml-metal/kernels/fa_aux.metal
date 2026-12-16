@@ -514,6 +514,7 @@ kernel void kernel_lightning_indexer(
         device const char * pw = w + i_batch*args.nbw1 + i_stream*args.nbw3;
 
         float score = 0.0f;
+        float mx    = 0.0f;
 
         FOR_UNROLL (short i_head = 0; i_head < NH; i_head += NHPTG) {
             // stage the Q tile [DK, NHPTG] and the (prescaled) head weights, heads past NH are zero
@@ -531,7 +532,12 @@ kernel void kernel_lightning_indexer(
             }
 
             if (tiitg < NHPTG) {
-                sw[tiitg] = i_head + tiitg < NH ? ((device const float *) pw)[i_head + tiitg] : 0.0f;
+                const int gh = i_head + (int) tiitg;
+                float wh = gh < NH ? ((device const float *) pw)[gh] : 0.0f;
+                if (args.head_bonus_use_vec && gh < 4) {
+                    wh *= (1.0f + args.head_bonus_vec[gh]);
+                }
+                sw[tiitg] = wh;
             }
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -553,7 +559,9 @@ kernel void kernel_lightning_indexer(
             // one lane per key: ReLU, apply the head weight and accumulate over the head tile
             if (tiisg < NKPSG) {
                 FOR_UNROLL (short ih = 0; ih < NHPTG; ++ih) {
-                    score += max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
+                    const float vh = max(pqk[ih*NKPSG + tiisg], 0.0f)*sw[ih];
+                    score += vh;
+                    mx = max(mx, vh);
                 }
             }
 
@@ -561,6 +569,9 @@ kernel void kernel_lightning_indexer(
         }
 
         if (tiisg < NKPSG) {
+            if (args.head_bonus_scalar != 0.0f) {
+                score += args.head_bonus_scalar * mx;
+            }
             const int ik = i_kv + tiisg;
             if (ik < args.n_kv) {
                 device const char  * pm_c = m + i_batch*args.nbm1 + (i_stream % args.mask_ne3)*args.nbm3;
@@ -632,7 +643,11 @@ kernel void kernel_lightning_indexer_vec(
         device const char * pw = w + (int64_t) i_stream * args.nbw3;
         FOR_UNROLL (short h = 0; h < NH; ++h) {
             qv[h] = ((device const float4 *) (pq + (int64_t) h * args.nbq1))[tiisg];
-            wv[h] = ((device const float  *) pw)[h];
+            float wh = ((device const float  *) pw)[h];
+            if (args.head_bonus_use_vec && h < 4) {
+                wh *= (1.0f + args.head_bonus_vec[h]);
+            }
+            wv[h] = wh;
         }
 
         device const char  * pm_c = m   + (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
@@ -651,9 +666,15 @@ kernel void kernel_lightning_indexer_vec(
             deq_k(kr + tiisg / nl_k, tiisg % nl_k, kv);
 
             float score = 0.0f;
+            float mx = 0.0f;
             FOR_UNROLL (short h = 0; h < NH; ++h) {
                 const float d = simd_sum(dot(qv[h], kv));
-                score += max(d, 0.0f) * wv[h];
+                const float vh = max(d, 0.0f) * wv[h];
+                score += vh;
+                mx = max(mx, vh);
+            }
+            if (args.head_bonus_scalar != 0.0f) {
+                score += args.head_bonus_scalar * mx;
             }
             if (tiisg == 0) {
                 pd[ik] = args.mask_compact
@@ -686,10 +707,20 @@ kernel void kernel_lightning_indexer_vec(
             for (short ib = 0; ib < NB; ++ib) {
                 device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + (int64_t) i_stream * args.nbw3);
                 float score = 0.0f;
+                float mx = 0.0f;
                 FOR_UNROLL (short h = 0; h < NH; ++h) {
                     const float4 qh = float4(sq[(ib * NH + h) * 32 + tiisg]);
                     const float d = simd_sum(dot(qh, kv));
-                    score += max(d, 0.0f) * pw[h];
+                    float wh = pw[h];
+                    if (args.head_bonus_use_vec && h < 4) {
+                        wh *= (1.0f + args.head_bonus_vec[h]);
+                    }
+                    const float vh = max(d, 0.0f) * wh;
+                    score += vh;
+                    mx = max(mx, vh);
+                }
+                if (args.head_bonus_scalar != 0.0f) {
+                    score += args.head_bonus_scalar * mx;
                 }
                 if (tiisg == 0) {
                     device const char  * pm_c = m + (int64_t) ib * args.nbm1 + (int64_t) (i_stream % args.mask_ne3) * args.nbm3;
@@ -810,8 +841,8 @@ kernel void kernel_lightning_indexer_mma_q8_0(
         const int ib = min(ib_real[rt], args.n_batch - 1);
 
         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
-        w0[rt] = pw[h0];
-        w1[rt] = pw[h1];
+        w0[rt] = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
+        w1[rt] = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
 
         if (args.mask_compact) {
             device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
@@ -890,8 +921,15 @@ kernel void kernel_lightning_indexer_mma_q8_0(
 
         // Reduce 4 heads per token in ONE shuffle (flips bit 0: pairs h={0,1} with h={2,3})
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
-            float score = max(acc[rt][0], 0.0f) * w0[rt] + max(acc[rt][1], 0.0f) * w1[rt];
+            const float v0 = max(acc[rt][0], 0.0f) * w0[rt];
+            const float v1 = max(acc[rt][1], 0.0f) * w1[rt];
+            float score = v0 + v1;
             score += simd_shuffle_xor(score, 1);
+            if (args.head_bonus_scalar != 0.0f) {
+                float mx = max(0.0f, max(v0, v1));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                score += args.head_bonus_scalar * mx;
+            }
 
             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_real[rt] < args.n_batch) {
                 device float * pd = (device float *) (dst + (int64_t) ib_real[rt] * args.nb1 + d_stream_off);
@@ -1091,8 +1129,17 @@ kernel void kernel_lightning_indexer_mma_prefill_q8_0(
             const int ib_cl = min(ib_r, args.n_batch - 1);
             device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
 
-            float score = max(acc[rt][0], 0.0f) * pw[h0] + max(acc[rt][1], 0.0f) * pw[h1];
+            const float wh0 = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
+            const float wh1 = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
+            const float v0  = max(acc[rt][0], 0.0f) * wh0;
+            const float v1  = max(acc[rt][1], 0.0f) * wh1;
+            float score = v0 + v1;
             score += simd_shuffle_xor(score, 1);
+            if (args.head_bonus_scalar != 0.0f) {
+                float mx = max(0.0f, max(v0, v1));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                score += args.head_bonus_scalar * mx;
+            }
 
             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
@@ -1170,10 +1217,10 @@ kernel void kernel_lightning_indexer_mma_q4_0(
     if (tiitg < 2 * RT) {
         const int ib = min(i_batch_0 + (int) tiitg, args.n_batch - 1);
         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1 + w_stream_off);
-        sw[tiitg][0] = pw[0];
-        sw[tiitg][1] = pw[1];
-        sw[tiitg][2] = pw[2];
-        sw[tiitg][3] = pw[3];
+        sw[tiitg][0] = args.head_bonus_use_vec ? (pw[0] * (1.0f + args.head_bonus_vec[0])) : pw[0];
+        sw[tiitg][1] = args.head_bonus_use_vec ? (pw[1] * (1.0f + args.head_bonus_vec[1])) : pw[1];
+        sw[tiitg][2] = args.head_bonus_use_vec ? (pw[2] * (1.0f + args.head_bonus_vec[2])) : pw[2];
+        sw[tiitg][3] = args.head_bonus_use_vec ? (pw[3] * (1.0f + args.head_bonus_vec[3])) : pw[3];
         if (args.mask_compact) {
             device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1 + m_stream_off);
             smb[tiitg] = int2(mb[0], mb[1]);
@@ -1258,8 +1305,15 @@ kernel void kernel_lightning_indexer_mma_q4_0(
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
             const short loc_t = 2 * rt + tok_in_tile;
             const int   ib_r  = i_batch_0 + (int) loc_t;
-            float score = max(acc[rt][0], 0.0f) * sw[loc_t][h0] + max(acc[rt][1], 0.0f) * sw[loc_t][h1];
+            const float v0 = max(acc[rt][0], 0.0f) * sw[loc_t][h0];
+            const float v1 = max(acc[rt][1], 0.0f) * sw[loc_t][h1];
+            float score = v0 + v1;
             score += simd_shuffle_xor(score, 1);
+            if (args.head_bonus_scalar != 0.0f) {
+                float mx = max(0.0f, max(v0, v1));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                score += args.head_bonus_scalar * mx;
+            }
 
             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
@@ -1456,8 +1510,17 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
             const int ib_cl = min(ib_r, args.n_batch - 1);
             device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
 
-            float score = max(acc[rt][0], 0.0f) * pw[h0] + max(acc[rt][1], 0.0f) * pw[h1];
+            const float wh0 = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
+            const float wh1 = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
+            const float v0  = max(acc[rt][0], 0.0f) * wh0;
+            const float v1  = max(acc[rt][1], 0.0f) * wh1;
+            float score = v0 + v1;
             score += simd_shuffle_xor(score, 1);
+            if (args.head_bonus_scalar != 0.0f) {
+                float mx = max(0.0f, max(v0, v1));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                score += args.head_bonus_scalar * mx;
+            }
 
             if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
@@ -1547,10 +1610,10 @@ kernel void kernel_li_seed_sample_mma(
     if (tiitg < 8) {
         const int ib = min((int) tiitg, args.n_batch - 1);
         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
-        sw[tiitg][0] = pw[0];
-        sw[tiitg][1] = pw[1];
-        sw[tiitg][2] = pw[2];
-        sw[tiitg][3] = pw[3];
+        sw[tiitg][0] = args.head_bonus_use_vec ? (pw[0] * (1.0f + args.head_bonus_vec[0])) : pw[0];
+        sw[tiitg][1] = args.head_bonus_use_vec ? (pw[1] * (1.0f + args.head_bonus_vec[1])) : pw[1];
+        sw[tiitg][2] = args.head_bonus_use_vec ? (pw[2] * (1.0f + args.head_bonus_vec[2])) : pw[2];
+        sw[tiitg][3] = args.head_bonus_use_vec ? (pw[3] * (1.0f + args.head_bonus_vec[3])) : pw[3];
         device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
         smb[tiitg] = int2(mb[0], mb[1]);
     }
@@ -1659,8 +1722,15 @@ kernel void kernel_li_seed_sample_mma(
 
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
             const int ib_r = 2 * rt + tok_in_tile;
-            float score = max(acc[rt][0], 0.0f) * sw[ib_r][h0] + max(acc[rt][1], 0.0f) * sw[ib_r][h1];
+            const float v0 = max(acc[rt][0], 0.0f) * sw[ib_r][h0];
+            const float v1 = max(acc[rt][1], 0.0f) * sw[ib_r][h1];
+            float score = v0 + v1;
             score += simd_shuffle_xor(score, 1);
+            if (args.head_bonus_scalar != 0.0f) {
+                float mx = max(0.0f, max(v0, v1));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                score += args.head_bonus_scalar * mx;
+            }
 
             if ((tiisg & 1) == 0 && j_real < args.m_seed && ib_r < args.n_batch) {
                 const int2 bnd = smb[ib_r];
@@ -1781,10 +1851,10 @@ kernel void kernel_lightning_indexer_mma_pruned(
     if (tiitg < 8) {
         const int ib = min((int) tiitg, args.n_batch - 1);
         device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
-        sw[tiitg][0] = pw[0];
-        sw[tiitg][1] = pw[1];
-        sw[tiitg][2] = pw[2];
-        sw[tiitg][3] = pw[3];
+        sw[tiitg][0] = args.head_bonus_use_vec ? (pw[0] * (1.0f + args.head_bonus_vec[0])) : pw[0];
+        sw[tiitg][1] = args.head_bonus_use_vec ? (pw[1] * (1.0f + args.head_bonus_vec[1])) : pw[1];
+        sw[tiitg][2] = args.head_bonus_use_vec ? (pw[2] * (1.0f + args.head_bonus_vec[2])) : pw[2];
+        sw[tiitg][3] = args.head_bonus_use_vec ? (pw[3] * (1.0f + args.head_bonus_vec[3])) : pw[3];
         device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
         smb[tiitg] = int2(mb[0], mb[1]);
         sth[tiitg] = g_thresh[ib];
@@ -1865,8 +1935,15 @@ kernel void kernel_lightning_indexer_mma_pruned(
 
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
             const int ib_r = 2 * rt + tok_in_tile;
-            float score = max(acc[rt][0], 0.0f) * sw[ib_r][h0] + max(acc[rt][1], 0.0f) * sw[ib_r][h1];
+            const float v0 = max(acc[rt][0], 0.0f) * sw[ib_r][h0];
+            const float v1 = max(acc[rt][1], 0.0f) * sw[ib_r][h1];
+            float score = v0 + v1;
             score += simd_shuffle_xor(score, 1);
+            if (args.head_bonus_scalar != 0.0f) {
+                float mx = max(0.0f, max(v0, v1));
+                mx = max(mx, simd_shuffle_xor(mx, 1));
+                score += args.head_bonus_scalar * mx;
+            }
 
             const bool valid_lane = ((tiisg & 1) == 0) && (ik_real < args.n_kv) && (ib_r < args.n_batch);
             const int2 bnd        = smb[ib_r];

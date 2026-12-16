@@ -9,8 +9,14 @@
 #include "vec.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -8913,6 +8919,156 @@ struct cmp_top_k {
     }
 };
 
+// Patch 0062: Opt-in DarkSnail Disjoint 3-Point Discrete Morse + Strided Robust MAD Peak Shielding
+// & Free CVSA-Style Proxy Coverage Telemetry (100% zero overhead & bit-identical when env vars unset).
+struct ggml_cpu_top_k_morse_cfg {
+    int  n_shield     = 0;
+    int  win_blocks   = 1;
+    int  n_peaks      = 0;
+    int  eff_shield   = 0;
+    int  min_cols     = 1025; // default CPU test guard: ncols > 1024
+    bool has_min_override = false;
+};
+
+static ggml_cpu_top_k_morse_cfg ggml_cpu_get_top_k_morse_cfg() {
+    static const ggml_cpu_top_k_morse_cfg cfg = []() {
+        ggml_cpu_top_k_morse_cfg c;
+        const char * env = std::getenv("GGML_TOP_K_MORSE_SHIELD");
+        if (env && env[0] != '\0') {
+            int m = 0, w = 1;
+            if (std::strchr(env, ':') != nullptr) {
+                if (std::sscanf(env, "%d:%d", &m, &w) != 2) {
+                    m = 0;
+                    w = 1;
+                }
+            } else {
+                m = std::atoi(env);
+                w = 1;
+            }
+            if (m > 0 && m <= 512 && w >= 1 && w <= 16 && (m / w) >= 1) {
+                c.n_shield   = m;
+                c.win_blocks = w;
+                c.n_peaks    = m / w;
+                c.eff_shield = c.n_peaks * w;
+            }
+        }
+        const char * env_min = std::getenv("GGML_TOP_K_MORSE_MIN_COLS");
+        if (env_min && env_min[0] != '\0') {
+            const int mc = std::atoi(env_min);
+            if (mc > 0) {
+                c.min_cols         = mc;
+                c.has_min_override = true;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+struct ggml_cpu_top_k_cvsa_cfg {
+    bool  enabled         = false;
+    float temp            = 1.0f;
+    float warn_thresh     = 0.85f;
+    int   report_interval = 1024;
+};
+
+static ggml_cpu_top_k_cvsa_cfg ggml_cpu_get_top_k_cvsa_cfg() {
+    static const ggml_cpu_top_k_cvsa_cfg cfg = []() {
+        ggml_cpu_top_k_cvsa_cfg c;
+        const char * env = std::getenv("GGML_TOP_K_CVSA_STATS");
+        if (env && env[0] != '\0' && std::atoi(env) != 0) {
+            c.enabled = true;
+        }
+        const char * env_t = std::getenv("GGML_TOP_K_CVSA_TEMP");
+        if (env_t && env_t[0] != '\0') {
+            const float t = (float) std::atof(env_t);
+            if (std::isfinite(t) && t >= 1e-6f) {
+                c.temp = t;
+            }
+        }
+        const char * env_w = std::getenv("GGML_TOP_K_CVSA_WARN");
+        if (env_w && env_w[0] != '\0') {
+            const float w = (float) std::atof(env_w);
+            if (std::isfinite(w) && w >= 0.0f && w <= 1.0f) {
+                c.warn_thresh = w;
+            }
+        }
+        const char * env_i = std::getenv("GGML_TOP_K_CVSA_INTERVAL");
+        if (env_i && env_i[0] != '\0') {
+            c.report_interval = std::atoi(env_i);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+struct ggml_cpu_cvsa_telemetry {
+    std::mutex mtx;
+    uint64_t   rows     = 0;
+    uint64_t   low_rows = 0;
+    double     sum_cov  = 0.0;
+    double     min_cov  = 1.0;
+    double     max_cov  = 0.0;
+    float      warn_th  = 0.85f;
+    float      temp     = 1.0f;
+
+    static ggml_cpu_cvsa_telemetry & instance() {
+        static ggml_cpu_cvsa_telemetry inst;
+        return inst;
+    }
+
+    static void print_summary_atexit() {
+        auto & t = instance();
+        std::lock_guard<std::mutex> lk(t.mtx);
+        if (t.rows > 0) {
+            const double mean_cov = t.sum_cov / (double) t.rows;
+            std::fprintf(stderr,
+                "[cvsa-cpu] summary: rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu (%.2f%%) temp=%.4g\n",
+                (unsigned long long) t.rows, mean_cov, t.min_cov, t.max_cov,
+                t.warn_th, (unsigned long long) t.low_rows,
+                100.0 * (double) t.low_rows / (double) t.rows, t.temp);
+        }
+    }
+
+    void record(double cov, const ggml_cpu_top_k_cvsa_cfg & cfg) {
+        static bool registered = []() {
+            std::atexit(print_summary_atexit);
+            return true;
+        }();
+        (void) registered;
+
+        std::lock_guard<std::mutex> lk(mtx);
+        warn_th = cfg.warn_thresh;
+        temp    = cfg.temp;
+        rows++;
+        sum_cov += cov;
+        if (cov < min_cov) min_cov = cov;
+        if (cov > max_cov) max_cov = cov;
+        if (cov < (double) cfg.warn_thresh) low_rows++;
+
+        if (cfg.report_interval > 0 && (rows % (uint64_t) cfg.report_interval) == 0) {
+            const double mean_cov = sum_cov / (double) rows;
+            std::fprintf(stderr,
+                "[cvsa-cpu] rows=%llu mean_cov=%.6f min_cov=%.6f max_cov=%.6f low(<%.2f)=%llu\n",
+                (unsigned long long) rows, mean_cov, min_cov, max_cov,
+                cfg.warn_thresh, (unsigned long long) low_rows);
+        }
+    }
+};
+
+struct ggml_morse_peak_cand {
+    float   z;
+    float   v;
+    int32_t col;
+    int32_t ws;
+};
+
+static bool ggml_morse_cand_better(const ggml_morse_peak_cand & a, const ggml_morse_peak_cand & b) {
+    if (a.z != b.z) return a.z > b.z;
+    if (a.v != b.v) return a.v > b.v;
+    return a.col < b.col;
+}
+
 static void ggml_compute_forward_top_k_f32(
     const ggml_compute_params * params,
     ggml_tensor * dst) {
@@ -8930,24 +9086,245 @@ static void ggml_compute_forward_top_k_f32(
 
     const int top_k = ne0;
 
+    const ggml_cpu_top_k_morse_cfg mcfg = ggml_cpu_get_top_k_morse_cfg();
+    const ggml_cpu_top_k_cvsa_cfg  ccfg = ggml_cpu_get_top_k_cvsa_cfg();
+
+    const bool do_morse = (mcfg.eff_shield > 0) && (top_k > mcfg.eff_shield) && (top_k <= 2048) && (ne00 >= 4) &&
+        (mcfg.has_min_override ? (ne00 >= mcfg.min_cols && top_k >= 4) : (ne00 > 1024 && top_k >= 256));
+    // Match CUDA/Metal k >= 256 standalone gate so MoE router top-8 ops don't pollute QSA CVSA telemetry
+    const bool do_cvsa = ccfg.enabled && (do_morse || top_k >= 256);
+
     int32_t * tmp = (int32_t *) params->wdata + (ne00 + CACHE_LINE_SIZE_F32) * ith;
 
     for (int64_t i = ith; i < nr; i += nth) {
         const float * src_data = (float *)((char *) src0->data + i*nb01);
 
-        for (int64_t j = 0; j < ne00; j++) {
-            tmp[j] = j;
+        double m_all   = -INFINITY;
+        double sum_all = 0.0;
+        const double inv_temp = do_cvsa ? (1.0 / (double) ccfg.temp) : 1.0;
+
+        if (do_cvsa) {
+            // Single-pass online LSE accumulation during index initialization (zero extra memory pass)
+            for (int64_t j = 0; j < ne00; j++) {
+                tmp[j] = (int32_t) j;
+                const float v = src_data[j];
+                if (std::isfinite(v) && v > -1e30f) {
+                    const double sv = (double) v * inv_temp;
+                    if (sum_all == 0.0) {
+                        m_all   = sv;
+                        sum_all = 1.0;
+                    } else if (sv > m_all) {
+                        sum_all = sum_all * std::exp(m_all - sv) + 1.0;
+                        m_all   = sv;
+                    } else {
+                        sum_all += std::exp(sv - m_all);
+                    }
+                }
+            }
+        } else {
+            for (int64_t j = 0; j < ne00; j++) {
+                tmp[j] = j;
+            }
         }
 
         std::partial_sort(tmp, tmp + top_k, tmp + ne00, cmp_top_k{src_data});
 
         int32_t * dst_data = (int32_t *)((char *) dst->data + i*nb1);
 
-        std::copy(tmp, tmp + top_k, dst_data);
+        if (!do_morse) {
+            std::copy(tmp, tmp + top_k, dst_data);
 
-        // emphasize that the order is not important
-        if (top_k > 1) {
-            std::swap(dst_data[0], dst_data[1]);
+            // emphasize that the order is not important
+            if (top_k > 1) {
+                std::swap(dst_data[0], dst_data[1]);
+            }
+        } else {
+            const int k_global = top_k - mcfg.eff_shield;
+            const int W        = mcfg.win_blocks;
+            const int lead     = (W >= 2) ? ((W - 1) / 2) : 0;
+
+            // Step 1: 256-sample strided robust median & MAD (DarkSnail SparseRouteArena convention)
+            constexpr int N_SAMP = 256;
+            float samp[N_SAMP];
+            int n_samp = 0;
+            for (int s = 0; s < N_SAMP; ++s) {
+                const int64_t idx = (ne00 >= N_SAMP)
+                    ? ((int64_t) s * ne00) / N_SAMP
+                    : (s % ne00);
+                const float v = src_data[idx];
+                if (std::isfinite(v) && v > -1e30f) {
+                    samp[n_samp++] = v;
+                }
+            }
+
+            if (n_samp == 0) {
+                std::copy(tmp, tmp + top_k, dst_data);
+            } else {
+                std::sort(samp, samp + n_samp);
+                const float med = samp[n_samp / 2];
+
+                float dev[N_SAMP];
+                double sum_dev = 0.0;
+                for (int s = 0; s < n_samp; ++s) {
+                    const float d = std::fabs(samp[s] - med);
+                    dev[s] = d;
+                    sum_dev += (double) d;
+                }
+                std::sort(dev, dev + n_samp);
+                const float mad      = dev[n_samp / 2];
+                const float mean_dev = (float) (sum_dev / (double) n_samp);
+                const float scale    = (mad > 1e-6f) ? (1.4826f * mad) : std::max(mean_dev, 1e-6f);
+
+                // Step 2: Sort kept global winners G = tmp[0..k_global-1] by index for O(log k) disjointness check
+                std::vector<int32_t> g_sorted(tmp, tmp + k_global);
+                std::sort(g_sorted.begin(), g_sorted.end());
+
+                // Step 3: Local-detrended 3-point Discrete Morse strict peak scan
+                const int detrend_r = std::min((int) std::max<int64_t>(1, ne00 / 4), std::max(4, W));
+                const int cand_cap  = std::min(512, std::max(64, mcfg.n_peaks * 8));
+                std::vector<ggml_morse_peak_cand> cands;
+                cands.reserve((size_t) cand_cap + 1);
+
+                auto heap_cmp = [](const ggml_morse_peak_cand & a, const ggml_morse_peak_cand & b) {
+                    // max-heap comparator puts the WORST candidate on top for O(log C) eviction
+                    return ggml_morse_cand_better(a, b);
+                };
+
+                for (int64_t col = 1; col + 1 < ne00; ++col) {
+                    const float v  = src_data[col];
+                    const float vl = src_data[col - 1];
+                    const float vr = src_data[col + 1];
+                    if (!(std::isfinite(v) && v > -1e30f &&
+                          std::isfinite(vl) && vl > -1e30f &&
+                          std::isfinite(vr) && vr > -1e30f)) {
+                        continue;
+                    }
+                    if (!(v > vl && v > vr && v > med)) {
+                        continue;
+                    }
+                    float sL = vl;
+                    if (col >= detrend_r) {
+                        const float cl = src_data[col - detrend_r];
+                        if (std::isfinite(cl) && cl > -1e30f) {
+                            sL = cl;
+                        }
+                    }
+                    float sR = vr;
+                    if (col + detrend_r < ne00) {
+                        const float cr = src_data[col + detrend_r];
+                        if (std::isfinite(cr) && cr > -1e30f) {
+                            sR = cr;
+                        }
+                    }
+                    const float prom = v - std::max(sL, sR);
+                    if (prom <= 0.0f) {
+                        continue;
+                    }
+                    const float z = prom / scale;
+
+                    int ws = (int) col - lead;
+                    if (ws < 0) ws = 0;
+                    if (ws + W > ne00) ws = (int) std::max<int64_t>(0, ne00 - W);
+
+                    // Strict LARK disjointness against kept global winners G
+                    auto it = std::lower_bound(g_sorted.begin(), g_sorted.end(), (int32_t) ws);
+                    if (it != g_sorted.end() && *it < ws + W) {
+                        continue;
+                    }
+
+                    ggml_morse_peak_cand cand{z, v, (int32_t) col, (int32_t) ws};
+                    if ((int) cands.size() < cand_cap) {
+                        cands.push_back(cand);
+                        if ((int) cands.size() == cand_cap) {
+                            std::make_heap(cands.begin(), cands.end(), heap_cmp);
+                        }
+                    } else if (ggml_morse_cand_better(cand, cands.front())) {
+                        std::pop_heap(cands.begin(), cands.end(), heap_cmp);
+                        cands.back() = cand;
+                        std::push_heap(cands.begin(), cands.end(), heap_cmp);
+                    }
+                }
+
+                std::sort(cands.begin(), cands.end(), ggml_morse_cand_better);
+
+                // Step 4: Greedily select up to n_peaks mutually disjoint windows
+                std::vector<int32_t> acc_ws;
+                acc_ws.reserve((size_t) mcfg.n_peaks);
+                for (const auto & cand : cands) {
+                    if ((int) acc_ws.size() >= mcfg.n_peaks) {
+                        break;
+                    }
+                    bool overlap = false;
+                    for (int32_t prev_ws : acc_ws) {
+                        if (cand.ws < prev_ws + W && prev_ws < cand.ws + W) {
+                            overlap = true;
+                            break;
+                        }
+                    }
+                    if (!overlap) {
+                        acc_ws.push_back(cand.ws);
+                    }
+                }
+
+                // Step 5: Emit G (k_global slots) + disjoint shield windows + pigeonhole fallback from F \ S
+                std::copy(tmp, tmp + k_global, dst_data);
+                int out_pos = k_global;
+                for (int32_t ws : acc_ws) {
+                    for (int j = 0; j < W; ++j) {
+                        dst_data[out_pos++] = ws + j;
+                    }
+                }
+                if (out_pos < top_k) {
+                    for (int j = k_global; j < top_k && out_pos < top_k; ++j) {
+                        const int32_t f_idx = tmp[j];
+                        bool in_shield = false;
+                        for (int32_t ws : acc_ws) {
+                            if (f_idx >= ws && f_idx < ws + W) {
+                                in_shield = true;
+                                break;
+                            }
+                        }
+                        if (!in_shield) {
+                            dst_data[out_pos++] = f_idx;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (do_cvsa) {
+            double cov = 1.0;
+            if (sum_all > 0.0) {
+                double m_sel   = -INFINITY;
+                double sum_sel = 0.0;
+                for (int r = 0; r < top_k; ++r) {
+                    const int32_t idx = dst_data[r];
+                    if (idx >= 0 && idx < ne00) {
+                        const float v = src_data[idx];
+                        if (std::isfinite(v) && v > -1e30f) {
+                            const double sv = (double) v * inv_temp;
+                            if (sum_sel == 0.0) {
+                                m_sel   = sv;
+                                sum_sel = 1.0;
+                            } else if (sv > m_sel) {
+                                sum_sel = sum_sel * std::exp(m_sel - sv) + 1.0;
+                                m_sel   = sv;
+                            } else {
+                                sum_sel += std::exp(sv - m_sel);
+                            }
+                        }
+                    }
+                }
+                if (sum_sel == 0.0) {
+                    cov = 0.0;
+                } else {
+                    const double lse_all = m_all + std::log(sum_all);
+                    const double lse_sel = m_sel + std::log(sum_sel);
+                    const double diff    = std::min(0.0, lse_sel - lse_all);
+                    cov = std::min(1.0, std::max(0.0, std::exp(diff)));
+                }
+            }
+            ggml_cpu_cvsa_telemetry::instance().record(cov, ccfg);
         }
     }
 }
@@ -12961,6 +13338,48 @@ void ggml_compute_forward_fwht(const ggml_compute_params * params, ggml_tensor *
 
 // ggml_compute_forward_lightning_indexer
 
+// Patch 0062: Per-Head LI_HEAD_BONUS Vector (backward-compatible with Patch 0036 single-float alpha).
+// Env var: GGML_LI_HEAD_BONUS (fallback GGML_CUDA_LI_HEAD_BONUS):
+//   - Single float "alpha"      -> score = sum_h v_h + alpha * max_h v_h (legacy Patch 0036)
+//   - 4 floats "b0,b1,b2,b3"    -> score = sum_h (1 + b_h) * w_h * ReLU(q_h . k)
+struct ggml_cpu_li_head_bonus_cfg {
+    float scalar    = 0.0f;
+    float vec[4]    = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool  use_vec   = false;
+    bool  active    = false;
+};
+
+static ggml_cpu_li_head_bonus_cfg ggml_cpu_get_li_head_bonus_cfg() {
+    static const ggml_cpu_li_head_bonus_cfg cfg = []() {
+        ggml_cpu_li_head_bonus_cfg c;
+        const char * env = std::getenv("GGML_LI_HEAD_BONUS");
+        if (!env || env[0] == '\0') {
+            env = std::getenv("GGML_CUDA_LI_HEAD_BONUS");
+        }
+        if (!env || env[0] == '\0') {
+            env = std::getenv("GGML_METAL_LI_HEAD_BONUS");
+        }
+        if (env && env[0] != '\0') {
+            if (std::strchr(env, ',') != nullptr) {
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                if (std::sscanf(env, "%f,%f,%f,%f", &b0, &b1, &b2, &b3) == 4) {
+                    c.vec[0]  = b0;
+                    c.vec[1]  = b1;
+                    c.vec[2]  = b2;
+                    c.vec[3]  = b3;
+                    c.use_vec = true;
+                    c.active  = (b0 != 0.0f || b1 != 0.0f || b2 != 0.0f || b3 != 0.0f);
+                }
+            } else {
+                c.scalar = (float) std::atof(env);
+                c.active = (c.scalar != 0.0f);
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
 void ggml_compute_forward_lightning_indexer(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
@@ -13016,6 +13435,8 @@ void ggml_compute_forward_lightning_indexer(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
+    const ggml_cpu_li_head_bonus_cfg hb = ggml_cpu_get_li_head_bonus_cfg();
+
     for (int s = 0; s < n_stream; ++s) {
         for (int t = 0; t < n_tokens; ++t) {
             const float       *   w_row =       (float *) ((char *)   w->data + t*nbw1 +        s*nbw3);
@@ -13032,13 +13453,34 @@ void ggml_compute_forward_lightning_indexer(
                     k_row_f32 = (float *) k_row;
                 }
                 float score = 0.0f;
-                for (int h = 0; h < n_head; ++h) {
-                    // dot product of q and k for head h
-                    float qk = 0.0f;
-                    const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
-                    ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
-                    // ReLU and weights (prescaled)
-                    score += MAX(qk, 0.0f) * w_row[h];
+                if (!hb.active) {
+                    for (int h = 0; h < n_head; ++h) {
+                        // dot product of q and k for head h
+                        float qk = 0.0f;
+                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
+                        // ReLU and weights (prescaled)
+                        score += MAX(qk, 0.0f) * w_row[h];
+                    }
+                } else if (hb.use_vec) {
+                    for (int h = 0; h < n_head; ++h) {
+                        float qk = 0.0f;
+                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
+                        const float w_eff = (h < 4) ? (w_row[h] * (1.0f + hb.vec[h])) : w_row[h];
+                        score += MAX(qk, 0.0f) * w_eff;
+                    }
+                } else {
+                    float mx = 0.0f;
+                    for (int h = 0; h < n_head; ++h) {
+                        float qk = 0.0f;
+                        const float * q_row = (float *) ((char *) q->data + h*nbq1 + t*nbq2 + s*nbq3);
+                        ggml_vec_dot_f32(n_embd, &qk, 0, q_row, 0, k_row_f32, 0, 1);
+                        const float vh = MAX(qk, 0.0f) * w_row[h];
+                        score += vh;
+                        if (vh > mx) mx = vh;
+                    }
+                    score += hb.scalar * mx;
                 }
                 // apply mask
                 dst_row[ik] = compact_mask

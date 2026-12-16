@@ -1401,7 +1401,7 @@ typedef struct {
     uint64_t nbm3;
 } ggml_metal_kargs_lightning_indexer;
 
-// Patch 0057: Fused LIGHTNING_INDEXER + TOP_K + EXPAND (Wave 8 Metal port)
+// Patch 0057 + Patch 0063: Fused LIGHTNING_INDEXER + TOP_K + EXPAND (Wave 8 Metal port + deterministic tie-break)
 typedef struct {
     int32_t  n_kv;
     int32_t  n_batch;
@@ -1409,6 +1409,8 @@ typedef struct {
     int32_t  m_seed;
     int32_t  k_top;
     int32_t  max_cand;
+    int32_t  tie_cap;
+    int32_t  pad0;
     uint64_t nb1;       // score_dst nb[1]
     uint64_t nb_tk1;    // top_k_dst nb[1]
     uint64_t nbq1;

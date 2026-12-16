@@ -1655,6 +1655,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         // Adaptive seed size: ~3-6% of n_kv keeps Stage 1 read tiny AND survivors ~8K-16K (up to 16.78M+!)
         const int32_t m_seed   = (n_kv >= 4194304) ? 131072 : ((n_kv >= 2097152) ? 65536 : ((n_kv >= 524288) ? 32768 : 16384));
         const int32_t max_cand = 262144;
+        const int32_t tie_cap  = 32768;
 
         ggml_metal_li_fuse_buffers sb;
         if (ggml_metal_device_li_fuse_acquire(ctx->dev, 8, 131072, (uint32_t) max_cand, &sb)) {
@@ -1673,6 +1674,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 /*.m_seed   =*/ m_seed,
                 /*.k_top    =*/ k_top,
                 /*.max_cand =*/ max_cand,
+                /*.tie_cap  =*/ tie_cap,
+                /*.pad0     =*/ 0,
                 /*.nb1      =*/ op->nb[1],
                 /*.nb_tk1   =*/ top_k_op->nb[1],
                 /*.nbq1     =*/ q->nb[1],
@@ -1713,7 +1716,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, sb.seed_scores, 1);
                 ggml_metal_encoder_set_buffer  (enc, sb.g_thresh,    2);
                 ggml_metal_encoder_set_buffer  (enc, sb.cand_cnt,    3);
-                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,     4);
+                ggml_metal_encoder_set_buffer  (enc, sb.gt_cnt,      4);
+                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,     5);
                 ggml_metal_encoder_dispatch_threadgroups(enc, n_batch, 1, 1, 512, 1, 1);
             }
 
@@ -1731,10 +1735,32 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                 ggml_metal_encoder_set_buffer  (enc, bid_m,       4);
                 ggml_metal_encoder_set_buffer  (enc, sb.g_thresh, 5);
                 ggml_metal_encoder_set_buffer  (enc, sb.cand_cnt, 6);
-                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,  7);
-                ggml_metal_encoder_set_buffer  (enc, sb.cand_idx, 8);
-                ggml_metal_encoder_set_buffer  (enc, sb.cand_val, 9);
+                ggml_metal_encoder_set_buffer  (enc, sb.gt_cnt,   7);
+                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,  8);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_idx, 9);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_val, 10);
                 ggml_metal_encoder_dispatch_threadgroups(enc, (n_kv + nkptg - 1) / nkptg, 1, 1, 32, nsg, 1);
+            }
+
+            // Stage 3.5 (Patch 0063): GPU-conditional deterministic tie-rescue (<1 us no-op unless gt_cnt < k_top && tie_cnt > tie_cap)
+            ggml_metal_op_concurrency_reset(ctx);
+            {
+                char pname[128];
+                snprintf(pname, sizeof(pname), "kernel_li_tie_rescue_mma_%s", tname);
+                auto p = ggml_metal_library_get_pipeline_li_fuse(ctx->lib, pname);
+                ggml_metal_encoder_set_pipeline(enc, p);
+                ggml_metal_encoder_set_bytes   (enc, &fargs, sizeof(fargs), 0);
+                ggml_metal_encoder_set_buffer  (enc, bid_q,       1);
+                ggml_metal_encoder_set_buffer  (enc, bid_k,       2);
+                ggml_metal_encoder_set_buffer  (enc, bid_w,       3);
+                ggml_metal_encoder_set_buffer  (enc, bid_m,       4);
+                ggml_metal_encoder_set_buffer  (enc, sb.g_thresh, 5);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_cnt, 6);
+                ggml_metal_encoder_set_buffer  (enc, sb.gt_cnt,   7);
+                ggml_metal_encoder_set_buffer  (enc, sb.tie_cnt,  8);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_idx, 9);
+                ggml_metal_encoder_set_buffer  (enc, sb.cand_val, 10);
+                ggml_metal_encoder_dispatch_threadgroups(enc, n_batch, 1, 1, 32, nsg, 1);
             }
 
             // Stage 4: 1-TG/row MSB radix finalize -> writes top_k_dst AND winning score_dst[idx]!

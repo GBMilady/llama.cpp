@@ -418,11 +418,12 @@ bool ggml_metal_device_bp_q8_0_acquire(
         uint32_t K,
         struct ggml_metal_bp_q8_0_buffers * out);
 
-// Patch 0057: Fused LIGHTNING_INDEXER + TOP_K + EXPAND device scratch (lazy, private)
+// Patch 0057 + Patch 0063: Fused LIGHTNING_INDEXER + TOP_K + EXPAND device scratch (lazy, private)
 struct ggml_metal_li_fuse_buffers {
     struct ggml_metal_buffer_id seed_scores; // [max_batch * max_seed] float
     struct ggml_metal_buffer_id g_thresh;    // [max_batch] float
     struct ggml_metal_buffer_id cand_cnt;    // [max_batch] int32
+    struct ggml_metal_buffer_id gt_cnt;      // [max_batch] int32
     struct ggml_metal_buffer_id tie_cnt;     // [max_batch] int32
     struct ggml_metal_buffer_id cand_idx;    // [max_batch * max_cand] int32
     struct ggml_metal_buffer_id cand_val;    // [max_batch * max_cand] float

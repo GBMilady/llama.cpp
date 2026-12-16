@@ -1704,10 +1704,11 @@ bool ggml_metal_device_li_fuse_acquire(
     const size_t sz_seed_scores = ((size_t) max_batch * (size_t) max_seed * sizeof(float)   + align - 1) & ~(align - 1);
     const size_t sz_g_thresh    = ((size_t) max_batch * sizeof(float)                       + align - 1) & ~(align - 1);
     const size_t sz_cand_cnt    = ((size_t) max_batch * sizeof(int32_t)                     + align - 1) & ~(align - 1);
+    const size_t sz_gt_cnt      = ((size_t) max_batch * sizeof(int32_t)                     + align - 1) & ~(align - 1);
     const size_t sz_tie_cnt     = ((size_t) max_batch * sizeof(int32_t)                     + align - 1) & ~(align - 1);
     const size_t sz_cand_idx    = ((size_t) max_batch * (size_t) max_cand * sizeof(int32_t) + align - 1) & ~(align - 1);
     const size_t sz_cand_val    = ((size_t) max_batch * (size_t) max_cand * sizeof(float)   + align - 1) & ~(align - 1);
-    const size_t total          = sz_seed_scores + sz_g_thresh + sz_cand_cnt + sz_tie_cnt + sz_cand_idx + sz_cand_val;
+    const size_t total          = sz_seed_scores + sz_g_thresh + sz_cand_cnt + sz_gt_cnt + sz_tie_cnt + sz_cand_idx + sz_cand_val;
 
     struct ggml_metal_li_fuse_cache * c = dev->li_fuse_cache;
     [c->lock lock];
@@ -1733,6 +1734,7 @@ bool ggml_metal_device_li_fuse_acquire(
     out->seed_scores = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_seed_scores;
     out->g_thresh    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_g_thresh;
     out->cand_cnt    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_cand_cnt;
+    out->gt_cnt      = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_gt_cnt;
     out->tie_cnt     = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_tie_cnt;
     out->cand_idx    = (struct ggml_metal_buffer_id) { c->buf, offs }; offs += sz_cand_idx;
     out->cand_val    = (struct ggml_metal_buffer_id) { c->buf, offs };

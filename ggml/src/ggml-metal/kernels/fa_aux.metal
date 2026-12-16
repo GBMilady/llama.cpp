@@ -1677,6 +1677,7 @@ kernel void kernel_li_seed_select_thresh(
         device const float   * seed_scores,
         device       float   * g_thresh,
         device       int32_t * cand_cnt,
+        device       int32_t * gt_cnt,
         device       int32_t * tie_cnt,
         uint3  tgpig [[threadgroup_position_in_grid]],
         ushort tiitg [[thread_index_in_threadgroup]]) {
@@ -1693,6 +1694,7 @@ kernel void kernel_li_seed_select_thresh(
         s_prefix     = 0u;
         s_rem        = args.k_top;
         cand_cnt[ib] = 0;
+        gt_cnt[ib]   = 0;
         tie_cnt[ib]  = 0;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -1743,6 +1745,7 @@ kernel void kernel_lightning_indexer_mma_pruned(
         device const char       * m,
         device const float      * g_thresh,
         device       atomic_int * cand_cnt,
+        device       atomic_int * gt_cnt,
         device       atomic_int * tie_cnt,
         device       int32_t    * cand_idx,
         device       float      * cand_val,
@@ -1869,19 +1872,30 @@ kernel void kernel_lightning_indexer_mma_pruned(
             const int2 bnd        = smb[ib_r];
             const float s_masked  = (ik_real >= bnd.x && ik_real < bnd.y) ? score : -INFINITY;
 
-            bool keep = false;
+            bool is_gt = false;
+            bool keep  = false;
             if (valid_lane) {
                 const float th = sth[ib_r];
                 if (s_masked > th) {
-                    keep = true;
+                    is_gt = true;
+                    keep  = true;
                 } else if (s_masked == th) {
-                    if (atomic_fetch_add_explicit(&tie_cnt[ib_r], 1, memory_order_relaxed) < args.k_top) {
+                    if (atomic_fetch_add_explicit(&tie_cnt[ib_r], 1, memory_order_relaxed) < args.tie_cap) {
                         keep = true;
                     }
                 }
             }
 
-            // Coalesced per-token simd_ballot append (uniform across all 32 lanes!)
+            // Coalesced per-token simd_ballot strictly-greater counter + append (uniform across all 32 lanes!)
+            const uint32_t g0 = (uint32_t) (uint64_t) simd_ballot(is_gt && (tok_in_tile == 0));
+            const uint32_t g1 = (uint32_t) (uint64_t) simd_ballot(is_gt && (tok_in_tile == 1));
+            if (g0 != 0u && tiisg == (ushort) (ctz(g0) & 31u)) {
+                atomic_fetch_add_explicit(&gt_cnt[ib_r], (int) popcount(g0), memory_order_relaxed);
+            }
+            if (g1 != 0u && tiisg == (ushort) (ctz(g1) & 31u)) {
+                atomic_fetch_add_explicit(&gt_cnt[ib_r], (int) popcount(g1), memory_order_relaxed);
+            }
+
             const uint32_t m0 = (uint32_t) (uint64_t) simd_ballot(keep && (tok_in_tile == 0));
             const uint32_t m1 = (uint32_t) (uint64_t) simd_ballot(keep && (tok_in_tile == 1));
             if ((m0 | m1) != 0u) {
@@ -1910,6 +1924,196 @@ kernel void kernel_lightning_indexer_mma_pruned(
                 }
             }
         }
+    }
+}
+
+// Stage 3.5 (Patch 0063): GPU-conditional deterministic tie-rescue (<1 us no-op unless gt_cnt < k_top && tie_cnt > tie_cap).
+// Uses the exact same Apple9 simdgroup_half8x8 MMA math as Stage 3 for bit-identical score == thresh detection,
+// scanning kv_pos in strictly ascending order to collect the exact lowest-kv_pos ties.
+template<bool IS_Q4>
+kernel void kernel_li_tie_rescue_mma(
+        constant ggml_metal_kargs_li_fuse & args,
+        device const char    * q,
+        device const char    * k,
+        device const char    * w,
+        device const char    * m,
+        device const float   * g_thresh,
+        device       int32_t * cand_cnt,
+        device const int32_t * gt_cnt,
+        device const int32_t * tie_cnt,
+        device       int32_t * cand_idx,
+        device       float   * cand_val,
+        uint3  tgpig [[threadgroup_position_in_grid]],
+        ushort tiitg [[thread_index_in_threadgroup]],
+        ushort tiisg [[thread_index_in_simdgroup]],
+        ushort sgitg [[simdgroup_index_in_threadgroup]]) {
+    constexpr short NSG    = 4;
+    constexpr short NK     = NSG * 8; // 32 keys/step
+    constexpr short US_BLK = IS_Q4 ? 9 : 17;
+
+    const int ib = (int) tgpig.x;
+    if (ib >= args.n_batch || gt_cnt[ib] >= args.k_top || tie_cnt[ib] <= args.tie_cap) {
+        return;
+    }
+
+    const int   k_top  = args.k_top;
+    const float thresh = g_thresh[ib];
+    const int   n_raw  = cand_cnt[ib];
+    const int   n_cand = min(n_raw, args.max_cand);
+
+    device int32_t * idx_row = cand_idx + (size_t) ib * (size_t) args.max_cand;
+    device float   * val_row = cand_val + (size_t) ib * (size_t) args.max_cand;
+
+    threadgroup int32_t    s_gt_idx[2048];
+    threadgroup float      s_gt_val[2048];
+    threadgroup atomic_int s_gt_out;
+    threadgroup int        s_eq_out;
+    threadgroup half2      sq[4][64];
+    threadgroup float      sw[4];
+    threadgroup int2       smb;
+    threadgroup uint8_t    s_eq_flag[NK];
+    threadgroup float      s_eq_val[NK];
+
+    if (tiitg == 0) {
+        atomic_store_explicit(&s_gt_out, 0, memory_order_relaxed);
+        s_eq_out = 0;
+        device const int32_t * mb = (device const int32_t *) (m + (int64_t) ib * args.nbm1);
+        smb = int2(mb[0], mb[1]);
+        device const float * pw = (device const float *) (w + (int64_t) ib * args.nbw1);
+        sw[0] = pw[0];
+        sw[1] = pw[1];
+        sw[2] = pw[2];
+        sw[3] = pw[3];
+    }
+    if (tiitg < 128) {
+        const ushort h  = tiitg >> 5;
+        const ushort c4 = tiitg & 31;
+        const float4 qv = ((device const float4 *) (q + (int64_t) ib * args.nbq2 + (int64_t) h * args.nbq1))[c4];
+        sq[h][2 * c4 + 0] = half2(qv.x, qv.y);
+        sq[h][2 * c4 + 1] = half2(qv.z, qv.w);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Compact strictly-greater entries (guaranteed <= k_top <= 2048 and complete because gt_cnt < k_top)
+    for (int i = (int) tiitg; i < n_cand; i += NSG * 32) {
+        const float v = val_row[i];
+        if (v > thresh) {
+            const int pos = atomic_fetch_add_explicit(&s_gt_out, 1, memory_order_relaxed);
+            if (pos < k_top) {
+                s_gt_idx[pos] = idx_row[i];
+                s_gt_val[pos] = v;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int n_gt = min(atomic_load_explicit(&s_gt_out, memory_order_relaxed), k_top);
+    for (int i = (int) tiitg; i < n_gt; i += NSG * 32) {
+        idx_row[i] = s_gt_idx[i];
+        val_row[i] = s_gt_val[i];
+    }
+    const int need = k_top - n_gt;
+    if (need <= 0) {
+        if (tiitg == 0) {
+            cand_cnt[ib] = n_gt;
+        }
+        return;
+    }
+
+    const int kv_lo = max(smb.x, 0);
+    const int kv_hi = min(smb.y, args.n_kv);
+
+    const short  fm          = li_mma_lane_fm(tiisg);
+    const short  fn          = li_mma_lane_fn(tiisg);
+    const short  tok_in_tile = fn >> 2;
+    const short  h0          = fn & 2;
+    const short  h1          = h0 + 1;
+    const short  a_off       = IS_Q4 ? (1 + 2 * (fn & 2)) : (1 + 2 * fn);
+    const ushort nib_shift   = (ushort) (fn & 4);
+    const short  b_off2      = (8 * (fm >> 1) + 2 * (fm & 1)) >> 1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int base = kv_lo; base < kv_hi; base += NK) {
+        if (s_eq_out >= need) {
+            break;
+        }
+        const int ik0        = base + (int) sgitg * 8;
+        const int ik_real    = ik0 + (int) fm;
+        const int ik_clamped = min(ik_real, args.n_kv - 1);
+        device const ushort * k_u16 = (device const ushort *) (k + (int64_t) ik_clamped * args.nbk2) + a_off;
+
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+
+        ushort4 q_cur = ushort4(*(device const packed_ushort4 *) k_u16);
+        float   d_cur = (float) as_type<half>(*(k_u16 - a_off));
+
+        FOR_UNROLL (short blk = 0; blk < 4; ++blk) {
+            const ushort4 q_prep = IS_Q4 ? (q_cur >> nib_shift) : (q_cur ^ ushort4(0x8080u));
+            const float   d_k    = d_cur;
+
+            if (blk + 1 < 4) {
+                device const ushort * qs_n = k_u16 + (blk + 1) * US_BLK;
+                q_cur = ushort4(*(device const packed_ushort4 *) qs_n);
+                d_cur = (float) as_type<half>(*(qs_n - a_off));
+            }
+
+            const short q_idx0 = blk * 16 + b_off2;
+            const short q_idx1 = q_idx0 + 2;
+
+            simdgroup_float8x8 mp = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+            FOR_UNROLL (short p = 0; p < 2; ++p) {
+                const short q_idx = (p == 0) ? q_idx0 : q_idx1;
+                const half2 ha0 = IS_Q4 ? li_q4_frag(q_prep, 2 * p + 0) : li_q8_frag(q_prep, 2 * p + 0);
+                const half2 ha1 = IS_Q4 ? li_q4_frag(q_prep, 2 * p + 1) : li_q8_frag(q_prep, 2 * p + 1);
+                simdgroup_half8x8 ma0, ma1;
+                ma0.thread_elements()[0] = ha0.x;
+                ma0.thread_elements()[1] = ha0.y;
+                ma1.thread_elements()[0] = ha1.x;
+                ma1.thread_elements()[1] = ha1.y;
+
+                const half2 v0 = sq[h0][q_idx];
+                const half2 v1 = sq[h1][q_idx];
+                simdgroup_half8x8 mb0, mb1;
+                mb0.thread_elements()[0] = v0.x;
+                mb0.thread_elements()[1] = v1.x;
+                mb1.thread_elements()[0] = v0.y;
+                mb1.thread_elements()[1] = v1.y;
+                simdgroup_multiply_accumulate(mp, ma0, mb0, mp);
+                simdgroup_multiply_accumulate(mp, ma1, mb1, mp);
+            }
+
+            acc0 = fma(d_k, mp.thread_elements()[0], acc0);
+            acc1 = fma(d_k, mp.thread_elements()[1], acc1);
+        }
+
+        float score = max(acc0, 0.0f) * sw[h0] + max(acc1, 0.0f) * sw[h1];
+        score += simd_shuffle_xor(score, 1);
+
+        if ((tiisg & 1) == 0 && tok_in_tile == 0) {
+            const int local_k = (int) sgitg * 8 + (int) fm;
+            s_eq_flag[local_k] = (ik_real < kv_hi && score == thresh) ? 1u : 0u;
+            s_eq_val[local_k]  = score;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (tiitg == 0) {
+            int out = s_eq_out;
+            for (int l = 0; l < NK && out < need; ++l) {
+                if (s_eq_flag[l]) {
+                    idx_row[n_gt + out] = base + l;
+                    val_row[n_gt + out] = s_eq_val[l];
+                    ++out;
+                }
+            }
+            s_eq_out = out;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tiitg == 0) {
+        cand_cnt[ib] = n_gt + min(s_eq_out, need);
     }
 }
 
@@ -1952,11 +2156,13 @@ kernel void kernel_li_finalize_topk(
     threadgroup uint32_t    s_prefix;
     threadgroup int         s_rem;
     threadgroup atomic_int  s_out;
+    threadgroup atomic_int  s_eq_total;
 
     if (tiitg == 0) {
         s_prefix = 0u;
         s_rem    = k_top;
         atomic_store_explicit(&s_out, 0, memory_order_relaxed);
+        atomic_store_explicit(&s_eq_total, 0, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1993,33 +2199,97 @@ kernel void kernel_li_finalize_topk(
 
     const uint32_t thresh_ord = s_prefix;
 
-    // Pass A: strictly greater than threshold
+    // Pass A: strictly greater than threshold + count ties at threshold
     for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
         const float v = val_row[i];
-        if (li_float_to_ord(v) > thresh_ord) {
+        const uint32_t ord = li_float_to_ord(v);
+        if (ord > thresh_ord) {
             const int pos = atomic_fetch_add_explicit(&s_out, 1, memory_order_relaxed);
             if (pos < k_top) {
                 const int idx = idx_row[i];
                 tk_row[pos] = idx;
                 sc_row[idx] = v;
             }
+        } else if (ord == thresh_ord) {
+            atomic_fetch_add_explicit(&s_eq_total, 1, memory_order_relaxed);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Pass B: equal to threshold up to k_top
-    for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
-        const float v = val_row[i];
-        if (li_float_to_ord(v) == thresh_ord) {
-            const int pos = atomic_fetch_add_explicit(&s_out, 1, memory_order_relaxed);
-            if (pos < k_top) {
-                const int idx = idx_row[i];
-                tk_row[pos] = idx;
-                sc_row[idx] = v;
+    // Pass B (Patch 0063): deterministic lowest-kv_pos tie-breaking when ties exceed remaining slots
+    const int n_gt     = atomic_load_explicit(&s_out, memory_order_relaxed);
+    const int rem_eq   = k_top - n_gt;
+    const int eq_total = atomic_load_explicit(&s_eq_total, memory_order_relaxed);
+    if (rem_eq > 0 && eq_total > 0) {
+        if (eq_total <= rem_eq) {
+            for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
+                const float v = val_row[i];
+                if (li_float_to_ord(v) == thresh_ord) {
+                    const int pos = atomic_fetch_add_explicit(&s_out, 1, memory_order_relaxed);
+                    if (pos < k_top) {
+                        const int idx = idx_row[i];
+                        tk_row[pos] = idx;
+                        sc_row[idx] = v;
+                    }
+                }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        } else {
+            // 4-pass MSB ascending radix select on unique kv_pos (uint32_t idx_row[i]) -> exact rem_eq-th smallest kv_pos
+            if (tiitg == 0) {
+                s_prefix = 0u;
+                s_rem    = rem_eq;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                if (tiitg < 256) {
+                    atomic_store_explicit(&hist[tiitg], 0u, memory_order_relaxed);
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                const uint32_t prefix = s_prefix;
+                const uint32_t mask   = (shift == 24) ? 0u : (~0u << (shift + 8));
+                for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
+                    if (li_float_to_ord(val_row[i]) == thresh_ord) {
+                        const uint32_t uidx = (uint32_t) idx_row[i];
+                        if ((uidx & mask) == prefix) {
+                            atomic_fetch_add_explicit(&hist[(uidx >> shift) & 0xFFu], 1u, memory_order_relaxed);
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                if (tiitg == 0) {
+                    int rem = s_rem;
+                    for (int b = 0; b < 256; ++b) {
+                        const int c = (int) atomic_load_explicit(&hist[b], memory_order_relaxed);
+                        if (c >= rem) {
+                            s_prefix = prefix | ((uint32_t) b << shift);
+                            s_rem    = rem;
+                            break;
+                        }
+                        rem -= c;
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            const uint32_t idx_cutoff = s_prefix;
+            for (int i = (int) tiitg; i < n_cand; i += BLOCK_SIZE) {
+                const float v = val_row[i];
+                if (li_float_to_ord(v) == thresh_ord && (uint32_t) idx_row[i] <= idx_cutoff) {
+                    const int pos = atomic_fetch_add_explicit(&s_out, 1, memory_order_relaxed);
+                    if (pos < k_top) {
+                        const int idx = idx_row[i];
+                        tk_row[pos] = idx;
+                        sc_row[idx] = v;
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const int written = atomic_load_explicit(&s_out, memory_order_relaxed);
     for (int i = written + (int) tiitg; i < k_top; i += BLOCK_SIZE) {
@@ -2029,6 +2299,7 @@ kernel void kernel_li_finalize_topk(
 
 typedef decltype(kernel_li_seed_sample_mma<1, 4, true>)         kernel_li_seed_sample_mma_t;
 typedef decltype(kernel_lightning_indexer_mma_pruned<1, 4, true>) kernel_lightning_indexer_mma_pruned_t;
+typedef decltype(kernel_li_tie_rescue_mma<true>)                  kernel_li_tie_rescue_mma_t;
 
 template [[host_name("kernel_li_seed_sample_mma_q4_0_rt1_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<1, 4, true>;
 template [[host_name("kernel_li_seed_sample_mma_q4_0_rt2_kc4")]] kernel kernel_li_seed_sample_mma_t kernel_li_seed_sample_mma<2, 4, true>;
@@ -2049,3 +2320,6 @@ template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt1_kc4")]] kerne
 template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt2_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<2, 4, false>;
 template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt3_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<3, 4, false>;
 template [[host_name("kernel_lightning_indexer_mma_q8_0_pruned_rt4_kc4")]] kernel kernel_lightning_indexer_mma_pruned_t kernel_lightning_indexer_mma_pruned<4, 4, false>;
+
+template [[host_name("kernel_li_tie_rescue_mma_q4_0")]] kernel kernel_li_tie_rescue_mma_t kernel_li_tie_rescue_mma<true>;
+template [[host_name("kernel_li_tie_rescue_mma_q8_0")]] kernel kernel_li_tie_rescue_mma_t kernel_li_tie_rescue_mma<false>;

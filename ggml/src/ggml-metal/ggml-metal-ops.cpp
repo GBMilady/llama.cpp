@@ -1652,8 +1652,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
         const int32_t n_batch  = (int32_t) q->ne[2];
         const int32_t k_top    = (int32_t) top_k_op->ne[0];
 
-        // Adaptive seed size: ~3-6% of n_kv keeps Stage 1 read tiny AND survivors ~8K-16K!
-        const int32_t m_seed   = (n_kv >= 2097152) ? 65536 : ((n_kv >= 524288) ? 32768 : 16384);
+        // Adaptive seed size: ~3-6% of n_kv keeps Stage 1 read tiny AND survivors ~8K-16K (up to 16.78M+!)
+        const int32_t m_seed   = (n_kv >= 4194304) ? 131072 : ((n_kv >= 2097152) ? 65536 : ((n_kv >= 524288) ? 32768 : 16384));
         const int32_t max_cand = 262144;
 
         ggml_metal_li_fuse_buffers sb;
@@ -3777,6 +3777,7 @@ static bool ggml_metal_op_mul_mat_bitplane_q8_0(ggml_metal_op_t ctx, int idx) {
         ggml_metal_encoder_set_buffer  (enc, bid_dst,      6);
         ggml_metal_encoder_set_buffer  (enc, bp.hi_bounds, 7);
         ggml_metal_encoder_set_buffer  (enc, bp.best_bits, 8);
+        ggml_metal_encoder_set_buffer  (enc, bp.xsum,      9);
         ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((V_run + 15u) / 16u), 1, 1, 32, 8, 1);
         ggml_metal_encoder_memory_barrier(enc);
     } else {

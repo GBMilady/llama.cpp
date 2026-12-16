@@ -10,6 +10,7 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-qsa-cold.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
@@ -334,6 +335,23 @@ llama_context::llama_context(
     cparams.n_batch = cparams.causal_attn ? std::min(cparams.n_ctx, params.n_batch) : params.n_batch;
 
     cparams.n_ubatch = std::min(cparams.n_batch, params.n_ubatch == 0 ? params.n_batch : params.n_ubatch);
+
+    // Patch 0061: When Tiered Cold QSA KV (LLAMA_QSA_COLD_KV) is active on ultra-long contexts,
+    // cap cparams.n_ubatch BEFORE sched_reserve to the slab's legal single-ubatch capacity
+    // (avoiding a 10+ GiB dead score_dst reserve at 16.78M that pushes 36 GB Macs past macOS's 27 GiB IOGPU cap!).
+    if (hparams.indexer_kpool > 0 && cparams.n_seq_max == 1) {
+        const uint32_t req_cold_slab = llama_qsa_cold_kv::env_slab_cells();
+        if (req_cold_slab > 0 && req_cold_slab < cparams.n_ctx) {
+            const uint32_t slab_blks = req_cold_slab / llama_qsa_cold_kv::BLOCK_CELLS;
+            const uint32_t top_k_blk = std::max<uint32_t>(1u, hparams.indexer_top_k / std::max<uint32_t>(1u, hparams.indexer_kpool)) + 1u;
+            const uint32_t safe_ub   = std::max<uint32_t>(16u, slab_blks > 64u ? (slab_blks - 64u) / top_k_blk : 16u);
+            if (cparams.n_ubatch > safe_ub) {
+                LLAMA_LOG_INFO("%s: capping n_ubatch %u -> %u for LLAMA_QSA_COLD_KV=%u (prevents multi-GiB dead score_dst reserve)\n",
+                        __func__, cparams.n_ubatch, safe_ub, req_cold_slab);
+                cparams.n_ubatch = safe_ub;
+            }
+        }
+    }
 
     cparams.n_outputs_max = params.n_outputs_max == 0 || llama_model_has_encoder(&model) ? cparams.n_batch : params.n_outputs_max;
     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?

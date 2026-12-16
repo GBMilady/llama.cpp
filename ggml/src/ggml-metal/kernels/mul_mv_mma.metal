@@ -183,7 +183,7 @@ struct mul_mv_mma_q8_0 {
     static short a_off(short fn) { return 1 + 2*fn; }
     static short b_off(short fm) { return 8*(fm/2) + 2*(fm%2); }
 
-    static quants load(device const ushort * qs) { return ushort4(qs[0], qs[1], qs[2], qs[3]); }
+    static quants load(device const ushort * qs) { return ushort4(*(device const packed_ushort4 *) qs); }
     static quants prep(quants q) {
         constexpr ushort sign_bits = 0x8080;
         return q ^ ushort4(sign_bits);
@@ -340,7 +340,7 @@ struct mul_mv_mma_f8_e4m3 {
     static short a_off(short fn) { return 2*fn; }
     static short b_off(short fm) { return 8*(fm/2) + 2*(fm%2); }
 
-    static quants load(device const ushort * qs) { return ushort4(qs[0], qs[1], qs[2], qs[3]); }
+    static quants load(device const ushort * qs) { return ushort4(*(device const packed_ushort4 *) qs); }
     static quants prep(quants q) { return q; }
     static float2 prep_b1(float2 v) { return v; }
 
@@ -991,19 +991,33 @@ kernel void kernel_mul_mv_mma_q8_0_f32_gate_up_swiglu(
     const int nb = args.ne00 / Q::qk;
     constexpr short us_blk = sizeof(typename Q::block) / 2;
 
+    const int ib0 = min((int) sgitg, nb - 1);
+    device const ushort * qsg0 = xg + ib0 * us_blk;
+    device const ushort * qsu0 = xu + ib0 * us_blk;
+    typename Q::quants qg_next = Q::load(qsg0);
+    typename Q::quants qu_next = Q::load(qsu0);
+    float dg_next = as_type<half>(*(qsg0 - Q::a_off(tile.fn)));
+    float du_next = as_type<half>(*(qsu0 - Q::a_off(tile.fn)));
+
     for (int ib = sgitg; ib < nb; ib += NSG) {
+        const typename Q::quants qcg = Q::prep(qg_next);
+        const typename Q::quants qcu = Q::prep(qu_next);
+        const float dcg = dg_next;
+        const float dcu = du_next;
+
         float2 b0c[2], b1c[2];
         FOR_UNROLL (short e = 0; e < 2; ++e) {
             b0c[e] = y[e][ib * (Q::qk / 2)];
             b1c[e] = y[e][ib * (Q::qk / 2) + Q::b1];
         }
 
-        device const ushort * qsg = xg + ib * us_blk;
-        device const ushort * qsu = xu + ib * us_blk;
-        const typename Q::quants qcg = Q::prep(Q::load(qsg));
-        const typename Q::quants qcu = Q::prep(Q::load(qsu));
-        const float dcg = as_type<half>(*(qsg - Q::a_off(tile.fn)));
-        const float dcu = as_type<half>(*(qsu - Q::a_off(tile.fn)));
+        const int ibn = min(ib + NSG, nb - 1);
+        device const ushort * qsgn = xg + ibn * us_blk;
+        device const ushort * qsun = xu + ibn * us_blk;
+        qg_next = Q::load(qsgn);
+        qu_next = Q::load(qsun);
+        dg_next = as_type<half>(*(qsgn - Q::a_off(tile.fn)));
+        du_next = as_type<half>(*(qsun - Q::a_off(tile.fn)));
 
         simdgroup_float8x8 mpg = make_filled_simdgroup_matrix<float, 8>(0.0f);
         simdgroup_float8x8 mpu = make_filled_simdgroup_matrix<float, 8>(0.0f);

@@ -206,6 +206,19 @@ struct llama_context {
      const llama_token * tokens,
                 size_t   n_token_count);
 
+    size_t state_seq_qsa_checkpoint_save(
+          llama_seq_id   seq_id,
+            const char * filepath_ckpt,
+     const llama_token * tokens,
+                size_t   n_token_count);
+
+    size_t state_seq_qsa_checkpoint_load(
+          llama_seq_id   seq_id,
+            const char * filepath_ckpt,
+           llama_token * tokens_out,
+                size_t   n_token_capacity,
+                size_t * n_token_count_out);
+
     //
     // perf
     //

@@ -41,6 +41,10 @@ public:
     static std::string env_cold_dir();
     // Parse LLAMA_QSA_COLD_RAM_MB env var (>0 enables bounded Tier B Host RAM LRU cache between GPU slab & Tier C NVMe)
     static uint32_t env_ram_mb();
+    // Patch 0065: Direct Write-Through Preallocated .state file backing (LLAMA_QSA_COLD_WRITE_STATE=<out.state>)
+    static std::string env_write_state();
+    static uint32_t    env_write_tokens(uint32_t default_kv_size);
+    static bool        env_write_resume();
 
     llama_qsa_cold_kv(
             uint32_t    n_layers,
@@ -50,7 +54,8 @@ public:
             uint32_t    n_embd_v_gqa,
             ggml_type   type_k,
             ggml_type   type_v,
-            const std::string & cold_dir);
+            const std::string & cold_dir,
+            size_t      meta_row_bytes = 12);
 
     ~llama_qsa_cold_kv();
 
@@ -72,9 +77,18 @@ public:
     bool mmap_state_enabled() const { return mmap_state_mode; }
     bool attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint64_t file_off, uint32_t cell_from, uint32_t cell_to);
 
+    // Patch 0065: Direct Write-Through Preallocated .state file backing + Crash-Safe Checkpoint/Resume
+    bool     write_state_enabled() const { return write_state_mode; }
+    uint32_t get_write_state_tokens() const { return write_state_tokens; }
+    const std::string & get_write_state_path() const { return write_state_path; }
+    bool     write_state_matches_path(const char * filepath) const;
+    uint64_t write_state_layer_offset(uint32_t ikv, bool is_v) const;
+    void     flush_all_dirty_to_write_state(bool do_fsync = true);
+    void     mark_write_state_valid(uint32_t cell_from, uint32_t cell_to);
+
     uint32_t get_slab_size() const { return slab_size; }
     uint32_t get_kv_size()   const { return kv_size;   }
-    bool     is_nvme_backed() const { return !fds.empty(); }
+    bool     is_nvme_backed() const { return !fds.empty() || write_state_mode; }
 
     // Fused per-layer step:
     //   - Writes n_tokens from k_cur/v_cur (F32 [head_dim, n_head_kv, n_tokens]) into k_idxs (I64 [n_tokens])
@@ -278,6 +292,21 @@ private:
     int       state_mmap_fd   = -1;
     uint8_t * state_mmap_ptr  = nullptr;
     size_t    state_mmap_size = 0;
+
+    // Patch 0065: Direct Write-Through Preallocated .state backing (LLAMA_QSA_COLD_WRITE_STATE)
+    bool                  write_state_mode   = false;
+    int                   write_state_fd     = -1;
+    uint32_t              write_state_tokens = 0;
+    size_t                write_state_meta_row_bytes = 12;
+    std::string           write_state_path;
+    std::vector<uint64_t> write_state_k_offs;
+    std::vector<uint64_t> write_state_v_offs;
+
+    inline bool is_disk_backed() const { return !fds.empty() || write_state_mode; }
+
+    void write_state_pwrite_block(uint32_t ikv, int32_t block_id, const uint8_t * src_k, const uint8_t * src_v);
+    void write_state_pread_block (uint32_t ikv, int32_t block_id, uint8_t * dst_k, uint8_t * dst_v) const;
+    void write_state_flush_coalesced(uint32_t ikv, const std::vector<std::pair<int32_t, int32_t>> & jobs, const uint8_t * stage, size_t stage_stride);
 
     uint8_t * ensure_overlay_block(layer_state & ls, int32_t block_id);
     void      copy_block_from_cold(const layer_state & ls, int32_t block_id, uint8_t * dst_kv) const;

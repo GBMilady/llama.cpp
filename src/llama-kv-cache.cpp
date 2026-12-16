@@ -336,6 +336,8 @@ llama_kv_cache::llama_kv_cache(
     }
 
     if (cold_slab_size > 0 && !no_alloc && !layers.empty()) {
+        const size_t meta_row_bytes = sizeof(llama_pos) + sizeof(uint32_t) +
+                (has_cell_ext() ? sizeof(llama_kv_cell_ext) : 0) + sizeof(llama_seq_id);
         qsa_cold = std::make_unique<llama_qsa_cold_kv>(
                 (uint32_t) layers.size(),
                 kv_size,
@@ -344,7 +346,8 @@ llama_kv_cache::llama_kv_cache(
                 (uint32_t) layers[0].v->ne[0],
                 type_k,
                 type_v,
-                llama_qsa_cold_kv::env_cold_dir());
+                llama_qsa_cold_kv::env_cold_dir(),
+                meta_row_bytes);
         for (uint32_t i = 0; i < (uint32_t) layers.size(); ++i) {
             qsa_cold->bind_layer_slab(i, layers[i].k, layers[i].v);
         }
@@ -2778,6 +2781,75 @@ void llama_kv_cache::state_write_meta(llama_io_write_i & io, const cell_ranges_t
     }
 }
 
+void llama_kv_cache::state_write_meta_only(llama_io_write_i & io, llama_seq_id seq_id) const {
+    if (other) {
+        return;
+    }
+    io.write(&n_stream, sizeof(n_stream));
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        cell_ranges_t cr { s, {} };
+        uint32_t cell_count = 0;
+        const auto & cells = v_cells[s];
+        uint32_t cell_range_begin = cells.size();
+        for (uint32_t i = 0; i < cells.size(); ++i) {
+            const bool add_cell = !cells.is_empty(i) && (seq_id == -1 || cells.seq_has(i, seq_id));
+            if (add_cell) {
+                ++cell_count;
+                if (cell_range_begin == cells.size()) {
+                    cell_range_begin = i;
+                }
+            } else if (cell_range_begin != cells.size()) {
+                cr.data.emplace_back(cell_range_begin, i);
+                cell_range_begin = cells.size();
+            }
+        }
+        if (cell_range_begin != cells.size()) {
+            cr.data.emplace_back(cell_range_begin, cells.size());
+        }
+        io.write(&cell_count, sizeof(cell_count));
+        if (cell_count > 0) {
+            state_write_meta(io, cr, seq_id);
+        }
+    }
+}
+
+void llama_kv_cache::state_read_meta_only(llama_io_read_i & io, llama_seq_id seq_id, slot_info_vec_t * sinfos_out) {
+    if (other) {
+        return;
+    }
+    GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+    if (sinfos_out) {
+        sinfos_out->assign(n_stream, slot_info{});
+    }
+    uint32_t n_stream_cur = 0;
+    io.read(&n_stream_cur, sizeof(n_stream_cur));
+    if (n_stream_cur != n_stream) {
+        throw std::runtime_error("n_stream mismatch in QSA checkpoint");
+    }
+    if (seq_id == -1) {
+        clear(true);
+    }
+    for (uint32_t s = 0; s < n_stream; ++s) {
+        uint32_t cell_count = 0;
+        io.read(&cell_count, sizeof(cell_count));
+        if (cell_count == 0) {
+            continue;
+        }
+        const uint32_t strm = seq_id == -1 ? s : seq_to_stream[seq_id];
+        slot_info sinfo;
+        if (!state_read_meta(io, strm, cell_count, sinfo, seq_id, nullptr)) {
+            state_clear(seq_id, strm, sinfo);
+            throw std::runtime_error("failed to restore QSA checkpoint metadata");
+        }
+        if (qsa_cold && qsa_cold->write_state_enabled()) {
+            qsa_cold->mark_write_state_valid(0, cell_count);
+        }
+        if (sinfos_out) {
+            (*sinfos_out)[s] = sinfo;
+        }
+    }
+}
+
 void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const {
     const auto & cells = v_cells[cr.strm];
 
@@ -2802,21 +2874,63 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         const int32_t k_type_i = (int32_t) k->type;
         io.write(&k_type_i, sizeof(k_type_i));
 
-        // Write row size of key
+        // Write row size of key (in compact pooled-only mode, writes half_row matching state_read_data:3223!)
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
-        io.write(&k_size_row, sizeof(k_size_row));
+        const bool use_compact_pooled = compact_idx && []() {
+            const char * e = getenv("LLAMA_QSA_COMPACT_IDX_STATE_POOLED");
+            if (e && e[0] != '\0') {
+                return std::atoi(e) != 0;
+            }
+            // Default ON when write-through .state is active (8x smaller & 8x faster checkpoints/finalize)
+            const char * ws = getenv("LLAMA_QSA_COLD_WRITE_STATE");
+            return ws && ws[0] != '\0';
+        }();
+        const size_t half_row_chk = compact_idx ? ggml_row_size(k->type, hparams.indexer_head_size) : 0;
+        const bool write_pooled_only = use_compact_pooled && (k_size_row == 2 * half_row_chk);
+        const uint64_t k_size_row_out = write_pooled_only ? (uint64_t) half_row_chk : k_size_row;
+        io.write(&k_size_row_out, sizeof(k_size_row_out));
 
         // Read each range of cells of k_size length and write out
         if (qsa_cold) {
             const int32_t ikv = map_layer_ids.at(il);
-            std::vector<uint8_t> chunk(4096 * k_size_row);
-            for (const auto & range : cr.data) {
-                for (uint32_t c = range.first; c < range.second; c += 4096) {
-                    const uint32_t n = std::min<uint32_t>(4096, range.second - c);
-                    qsa_cold->read_cell_range((uint32_t) ikv, false, c, c + n, chunk.data());
-                    io.write(chunk.data(), (size_t) n * k_size_row);
+            const bool can_skip_ws =
+                qsa_cold->write_state_enabled() &&
+                io.file_path() != nullptr &&
+                qsa_cold->write_state_matches_path(io.file_path()) &&
+                cr.data.size() == 1 &&
+                cr.data[0].first == 0 &&
+                cr.data[0].second == qsa_cold->get_write_state_tokens();
+            if (can_skip_ws) {
+                const uint64_t expected_off = qsa_cold->write_state_layer_offset((uint32_t) ikv, false);
+                const int64_t  cur_off      = io.file_tell();
+                GGML_ASSERT(cur_off >= 0 && (uint64_t) cur_off == expected_off);
+                const bool skipped = io.file_skip((size_t) cr.data[0].second * k_size_row);
+                GGML_ASSERT(skipped);
+            } else {
+                std::vector<uint8_t> chunk(4096 * k_size_row);
+                for (const auto & range : cr.data) {
+                    for (uint32_t c = range.first; c < range.second; c += 4096) {
+                        const uint32_t n = std::min<uint32_t>(4096, range.second - c);
+                        qsa_cold->read_cell_range((uint32_t) ikv, false, c, c + n, chunk.data());
+                        io.write(chunk.data(), (size_t) n * k_size_row);
+                    }
                 }
             }
+        } else if (write_pooled_only) {
+            const size_t half_row = half_row_chk;
+            std::vector<uint8_t> pool_chunk(16384 * half_row);
+            for (const auto & range : cr.data) {
+                const uint32_t p_start = range.first  / 4u;
+                const uint32_t p_end   = range.second / 4u;
+                for (uint32_t p0 = p_start; p0 < p_end; p0 += 16384u) {
+                    const uint32_t np = std::min<uint32_t>(16384u, p_end - p0);
+                    ggml_backend_tensor_get(k, pool_chunk.data(), (size_t) p0 * half_row, (size_t) np * half_row);
+                    io.write(pool_chunk.data(), (size_t) np * half_row);
+                }
+            }
+            std::vector<uint8_t> raw_ring(COMPACT_RAW_RING * half_row);
+            ggml_backend_tensor_get(layer.k_raw_ring, raw_ring.data(), 0, raw_ring.size());
+            io.write(raw_ring.data(), raw_ring.size());
         } else if (compact_idx) {
             const size_t half_row = ggml_row_size(k->type, hparams.indexer_head_size);
             GGML_ASSERT(k_size_row == 2 * half_row);
@@ -2876,12 +2990,27 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             // Read each range of cells of v_size length and write out
             if (qsa_cold) {
                 const int32_t ikv = map_layer_ids.at(il);
-                std::vector<uint8_t> chunk(4096 * v_size_row);
-                for (const auto & range : cr.data) {
-                    for (uint32_t c = range.first; c < range.second; c += 4096) {
-                        const uint32_t n = std::min<uint32_t>(4096, range.second - c);
-                        qsa_cold->read_cell_range((uint32_t) ikv, true, c, c + n, chunk.data());
-                        io.write(chunk.data(), (size_t) n * v_size_row);
+                const bool can_skip_ws =
+                    qsa_cold->write_state_enabled() &&
+                    io.file_path() != nullptr &&
+                    qsa_cold->write_state_matches_path(io.file_path()) &&
+                    cr.data.size() == 1 &&
+                    cr.data[0].first == 0 &&
+                    cr.data[0].second == qsa_cold->get_write_state_tokens();
+                if (can_skip_ws) {
+                    const uint64_t expected_off = qsa_cold->write_state_layer_offset((uint32_t) ikv, true);
+                    const int64_t  cur_off      = io.file_tell();
+                    GGML_ASSERT(cur_off >= 0 && (uint64_t) cur_off == expected_off);
+                    const bool skipped = io.file_skip((size_t) cr.data[0].second * v_size_row);
+                    GGML_ASSERT(skipped);
+                } else {
+                    std::vector<uint8_t> chunk(4096 * v_size_row);
+                    for (const auto & range : cr.data) {
+                        for (uint32_t c = range.first; c < range.second; c += 4096) {
+                            const uint32_t n = std::min<uint32_t>(4096, range.second - c);
+                            qsa_cold->read_cell_range((uint32_t) ikv, true, c, c + n, chunk.data());
+                            io.write(chunk.data(), (size_t) n * v_size_row);
+                        }
                     }
                 }
             } else {

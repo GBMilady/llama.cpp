@@ -915,6 +915,23 @@ extern "C" {
                const llama_token * tokens,
                           size_t   n_token_count);
 
+    // Patch 0065: Crash-safe lightweight QSA sidecar checkpoint save/load for LLAMA_QSA_COLD_WRITE_STATE.
+    // Flushes dirty cold KV blocks to the preallocated .state file and writes/reads ONLY metadata + GDN + indexer (0 B KV).
+    LLAMA_API size_t llama_state_seq_qsa_checkpoint_save(
+            struct llama_context * ctx,
+                      const char * filepath_ckpt,
+                    llama_seq_id   seq_id,
+               const llama_token * tokens,
+                          size_t   n_token_count);
+
+    LLAMA_API size_t llama_state_seq_qsa_checkpoint_load(
+            struct llama_context * ctx,
+                      const char * filepath_ckpt,
+                    llama_seq_id   dest_seq_id,
+                     llama_token * tokens_out,
+                          size_t   n_token_capacity,
+                          size_t * n_token_count_out);
+
     // If tokens_out is NULL, only the token count is reported through n_token_count_out and no state is loaded
     LLAMA_API size_t llama_state_seq_load_file(
             struct llama_context * ctx,

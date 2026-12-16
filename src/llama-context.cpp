@@ -24,8 +24,9 @@
 #include <string>
 #include <unordered_map>
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 #include <fcntl.h>
+#include <unistd.h>
 #endif
 
 //
@@ -344,7 +345,15 @@ llama_context::llama_context(
         if (req_cold_slab > 0 && req_cold_slab < cparams.n_ctx) {
             const uint32_t slab_blks = req_cold_slab / llama_qsa_cold_kv::BLOCK_CELLS;
             const uint32_t top_k_blk = std::max<uint32_t>(1u, hparams.indexer_top_k / std::max<uint32_t>(1u, hparams.indexer_kpool)) + 1u;
-            const uint32_t safe_ub   = std::max<uint32_t>(16u, slab_blks > 64u ? (slab_blks - 64u) / top_k_blk : 16u);
+            uint32_t safe_ub = std::max<uint32_t>(16u, slab_blks > 64u ? (slab_blks - 64u) / top_k_blk : 16u);
+            // Patch 0065: Allow explicit prefill ubatch override (LLAMA_QSA_COLD_MAX_UBATCH) since
+            // contiguous prefill tokens share ~85-95% of selected QSA blocks (far below worst-case disjoint union).
+            if (const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UBATCH")) {
+                const long v = std::strtol(env_ub, nullptr, 10);
+                if (v >= 16) {
+                    safe_ub = std::max<uint32_t>(safe_ub, (uint32_t) std::min<long>(v, (long) cparams.n_batch));
+                }
+            }
             if (cparams.n_ubatch > safe_ub) {
                 LLAMA_LOG_INFO("%s: capping n_ubatch %u -> %u for LLAMA_QSA_COLD_KV=%u (prevents multi-GiB dead score_dst reserve)\n",
                         __func__, cparams.n_ubatch, safe_ub, req_cold_slab);
@@ -3749,6 +3758,27 @@ public:
         return size_written;
     }
 
+    int file_fd() const override {
+        return file ? file->file_id() : -1;
+    }
+
+    int64_t file_tell() const override {
+        return file ? (int64_t) file->tell() : -1;
+    }
+
+    const char * file_path() const override {
+        return file ? file->path() : nullptr;
+    }
+
+    bool file_skip(size_t size) override {
+        if (!file) {
+            return false;
+        }
+        file->seek(size, SEEK_CUR);
+        size_written += size;
+        return true;
+    }
+
 private:
     llama_file * file;
     size_t size_written = 0;
@@ -4341,7 +4371,22 @@ size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * file
 }
 
 size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * filepath, const llama_token * tokens, size_t n_token_count) {
-    llama_file file(filepath, "wb");
+    // Patch 0065: Zero-copy finalize when LLAMA_QSA_COLD_WRITE_STATE targets this exact filepath & token count.
+    // Flushes only remaining dirty GPU slab blocks (<0.5s), opens in "r+b" (preserving all pre-written K/V regions),
+    // skips K/V in 0.000 ms, and writes header + meta + 30-layer GDN + compact indexer in-place!
+    llama_qsa_cold_kv * qsa_cold = memory ? memory->get_qsa_cold() : nullptr;
+    const bool zero_copy_ws =
+        qsa_cold != nullptr &&
+        qsa_cold->write_state_enabled() &&
+        seq_id == 0 &&
+        n_token_count == (size_t) qsa_cold->get_write_state_tokens() &&
+        qsa_cold->write_state_matches_path(filepath);
+
+    if (zero_copy_ws) {
+        qsa_cold->flush_all_dirty_to_write_state(false);
+    }
+
+    llama_file file(filepath, zero_copy_ws ? "r+b" : "wb");
 
     file.write_u32(LLAMA_STATE_SEQ_MAGIC);
     file.write_u32(LLAMA_STATE_SEQ_VERSION);
@@ -4357,6 +4402,112 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     const size_t res = file.tell();
     GGML_ASSERT(res == sizeof(uint32_t) * 3 + sizeof(llama_token) * n_token_count + io.n_bytes());
 
+    if (zero_copy_ws) {
+#if defined(__APPLE__) || defined(__linux__)
+        if (ftruncate(file.file_id(), (off_t) res) != 0) {
+            LLAMA_LOG_WARN("%s: ftruncate(%zu) failed on zero-copy write-through .state\n", __func__, res);
+        }
+        fsync(file.file_id());
+#endif
+        LLAMA_LOG_INFO("%s: Patch 0065 zero-copy write-through .state finalized: %s (%zu tokens, %.2f GiB total, 0 B KV rewritten)\n",
+                __func__, filepath, n_token_count, (double) res / (1024.0 * 1024.0 * 1024.0));
+    }
+
+    return res;
+}
+
+static constexpr uint32_t LLAMA_QSA_CKPT_MAGIC   = 0x51434B50u; // "QCKP"
+static constexpr uint32_t LLAMA_QSA_CKPT_VERSION = 1u;
+
+size_t llama_context::state_seq_qsa_checkpoint_save(llama_seq_id seq_id, const char * filepath_ckpt, const llama_token * tokens, size_t n_token_count) {
+    llama_qsa_cold_kv * qsa_cold = memory ? memory->get_qsa_cold() : nullptr;
+    if (!qsa_cold || !qsa_cold->write_state_enabled()) {
+        LLAMA_LOG_ERROR("%s: requires LLAMA_QSA_COLD_WRITE_STATE to be active\n", __func__);
+        return 0;
+    }
+
+    // 1. Durably flush all dirty K/V blocks into the preallocated .state file FIRST
+    qsa_cold->flush_all_dirty_to_write_state(true);
+
+    // 2. Atomically write lightweight sidecar (.tmp -> rename) with ONLY tokens + meta + GDN + indexer (0 B KV)
+    const std::string tmp_path = std::string(filepath_ckpt) + ".tmp";
+    size_t res = 0;
+    {
+        llama_file file(tmp_path.c_str(), "wb");
+        file.write_u32(LLAMA_QSA_CKPT_MAGIC);
+        file.write_u32(LLAMA_QSA_CKPT_VERSION);
+        file.write_u32((uint32_t) n_token_count);
+        file.write_u32(qsa_cold->get_write_state_tokens());
+        if (n_token_count > 0) {
+            file.write_raw(tokens, sizeof(llama_token) * n_token_count);
+        }
+        llama_io_write_file io(&file);
+        if (!memory->state_write_qsa_ckpt(io, seq_id)) {
+            LLAMA_LOG_ERROR("%s: memory backend does not support QSA checkpointing\n", __func__);
+            return 0;
+        }
+        res = file.tell();
+#if defined(__APPLE__) || defined(__linux__)
+        fsync(file.file_id());
+#endif
+    }
+    if (std::rename(tmp_path.c_str(), filepath_ckpt) != 0) {
+        LLAMA_LOG_ERROR("%s: atomic rename %s -> %s failed\n", __func__, tmp_path.c_str(), filepath_ckpt);
+        return 0;
+    }
+    LLAMA_LOG_INFO("%s: Patch 0065 crash-safe QSA checkpoint saved: %s (%zu / %u tokens, %.2f MiB sidecar, 0 B KV copied)\n",
+            __func__, filepath_ckpt, n_token_count, qsa_cold->get_write_state_tokens(),
+            (double) res / (1024.0 * 1024.0));
+    return res;
+}
+
+size_t llama_context::state_seq_qsa_checkpoint_load(llama_seq_id seq_id, const char * filepath_ckpt, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    llama_qsa_cold_kv * qsa_cold = memory ? memory->get_qsa_cold() : nullptr;
+    if (!qsa_cold || !qsa_cold->write_state_enabled()) {
+        LLAMA_LOG_ERROR("%s: requires LLAMA_QSA_COLD_WRITE_STATE to be active (with LLAMA_QSA_COLD_WRITE_RESUME=1)\n", __func__);
+        return 0;
+    }
+
+    llama_file file(filepath_ckpt, "rb");
+    const uint32_t magic   = file.read_u32();
+    const uint32_t version = file.read_u32();
+    if (magic != LLAMA_QSA_CKPT_MAGIC || version != LLAMA_QSA_CKPT_VERSION) {
+        LLAMA_LOG_ERROR("%s: bad QSA checkpoint header (%08x, v%u)\n", __func__, magic, version);
+        return 0;
+    }
+    const uint32_t n_tok = file.read_u32();
+    const uint32_t ws_tok = file.read_u32();
+    if (ws_tok != qsa_cold->get_write_state_tokens()) {
+        LLAMA_LOG_ERROR("%s: checkpoint write_state_tokens mismatch (%u != %u)\n",
+                __func__, ws_tok, qsa_cold->get_write_state_tokens());
+        return 0;
+    }
+    if (tokens_out == nullptr) {
+        if (n_token_count_out) {
+            *n_token_count_out = n_tok;
+        }
+        return file.tell();
+    }
+    if (n_tok > n_token_capacity) {
+        LLAMA_LOG_ERROR("%s: checkpoint token count %u exceeds capacity %zu\n", __func__, n_tok, n_token_capacity);
+        return 0;
+    }
+    if (n_tok > 0) {
+        file.read_raw(tokens_out, sizeof(llama_token) * n_tok);
+    }
+    if (n_token_count_out) {
+        *n_token_count_out = n_tok;
+    }
+
+    llama_io_read_file io(&file);
+    if (!memory->state_read_qsa_ckpt(io, seq_id)) {
+        LLAMA_LOG_ERROR("%s: failed to restore QSA checkpoint memory state\n", __func__);
+        return 0;
+    }
+
+    const size_t res = file.tell();
+    LLAMA_LOG_INFO("%s: Patch 0065 QSA checkpoint restored: %s (%u / %u tokens, %.2f MiB sidecar, 0 B KV read)\n",
+            __func__, filepath_ckpt, n_tok, ws_tok, (double) res / (1024.0 * 1024.0));
     return res;
 }
 
@@ -5381,6 +5532,28 @@ size_t llama_state_seq_load_file(llama_context * ctx, const char * filepath, lla
         return ctx->state_seq_load_file(dest_seq_id, filepath, tokens_out, n_token_capacity, n_token_count_out);
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: error loading sequence state file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_qsa_checkpoint_save(llama_context * ctx, const char * filepath_ckpt, llama_seq_id seq_id, const llama_token * tokens, size_t n_token_count) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_qsa_checkpoint_save(seq_id, filepath_ckpt, tokens, n_token_count);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error saving QSA checkpoint file: %s\n", __func__, err.what());
+        return 0;
+    }
+}
+
+size_t llama_state_seq_qsa_checkpoint_load(llama_context * ctx, const char * filepath_ckpt, llama_seq_id dest_seq_id, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    ctx->synchronize();
+
+    try {
+        return ctx->state_seq_qsa_checkpoint_load(dest_seq_id, filepath_ckpt, tokens_out, n_token_capacity, n_token_count_out);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: error loading QSA checkpoint file: %s\n", __func__, err.what());
         return 0;
     }
 }

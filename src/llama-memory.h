@@ -14,6 +14,7 @@ class llama_batch_allocr;
 
 class llama_io_write_i;
 class llama_io_read_i;
+class llama_qsa_cold_kv;
 
 struct llama_memory_params {
     // kv cache
@@ -156,6 +157,11 @@ struct llama_memory_i {
 
     virtual void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const = 0;
     virtual void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) = 0;
+
+    // Patch 0065: optional QSA cold KV write-through & lightweight sidecar checkpoint hooks
+    virtual llama_qsa_cold_kv * get_qsa_cold() const { return nullptr; }
+    virtual bool state_write_qsa_ckpt(llama_io_write_i & /*io*/, llama_seq_id /*seq_id*/) const { return false; }
+    virtual bool state_read_qsa_ckpt (llama_io_read_i  & /*io*/, llama_seq_id /*seq_id*/) { return false; }
 };
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

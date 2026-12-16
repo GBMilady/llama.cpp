@@ -17,6 +17,12 @@ public:
     // bytes written so far
     virtual size_t n_bytes() = 0;
 
+    // Patch 0065: optional underlying file hooks for zero-copy write-through .state finalize
+    virtual int          file_fd()   const { return -1; }
+    virtual int64_t      file_tell() const { return -1; }
+    virtual const char * file_path() const { return nullptr; }
+    virtual bool         file_skip(size_t /*size*/) { return false; }
+
     void write_string(const std::string & str);
 };
 

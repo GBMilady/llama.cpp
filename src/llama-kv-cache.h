@@ -224,6 +224,9 @@ public:
 
     // Tiered Neural-Index QSA cold KV (Patch 0021)
     bool is_cold_kv() const;
+    llama_qsa_cold_kv * get_qsa_cold() const override { return qsa_cold.get(); }
+    void state_write_meta_only(llama_io_write_i & io, llama_seq_id seq_id) const;
+    void state_read_meta_only (llama_io_read_i  & io, llama_seq_id seq_id, slot_info_vec_t * sinfos_out = nullptr);
     bool has_cold_slab() const { return cold_slab_size > 0; }
     uint32_t get_cold_slab_size() const { return cold_slab_size; }
     ggml_tensor * cold_kv_step(ggml_context * ctx, ggml_tensor * sel_rows, ggml_tensor * k_cur, ggml_tensor * v_cur, ggml_tensor * k_idxs, int32_t il, ggml_tensor * spec_top_k_next = nullptr) const;

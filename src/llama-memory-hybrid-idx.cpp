@@ -367,6 +367,47 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     }
 }
 
+llama_qsa_cold_kv * llama_memory_hybrid_idx::get_qsa_cold() const {
+    return get_mem_attn() ? get_mem_attn()->get_qsa_cold() : nullptr;
+}
+
+bool llama_memory_hybrid_idx::state_write_qsa_ckpt(llama_io_write_i & io, llama_seq_id seq_id) const {
+    if (!get_mem_attn() || !get_mem_recr()) {
+        return false;
+    }
+    get_mem_attn()->state_write_meta_only(io, seq_id);
+    get_mem_recr()->state_write(io, seq_id, 0);
+    if (mem_idx) {
+        mem_idx->state_write(io, seq_id, 0);
+    }
+    return true;
+}
+
+bool llama_memory_hybrid_idx::state_read_qsa_ckpt(llama_io_read_i & io, llama_seq_id seq_id) {
+    if (!get_mem_attn() || !get_mem_recr()) {
+        return false;
+    }
+    llama_kv_cache::slot_info_vec_t sinfos_attn;
+    try {
+        get_mem_attn()->state_read_meta_only(io, seq_id, mem_idx ? &sinfos_attn : nullptr);
+        get_mem_recr()->state_read(io, seq_id, 0);
+        if (mem_idx) {
+            mem_idx->state_read_sinfo(io, seq_id, 0, nullptr, &sinfos_attn);
+            if (!sinfos_attn.empty()) {
+                if (mem_idx->is_compact_idx()) {
+                    kpool_layout_invalidate(seq_id);
+                } else {
+                    mem_idx_stale_set(seq_id, 0);
+                }
+            }
+        }
+    } catch (...) {
+        state_drop(seq_id);
+        throw;
+    }
+    return true;
+}
+
 void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
     // dropped directly, not via seq_rm: the recurrent cache may refuse it and then only the other two get cleared
     if (seq_id < 0) {

@@ -73,6 +73,10 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    llama_qsa_cold_kv * get_qsa_cold() const override;
+    bool state_write_qsa_ckpt(llama_io_write_i & io, llama_seq_id seq_id) const override;
+    bool state_read_qsa_ckpt (llama_io_read_i  & io, llama_seq_id seq_id)       override;
+
     //
     // llama_memory_hybrid_idx specific API
     //

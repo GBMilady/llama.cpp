@@ -1289,15 +1289,31 @@ static __device__ __forceinline__ uint32_t li_float_to_ord(float f) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+// Patch 0062: Deterministic threshold-tie handling.
+// Strictly-greater candidates increment gt_cnt[ib]; ties at score == thresh are admitted up to tie_cap
+// (65,536 << max_cand = 524,288). Whenever gt_cnt[ib] >= k_top, no thresh-tie can enter top-k; whenever
+// gt_cnt[ib] < k_top && tie_cnt[ib] <= tie_cap, 100% of ties enter cand_idx and Stage 4 breaks ties
+// deterministically by ascending kv_pos. If gt_cnt[ib] < k_top && tie_cnt[ib] > tie_cap, Stage 3.5
+// (li_tie_rescue_q4_kernel) rescans ascending kv_pos to collect the exact lowest-kv_pos ties.
 static __device__ __forceinline__ void li_emit_candidate(
-        float score, int kv_pos, int ib, float thresh, int k_top, int max_cand,
-        int32_t * __restrict__ cand_cnt, int32_t * __restrict__ tie_cnt,
+        float score, int kv_pos, int ib, float thresh, int max_cand, int tie_cap,
+        int32_t * __restrict__ cand_cnt, int32_t * __restrict__ gt_cnt, int32_t * __restrict__ tie_cnt,
         int32_t * __restrict__ cand_idx, float * __restrict__ cand_val) {
-    if (score > thresh || (score == thresh && atomicAdd(&tie_cnt[ib], 1) < k_top)) {
+    if (score > thresh) {
+        atomicAdd(&gt_cnt[ib], 1);
         const int pos = atomicAdd(&cand_cnt[ib], 1);
         if (pos < max_cand) {
             cand_idx[(size_t) ib * max_cand + pos] = kv_pos;
             cand_val[(size_t) ib * max_cand + pos] = score;
+        }
+    } else if (score == thresh) {
+        const int tpos = atomicAdd(&tie_cnt[ib], 1);
+        if (tpos < tie_cap) {
+            const int pos = atomicAdd(&cand_cnt[ib], 1);
+            if (pos < max_cand) {
+                cand_idx[(size_t) ib * max_cand + pos] = kv_pos;
+                cand_val[(size_t) ib * max_cand + pos] = score;
+            }
         }
     }
 }
@@ -1320,10 +1336,11 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
         float head_bonus = 0.0f,
         const float * __restrict__ g_thresh = nullptr,
         int32_t * __restrict__ cand_cnt = nullptr,
+        int32_t * __restrict__ gt_cnt = nullptr,
         int32_t * __restrict__ tie_cnt = nullptr,
         int32_t * __restrict__ cand_idx = nullptr,
         float   * __restrict__ cand_val = nullptr,
-        int32_t k_top = 0,
+        int32_t tie_cap = 0,
         int32_t max_cand = 0) {
     constexpr int K_VECS_PER_BLOCK = THREADS_PER_BLOCK;
     constexpr int CHUNK_BYTES      = K_VECS_PER_BLOCK * 72;
@@ -1478,7 +1495,7 @@ static __global__ void lightning_indexer_kernel_q4_fp16x2_b1(
             }
             if constexpr (PRUNE_TOPK) {
                 if (i_kv >= bnd.x && i_kv < bnd.y) {
-                    li_emit_candidate(s, i_kv, 0, thresh_b0, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
+                    li_emit_candidate(s, i_kv, 0, thresh_b0, max_cand, tie_cap, cand_cnt, gt_cnt, tie_cnt, cand_idx, cand_val);
                 }
             } else if (M_bounds != nullptr) {
                 dst_base[i_kv] = (i_kv >= bnd.x && i_kv < bnd.y) ? s : -INFINITY;
@@ -1529,10 +1546,11 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
         float head_bonus = 0.0f,
         const float * __restrict__ g_thresh = nullptr,
         int32_t * __restrict__ cand_cnt = nullptr,
+        int32_t * __restrict__ gt_cnt = nullptr,
         int32_t * __restrict__ tie_cnt = nullptr,
         int32_t * __restrict__ cand_idx = nullptr,
         float   * __restrict__ cand_val = nullptr,
-        int32_t k_top = 0,
+        int32_t tie_cap = 0,
         int32_t max_cand = 0) {
     constexpr int N_HEAD            = 4;
     constexpr int MMA_M             = 16;
@@ -1781,10 +1799,10 @@ static __global__ void lightning_indexer_kernel_imma_q4_multi(
                     }
                     if constexpr (PRUNE_TOPK) {
                         if (kv_pos < n_kv && kv_pos >= bnd.x && kv_pos < bnd.y) {
-                            li_emit_candidate(s0, kv_pos, ib, thresh, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
+                            li_emit_candidate(s0, kv_pos, ib, thresh, max_cand, tie_cap, cand_cnt, gt_cnt, tie_cnt, cand_idx, cand_val);
                         }
                         if (kv_pos + 1 < n_kv && kv_pos + 1 >= bnd.x && kv_pos + 1 < bnd.y) {
-                            li_emit_candidate(s1, kv_pos + 1, ib, thresh, k_top, max_cand, cand_cnt, tie_cnt, cand_idx, cand_val);
+                            li_emit_candidate(s1, kv_pos + 1, ib, thresh, max_cand, tie_cap, cand_cnt, gt_cnt, tie_cnt, cand_idx, cand_val);
                         }
                         return;
                     }
@@ -3584,6 +3602,7 @@ static __global__ void li_seed_sample_q4_kernel(
         const int32_t * __restrict__ M_bounds,
         float   * __restrict__ seed_scores,
         int32_t * __restrict__ cand_cnt,
+        int32_t * __restrict__ gt_cnt,
         int32_t * __restrict__ tie_cnt,
         int64_t n_batch, int64_t n_kv, int32_t m_seed,
         size_t nbq1, size_t nbq2,
@@ -3596,6 +3615,7 @@ static __global__ void li_seed_sample_q4_kernel(
 
     if (blockIdx.x == 0 && tid < n_batch) {
         cand_cnt[tid] = 0;
+        gt_cnt[tid]   = 0;
         tie_cnt[tid]  = 0;
     }
 
@@ -3829,6 +3849,272 @@ static __global__ void li_extract_thresh_kernel(
     }
 }
 
+// Patch 0062: Stage 3.5 GPU-conditional deterministic tie-rescue (CUDA-Graph-safe, <1 us no-op when
+// gt_cnt[ib] >= k_top || tie_cnt[ib] <= tie_cap). In the rare overflow case where > tie_cap blocks tie at
+// g_thresh[ib] and fewer than k_top blocks are strictly greater, compacts the guaranteed-complete strictly-greater
+// set (<= k_top <= 2048) and rescans kv_pos in strictly ascending order to collect the exact lowest-kv_pos ties.
+static __global__ void li_tie_rescue_q4_kernel(
+        const float   * __restrict__ Q,
+        const char    * __restrict__ K,
+        const float   * __restrict__ W,
+        const int32_t * __restrict__ M_bounds,
+        const float   * __restrict__ g_thresh,
+        int32_t       * __restrict__ cand_cnt,
+        const int32_t * __restrict__ gt_cnt,
+        const int32_t * __restrict__ tie_cnt,
+        int32_t       * __restrict__ cand_idx,
+        float         * __restrict__ cand_val,
+        int64_t n_batch, int64_t n_kv,
+        int32_t k_top, int32_t max_cand, int32_t tie_cap,
+        size_t nbq1, size_t nbq2,
+        size_t nbk2,
+        size_t nbw1,
+        size_t nbm1,
+        float head_bonus) {
+    const int ib = blockIdx.x;
+    if (gt_cnt[ib] >= k_top || tie_cnt[ib] <= tie_cap) {
+        return;
+    }
+
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const float thresh = g_thresh[ib];
+    const int   n_raw  = cand_cnt[ib];
+    const int   n_cand = (n_raw < max_cand) ? n_raw : max_cand;
+
+    int32_t * idx_row = cand_idx + (size_t) ib * max_cand;
+    float   * val_row = cand_val + (size_t) ib * max_cand;
+
+    __shared__ int32_t s_gt_idx[2048];
+    __shared__ float   s_gt_val[2048];
+    __shared__ int32_t s_gt_out;
+    __shared__ int32_t s_eq_out;
+    __shared__ int32_t s_warp_cnt[8];
+    __shared__ float   w_s[4];
+    __shared__ int2    bnd_s;
+    __shared__ int     q8[4][4][8];
+    __shared__ float   q_dq[4][4];
+    __shared__ float   q_bias[4][4];
+    __shared__ half2   q_h2[4][64];
+
+    if (tid == 0) {
+        s_gt_out = 0;
+        s_eq_out = 0;
+        const int32_t * mb = (const int32_t *) ((const char *) M_bounds + ib * nbm1);
+        bnd_s = make_int2(mb[0], mb[1]);
+    }
+    if (tid < 4) {
+        w_s[tid] = ((const float *) ((const char *) W + ib * nbw1))[tid];
+    }
+    if (n_batch == 1) {
+        if (tid < 128) {
+            const int h  = tid >> 5;
+            const int i4 = tid & 31;
+            const float4 qv = ((const float4 *) ((const char *) Q + h * nbq1))[i4];
+            q_h2[h][2 * i4 + 0] = __floats2half2_rn(qv.x, qv.y);
+            q_h2[h][2 * i4 + 1] = __floats2half2_rn(qv.z, qv.w);
+        }
+    } else {
+        if (tid < 16) {
+            const int h = tid >> 2;
+            const int b = tid & 3;
+            const float4 * q4 = (const float4 *) ((const char *) Q + h * nbq1 + ib * nbq2) + b * 8;
+            float qf[32];
+            float amax = 0.0f;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const float4 v = q4[l];
+                qf[4 * l + 0] = v.x; amax = fmaxf(amax, fabsf(v.x));
+                qf[4 * l + 1] = v.y; amax = fmaxf(amax, fabsf(v.y));
+                qf[4 * l + 2] = v.z; amax = fmaxf(amax, fabsf(v.z));
+                qf[4 * l + 3] = v.w; amax = fmaxf(amax, fabsf(v.w));
+            }
+            const float dq  = amax * (1.0f / 127.0f);
+            const float idq = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+            int sum_q = 0;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                const int q0 = max(-127, min(127, __float2int_rn(qf[4 * l + 0] * idq)));
+                const int q1 = max(-127, min(127, __float2int_rn(qf[4 * l + 1] * idq)));
+                const int q2 = max(-127, min(127, __float2int_rn(qf[4 * l + 2] * idq)));
+                const int q3 = max(-127, min(127, __float2int_rn(qf[4 * l + 3] * idq)));
+                sum_q += q0 + q1 + q2 + q3;
+                q8[h][b][l] = (int) (
+                    ((uint32_t) (uint8_t) (int8_t) q0)         |
+                    (((uint32_t) (uint8_t) (int8_t) q1) << 8)  |
+                    (((uint32_t) (uint8_t) (int8_t) q2) << 16) |
+                    (((uint32_t) (uint8_t) (int8_t) q3) << 24));
+            }
+            q_dq[h][b]   = dq;
+            q_bias[h][b] = -8.0f * dq * (float) sum_q;
+        }
+    }
+    __syncthreads();
+
+    // Compact strictly-greater candidates (guaranteed <= k_top <= 2048 and complete because gt_cnt < k_top)
+    for (int i = tid; i < n_cand; i += 256) {
+        const float v = val_row[i];
+        if (v > thresh) {
+            const int pos = atomicAdd(&s_gt_out, 1);
+            if (pos < k_top) {
+                s_gt_idx[pos] = idx_row[i];
+                s_gt_val[pos] = v;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_gt = (s_gt_out < k_top) ? s_gt_out : k_top;
+    for (int i = tid; i < n_gt; i += 256) {
+        idx_row[i] = s_gt_idx[i];
+        val_row[i] = s_gt_val[i];
+    }
+    const int need = k_top - n_gt;
+    if (need <= 0) {
+        if (tid == 0) {
+            cand_cnt[ib] = n_gt;
+        }
+        return;
+    }
+
+    const int kv_lo = (bnd_s.x > 0) ? bnd_s.x : 0;
+    const int kv_hi = (bnd_s.y < (int) n_kv) ? bnd_s.y : (int) n_kv;
+    const half2 c1032 = __halves2half2(__ushort_as_half(0x6408u), __ushort_as_half(0x6408u));
+    const half2 hzero = __halves2half2(__ushort_as_half(0u), __ushort_as_half(0u));
+    __syncthreads();
+
+    for (int base = kv_lo; base < kv_hi; base += 256) {
+        if (s_eq_out >= need) {
+            break;
+        }
+        const int  i_kv     = base + tid;
+        const bool in_range = (i_kv < kv_hi);
+        bool is_eq = false;
+        float s    = -INFINITY;
+
+        if (in_range) {
+            const uint8_t * vec_ptr = (const uint8_t *) (K + (size_t) i_kv * nbk2);
+            if (n_batch == 1) {
+                float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint8_t * bp = vec_ptr + b * 18;
+                    const float d = __half2float(__ushort_as_half(*(const uint16_t *) bp));
+                    const uint16_t * q16 = (const uint16_t *) (bp + 2);
+                    const int d_base2 = b * 16;
+                    half2 s0 = hzero, s1 = hzero, s2 = hzero, s3 = hzero;
+#pragma unroll
+                    for (int l = 0; l < 8; ++l) {
+                        const uint32_t pair = (uint32_t) q16[l];
+                        const uint32_t lo_u = ((pair & 0x000Fu) | ((pair & 0x0F00u) << 8)) | 0x64006400u;
+                        const uint32_t hi_u = (((pair & 0x00F0u) >> 4) | ((pair & 0xF000u) << 4)) | 0x64006400u;
+                        const half2 vlo = __hsub2(*reinterpret_cast<const half2 *>(&lo_u), c1032);
+                        const half2 vhi = __hsub2(*reinterpret_cast<const half2 *>(&hi_u), c1032);
+                        const int ilo = d_base2 + l;
+                        const int ihi = ilo + 8;
+                        s0 = __hfma2(q_h2[0][ilo], vlo, __hfma2(q_h2[0][ihi], vhi, s0));
+                        s1 = __hfma2(q_h2[1][ilo], vlo, __hfma2(q_h2[1][ihi], vhi, s1));
+                        s2 = __hfma2(q_h2[2][ilo], vlo, __hfma2(q_h2[2][ihi], vhi, s2));
+                        s3 = __hfma2(q_h2[3][ilo], vlo, __hfma2(q_h2[3][ihi], vhi, s3));
+                    }
+                    const float2 f0 = __half22float2(s0);
+                    const float2 f1 = __half22float2(s1);
+                    const float2 f2 = __half22float2(s2);
+                    const float2 f3 = __half22float2(s3);
+                    acc0 = fmaf(f0.x + f0.y, d, acc0);
+                    acc1 = fmaf(f1.x + f1.y, d, acc1);
+                    acc2 = fmaf(f2.x + f2.y, d, acc2);
+                    acc3 = fmaf(f3.x + f3.y, d, acc3);
+                }
+                const float v0 = (acc0 > 0.0f ? acc0 : 0.0f) * w_s[0];
+                const float v1 = (acc1 > 0.0f ? acc1 : 0.0f) * w_s[1];
+                const float v2 = (acc2 > 0.0f ? acc2 : 0.0f) * w_s[2];
+                const float v3 = (acc3 > 0.0f ? acc3 : 0.0f) * w_s[3];
+                s = v0 + v1 + v2 + v3;
+                if (head_bonus != 0.0f) {
+                    s += head_bonus * fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
+                }
+            } else {
+                float dk[4];
+                int   kb0[4][4];
+                int   kb1[4][4];
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    const uint8_t * bp = vec_ptr + b * 18;
+                    dk[b] = __half2float(__ushort_as_half(*(const uint16_t *) bp));
+                    const uint16_t * q16 = (const uint16_t *) (bp + 2);
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const uint32_t u = (uint32_t) q16[2 * l] | ((uint32_t) q16[2 * l + 1] << 16);
+                        kb0[b][l] = (int) (u & 0x0F0F0F0Fu);
+                        kb1[b][l] = (int) ((u >> 4) & 0x0F0F0F0Fu);
+                    }
+                }
+                float vh[4];
+#pragma unroll
+                for (int h = 0; h < 4; ++h) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int b = 0; b < 4; ++b) {
+                        int dot = 0;
+#pragma unroll
+                        for (int l = 0; l < 4; ++l) {
+                            dot = __dp4a(q8[h][b][l],     kb0[b][l], dot);
+                            dot = __dp4a(q8[h][b][l + 4], kb1[b][l], dot);
+                        }
+                        acc = fmaf(dk[b], fmaf((float) dot, q_dq[h][b], q_bias[h][b]), acc);
+                    }
+                    vh[h] = (acc > 0.0f ? acc : 0.0f) * w_s[h];
+                }
+                // Pairwise tree matches lightning_indexer_kernel_imma_q4_multi __shfl_xor_sync(4/8) bit-for-bit
+                s = (vh[0] + vh[1]) + (vh[2] + vh[3]);
+                if (head_bonus != 0.0f) {
+                    s += head_bonus * fmaxf(fmaxf(vh[0], vh[1]), fmaxf(vh[2], vh[3]));
+                }
+            }
+            is_eq = (s == thresh);
+        }
+
+        const uint32_t eq_mask = __ballot_sync(0xFFFFFFFFu, is_eq);
+        if (lane == 0) {
+            s_warp_cnt[warp] = __popc(eq_mask);
+        }
+        __syncthreads();
+
+        int warp_off = 0;
+        int tile_tot = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int wc = s_warp_cnt[w];
+            if (w < warp) {
+                warp_off += wc;
+            }
+            tile_tot += wc;
+        }
+        const int base_eq = s_eq_out;
+        if (is_eq) {
+            const int lane_rank = __popc(eq_mask & ((1u << lane) - 1u));
+            const int eq_pos    = base_eq + warp_off + lane_rank;
+            if (eq_pos < need) {
+                idx_row[n_gt + eq_pos] = i_kv;
+                val_row[n_gt + eq_pos] = s;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            s_eq_out = base_eq + tile_tot;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        const int got = (s_eq_out < need) ? s_eq_out : need;
+        cand_cnt[ib] = n_gt + got;
+    }
+}
+
 static __global__ void li_finalize_topk_kernel(
         const int32_t * __restrict__ cand_cnt,
         const int32_t * __restrict__ cand_idx,
@@ -3865,11 +4151,13 @@ static __global__ void li_finalize_topk_kernel(
     __shared__ uint32_t s_prefix;
     __shared__ int      s_rem;
     __shared__ int      s_out;
+    __shared__ int      s_eq_total;
 
     if (tid == 0) {
-        s_prefix = 0u;
-        s_rem    = k_top;
-        s_out    = 0;
+        s_prefix   = 0u;
+        s_rem      = k_top;
+        s_out      = 0;
+        s_eq_total = 0;
     }
     __syncthreads();
 
@@ -3905,33 +4193,97 @@ static __global__ void li_finalize_topk_kernel(
     }
 
     const uint32_t thresh_ord = s_prefix;
-    // Pass A: strictly greater than threshold
+    // Pass A: strictly greater than threshold + count ties at threshold
     for (int i = tid; i < n_cand; i += blockDim.x) {
         const float v = val_row[i];
-        if (li_float_to_ord(v) > thresh_ord) {
+        const uint32_t ord = li_float_to_ord(v);
+        if (ord > thresh_ord) {
             const int pos = atomicAdd(&s_out, 1);
             if (pos < k_top) {
                 const int idx = idx_row[i];
                 tk_row[pos] = idx;
                 sc_row[idx] = v;
             }
+        } else if (ord == thresh_ord) {
+            atomicAdd(&s_eq_total, 1);
         }
     }
     __syncthreads();
 
-    // Pass B: equal to threshold up to k_top
-    for (int i = tid; i < n_cand; i += blockDim.x) {
-        const float v = val_row[i];
-        if (li_float_to_ord(v) == thresh_ord) {
-            const int pos = atomicAdd(&s_out, 1);
-            if (pos < k_top) {
-                const int idx = idx_row[i];
-                tk_row[pos] = idx;
-                sc_row[idx] = v;
+    // Pass B (Patch 0062): deterministic lowest-kv_pos tie-breaking when ties exceed remaining slots
+    const int n_gt     = s_out;
+    const int rem_eq   = k_top - n_gt;
+    const int eq_total = s_eq_total;
+    if (rem_eq > 0 && eq_total > 0) {
+        if (eq_total <= rem_eq) {
+            for (int i = tid; i < n_cand; i += blockDim.x) {
+                const float v = val_row[i];
+                if (li_float_to_ord(v) == thresh_ord) {
+                    const int pos = atomicAdd(&s_out, 1);
+                    if (pos < k_top) {
+                        const int idx = idx_row[i];
+                        tk_row[pos] = idx;
+                        sc_row[idx] = v;
+                    }
+                }
             }
+            __syncthreads();
+        } else {
+            // 4-pass MSB ascending radix select on unique kv_pos (uint32_t idx_row[i]) -> exact rem_eq-th smallest kv_pos
+            if (tid == 0) {
+                s_prefix = 0u;
+                s_rem    = rem_eq;
+            }
+            __syncthreads();
+
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                if (tid < 256) {
+                    hist[tid] = 0u;
+                }
+                __syncthreads();
+
+                const uint32_t prefix = s_prefix;
+                const uint32_t mask   = (shift == 24) ? 0u : (~0u << (shift + 8));
+                for (int i = tid; i < n_cand; i += blockDim.x) {
+                    if (li_float_to_ord(val_row[i]) == thresh_ord) {
+                        const uint32_t uidx = (uint32_t) idx_row[i];
+                        if ((uidx & mask) == prefix) {
+                            atomicAdd(&hist[(uidx >> shift) & 0xFFu], 1u);
+                        }
+                    }
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    int rem = s_rem;
+                    for (int b = 0; b < 256; ++b) {
+                        const int c = (int) hist[b];
+                        if (c >= rem) {
+                            s_prefix = prefix | ((uint32_t) b << shift);
+                            s_rem    = rem;
+                            break;
+                        }
+                        rem -= c;
+                    }
+                }
+                __syncthreads();
+            }
+
+            const uint32_t idx_cutoff = s_prefix;
+            for (int i = tid; i < n_cand; i += blockDim.x) {
+                const float v = val_row[i];
+                if (li_float_to_ord(v) == thresh_ord && (uint32_t) idx_row[i] <= idx_cutoff) {
+                    const int pos = atomicAdd(&s_out, 1);
+                    if (pos < k_top) {
+                        const int idx = idx_row[i];
+                        tk_row[pos] = idx;
+                        sc_row[idx] = v;
+                    }
+                }
+            }
+            __syncthreads();
         }
     }
-    __syncthreads();
 
     const int written = s_out;
     for (int i = written + tid; i < k_top; i += blockDim.x) {
@@ -4032,6 +4384,7 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
 
     constexpr int32_t M_SEED   = 131072;
     constexpr int32_t MAX_CAND = 524288;
+    constexpr int32_t TIE_CAP  = 65536;
 
     cudaStream_t stream = ctx.stream();
     const float head_bonus = get_li_head_bonus();
@@ -4040,13 +4393,14 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
     ggml_cuda_pool_alloc<int32_t> seed_top_idx(ctx.pool(), (size_t) n_batch * k_top);
     ggml_cuda_pool_alloc<float>   g_thresh(ctx.pool(), (size_t) n_batch);
     ggml_cuda_pool_alloc<int32_t> cand_cnt(ctx.pool(), (size_t) n_batch);
+    ggml_cuda_pool_alloc<int32_t> gt_cnt(ctx.pool(), (size_t) n_batch);
     ggml_cuda_pool_alloc<int32_t> tie_cnt(ctx.pool(), (size_t) n_batch);
     ggml_cuda_pool_alloc<int32_t> cand_idx(ctx.pool(), (size_t) n_batch * MAX_CAND);
     ggml_cuda_pool_alloc<float>   cand_val(ctx.pool(), (size_t) n_batch * MAX_CAND);
 
-    // Stage 1: Exact 65,536-block seed sample (16K tail + 49K strictly-increasing strided) + zero counters
+    // Stage 1: Exact 131,072-block seed sample (16K tail + 115K strictly-increasing strided) + zero counters
     li_seed_sample_q4_kernel<<<(M_SEED + 255) / 256, 256, 0, stream>>>(
-            q_d, k_d, w_d, mb_d, seed_scores.get(), cand_cnt.get(), tie_cnt.get(),
+            q_d, k_d, w_d, mb_d, seed_scores.get(), cand_cnt.get(), gt_cnt.get(), tie_cnt.get(),
             n_batch, n_kv, M_SEED,
             q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], head_bonus);
 
@@ -4069,7 +4423,7 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
             k->nb[2], k->nb[3],
             w->nb[3], m->nb[3], m->ne[3],
             head_bonus,
-            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
+            g_thresh.get(), cand_cnt.get(), gt_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), TIE_CAP, MAX_CAND);
     } else if (n_batch <= 4) {
         constexpr int K_VECS_PER_BLOCK = 64;
         constexpr int K_CHUNKS         = 8;
@@ -4084,7 +4438,7 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
             w->nb[1], w->nb[2], w->nb[3],
             m->nb[1], m->nb[2], m->nb[3], m->ne[3],
             head_bonus,
-            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
+            g_thresh.get(), cand_cnt.get(), gt_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), TIE_CAP, MAX_CAND);
     } else {
         constexpr int K_VECS_PER_BLOCK = 64;
         constexpr int K_CHUNKS         = 8;
@@ -4099,8 +4453,15 @@ void ggml_cuda_lightning_indexer_top_k_fused(ggml_backend_cuda_context & ctx, gg
             w->nb[1], w->nb[2], w->nb[3],
             m->nb[1], m->nb[2], m->nb[3], m->ne[3],
             head_bonus,
-            g_thresh.get(), cand_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), k_top, MAX_CAND);
+            g_thresh.get(), cand_cnt.get(), gt_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(), TIE_CAP, MAX_CAND);
     }
+
+    // Stage 3.5 (Patch 0062): GPU-conditional deterministic tie-rescue (<1 us no-op unless gt_cnt < k_top && tie_cnt > TIE_CAP)
+    li_tie_rescue_q4_kernel<<<(unsigned) n_batch, 256, 0, stream>>>(
+            q_d, k_d, w_d, mb_d, g_thresh.get(),
+            cand_cnt.get(), gt_cnt.get(), tie_cnt.get(), cand_idx.get(), cand_val.get(),
+            n_batch, n_kv, k_top, MAX_CAND, TIE_CAP,
+            q->nb[1], q->nb[2], k->nb[2], w->nb[1], m->nb[1], head_bonus);
 
     // Stage 4: Final 1-CTA-per-row MSB radix select over tiny survivor list -> writes top_k AND winning score[idx]!
     li_finalize_topk_kernel<<<(unsigned) n_batch, 512, 0, stream>>>(

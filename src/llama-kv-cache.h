@@ -224,6 +224,7 @@ public:
 
     // Tiered Neural-Index QSA cold KV (Patch 0021)
     bool is_cold_kv() const;
+    void check_cold_direct_gpu();
     llama_qsa_cold_kv * get_qsa_cold() const override { return qsa_cold.get(); }
     void state_write_meta_only(llama_io_write_i & io, llama_seq_id seq_id) const;
     void state_read_meta_only (llama_io_read_i  & io, llama_seq_id seq_id, slot_info_vec_t * sinfos_out = nullptr);

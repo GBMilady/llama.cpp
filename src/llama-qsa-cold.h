@@ -90,6 +90,10 @@ public:
     uint32_t get_kv_size()   const { return kv_size;   }
     bool     is_nvme_backed() const { return !fds.empty() || write_state_mode; }
 
+    // Patch 0070: Zero-callback direct-GPU identity-slab fast path when all active cells < slab_size
+    bool     is_direct_gpu_mode() const { return direct_gpu_mode; }
+    void     adopt_direct_gpu_slab();
+
     // Fused per-layer step:
     //   - Writes n_tokens from k_cur/v_cur (F32 [head_dim, n_head_kv, n_tokens]) into k_idxs (I64 [n_tokens])
     //   - Remaps sel_rows (I32 [n_res, n_groups]) -> dst_slab_rows (I32 [n_res, n_groups]),
@@ -392,6 +396,8 @@ private:
     size_t                   dma_job_count = 0;
 
     // Telemetry
+    bool     direct_gpu_allowed = false;
+    bool     direct_gpu_mode    = false;
     bool     stats_enabled = false;
     uint64_t stat_steps    = 0;
     uint64_t stat_hits     = 0;

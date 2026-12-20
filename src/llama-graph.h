@@ -442,6 +442,7 @@ public:
     const llama_cparams cparams;
 
     const llama_kv_cache_context * mctx;
+    bool built_cold_kv = false;
 };
 
 // V-less input for the KV cache

@@ -1858,7 +1858,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                                 st.reprobe_steps++;
                                 if (st.reprobe_steps >= 8) {
                                     const double mean_tps = ring_mean_tps();
-                                    if (st.ewma_ar_tps > 0.0 && mean_tps >= 1.05 * st.ewma_ar_tps) {
+                                    const double mean_tok = ring_mean_tok();
+                                    if ((st.ewma_ar_tps > 0.0 && mean_tps >= 1.05 * st.ewma_ar_tps) || mean_tok >= 2.2) {
                                         st.reprobing        = false;
                                         st.bypassed         = false;
                                         st.reprobe_interval = 48;
@@ -1874,7 +1875,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                                 const double mean_tps = ring_mean_tps();
                                 const double mean_tok = ring_mean_tok();
                                 if (st.ewma_ar_tps > 0.0) {
-                                    if (mean_tps < 0.92 * st.ewma_ar_tps) {
+                                    // Guard with mean_tok < 2.2 so external GPU contention (e.g. browser WebGPU)
+                                    // cannot false-trigger bypass while DFlash2 is genuinely accepting >= 2.2 tok/step!
+                                    if (mean_tps < 0.92 * st.ewma_ar_tps && mean_tok < 2.2) {
                                         st.bypassed      = true;
                                         st.bypass_rem    = st.reprobe_interval;
                                         st.spec_ring_cnt = 0;

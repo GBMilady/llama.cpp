@@ -616,6 +616,18 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
             dma_done_cv.notify_one();
         }
     });
+
+    // Patch 0070: Zero-callback direct-GPU identity-slab fast path while all active cells < slab_size
+    {
+        const char * env_direct = getenv("LLAMA_QSA_COLD_DIRECT_GPU");
+        const bool want_direct = (env_direct == nullptr || env_direct[0] == '\0') ? true : (atoi(env_direct) != 0);
+        direct_gpu_allowed = want_direct && !mmap_state_mode && !write_state_mode;
+        direct_gpu_mode    = direct_gpu_allowed;
+        if (direct_gpu_mode) {
+            LLAMA_LOG_INFO("%s: Patch 0070 direct-GPU fast path active for cells < %u (0 CPU callbacks until slab boundary)\n",
+                    __func__, slab_size);
+        }
+    }
 }
 
 llama_qsa_cold_kv::~llama_qsa_cold_kv() {
@@ -743,11 +755,32 @@ void llama_qsa_cold_kv::bind_layer_slab(uint32_t ikv, ggml_tensor * k_slab, ggml
     ls.v_base = try_host_accessible_ptr(v_slab);
 }
 
+void llama_qsa_cold_kv::adopt_direct_gpu_slab() {
+    if (!direct_gpu_mode) {
+        return;
+    }
+    direct_gpu_mode = false;
+    for (auto & ls : layers) {
+        for (uint32_t b = 0; b < n_slab_blocks; ++b) {
+            ls.blocks[b].slot       = (int32_t) b;
+            ls.blocks[b].cold_valid = 0;
+            ls.slots[b].block       = (int32_t) b;
+            ls.slots[b].pin_gen     = 0;
+            ls.slots[b].flags       = SLOT_DIRTY | SLOT_REF;
+        }
+        ls.free_cursor = n_slab_blocks;
+        ls.clock_hand  = 0;
+    }
+    LLAMA_LOG_INFO("%s: adopted %u direct-GPU identity slab cells into Tiered QSA (crossed slab boundary)\n",
+            __func__, slab_size);
+}
+
 void llama_qsa_cold_kv::clear() {
     wait_midcb();
     wait_async();
     wait_io_async();
     wait_dma_set_n();
+    direct_gpu_mode = direct_gpu_allowed;
     for (auto & ls : layers) {
         std::fill(ls.blocks.begin(), ls.blocks.end(), block_meta{});
         std::fill(ls.slots.begin(), ls.slots.end(), slot_meta{});
@@ -1081,6 +1114,8 @@ bool llama_qsa_cold_kv::attach_mmap_state(uint32_t ikv, bool is_v, int fd, uint6
     if (full_blocks == 0) {
         return false;
     }
+    direct_gpu_mode    = false;
+    direct_gpu_allowed = false;
     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
     const uint64_t need_end = file_off + (uint64_t) full_blocks * (uint64_t) BLOCK_CELLS * (uint64_t) row_bytes;
 
@@ -1200,6 +1235,26 @@ void llama_qsa_cold_kv::read_cell_range(uint32_t ikv, bool is_v, uint32_t cell_f
     }
     auto & ls = layers[ikv];
     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+
+    // Patch 0070: Direct-GPU identity-slab read path
+    if (direct_gpu_mode) {
+        const uint32_t slab_end = std::min<uint32_t>(cell_to, slab_size);
+        if (cell_from < slab_end) {
+            const size_t off = (size_t) cell_from * row_bytes;
+            const size_t len = (size_t) (slab_end - cell_from) * row_bytes;
+            if (!is_v) {
+                if (ls.k_base) memcpy(dst, ls.k_base + off, len);
+                else ggml_backend_tensor_get(ls.k_slab, dst, off, len);
+            } else {
+                if (ls.v_base) memcpy(dst, ls.v_base + off, len);
+                else ggml_backend_tensor_get(ls.v_slab, dst, off, len);
+            }
+        }
+        if (slab_end < cell_to) {
+            memset(dst + (size_t) (slab_end - cell_from) * row_bytes, 0, (size_t) (cell_to - slab_end) * row_bytes);
+        }
+        return;
+    }
 
     // Direct read path for write_state_mode (Patch 0065)
     if (write_state_mode) {
@@ -1350,6 +1405,23 @@ void llama_qsa_cold_kv::write_cell_range(uint32_t ikv, bool is_v, uint32_t cell_
     }
     auto & ls = layers[ikv];
     const size_t row_bytes = is_v ? v_row_bytes : k_row_bytes;
+
+    // Patch 0070: Direct-GPU identity-slab write path (stay zero-callback if within slab_size)
+    if (direct_gpu_mode) {
+        if (cell_to <= slab_size && !mmap_state_mode && !write_state_mode) {
+            const size_t off = (size_t) cell_from * row_bytes;
+            const size_t len = (size_t) (cell_to - cell_from) * row_bytes;
+            if (!is_v) {
+                if (ls.k_base) memcpy(ls.k_base + off, src, len);
+                else ggml_backend_tensor_set(ls.k_slab, src, off, len);
+            } else {
+                if (ls.v_base) memcpy(ls.v_base + off, src, len);
+                else ggml_backend_tensor_set(ls.v_slab, src, off, len);
+            }
+            return;
+        }
+        adopt_direct_gpu_slab();
+    }
 
     if (write_state_mode) {
 #if defined(__APPLE__) || defined(__linux__)

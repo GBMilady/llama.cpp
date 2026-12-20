@@ -1674,7 +1674,15 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
 }
 
 bool llama_kv_cache::is_cold_kv() const {
-    return qsa_cold != nullptr;
+    return qsa_cold != nullptr && !qsa_cold->is_direct_gpu_mode();
+}
+
+void llama_kv_cache::check_cold_direct_gpu() {
+    if (qsa_cold && qsa_cold->is_direct_gpu_mode() && cold_slab_size > 0) {
+        if (v_cells[0].used_max_p1() > cold_slab_size) {
+            qsa_cold->adopt_direct_gpu_slab();
+        }
+    }
 }
 
 ggml_tensor * llama_kv_cache::cold_kv_step(
@@ -3730,6 +3738,7 @@ bool llama_kv_cache_context::apply() {
     }
 
     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+    kv->check_cold_direct_gpu();
     n_kv      = kv->get_n_kv(sinfos[i_cur]);
     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
 

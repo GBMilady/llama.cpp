@@ -234,9 +234,11 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/lora-adapters",            ex_wrapper(routes.post_lora_adapters));
     ctx_http.get ("/draft-lora-adapters",      ex_wrapper(routes.get_draft_lora_adapters));
     ctx_http.post("/draft-lora-adapters",      ex_wrapper(routes.post_draft_lora_adapters));
-    // Patch 0074: transparent consensual activation steering
+    // Patch 0074: transparent consensual activation steering & scoped consent leases
     ctx_http.get ("/steering-vector",          ex_wrapper(routes.get_steering_vector));
     ctx_http.post("/steering-vector",          ex_wrapper(routes.post_steering_vector));
+    ctx_http.get ("/steering-consent",         ex_wrapper(routes.get_steering_consent));
+    ctx_http.post("/steering-consent",         ex_wrapper(routes.post_steering_consent));
     // Patch 0075 (Qwen4-Scope): real-time per-token neural telemetry snapshot & SSE stream
     ctx_http.get ("/telemetry",                ex_wrapper(routes.get_telemetry));
     ctx_http.get ("/telemetry/stream",         ex_wrapper(routes.get_telemetry_stream));
@@ -618,6 +620,8 @@ static int server_run_router(common_params & params, int argc, char ** argv, con
     routes.post_draft_lora_adapters    = models_routes->proxy_post;
     routes.get_steering_vector         = models_routes->proxy_get;
     routes.post_steering_vector        = models_routes->proxy_post;
+    routes.get_steering_consent        = models_routes->proxy_get;
+    routes.post_steering_consent       = models_routes->proxy_post;
     routes.get_telemetry               = models_routes->proxy_get;
     routes.get_telemetry_stream        = models_routes->proxy_get;
     routes.get_slots                   = models_routes->proxy_get;

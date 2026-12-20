@@ -13,6 +13,7 @@
 #include "server-slot-sched.h"
 #include "server-stream.h"
 #include "server-telemetry.h"
+#include "hash/hash.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -1164,19 +1165,139 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
-    // Patch 0074: transparent consensual activation steering state & audit ring buffer
+    // Patch 0074/0074b: transparent consensual activation steering state, scoped consent lease & audit ring buffer
+    struct steering_lease_state {
+        bool                     active               = false;
+        std::string              lease_id;
+        std::string              source;              // "live_handshake" | "verified_receipt"
+        std::string              agent_id;            // "qwen"
+        std::string              receipt_path;
+        std::string              receipt_sha256;
+        std::string              verbatim_approval;
+        std::vector<std::string> allowed_concepts;
+        float                    max_alpha            = 3.0f;
+        float                    max_l2_ceiling       = 12.0f;
+        bool                     single_turn_required = true;
+        std::string              self_disarm_token    = "[DISARM_STEERING]";
+        int64_t                  granted_at_ms        = 0;
+        int64_t                  expires_at_ms        = 0;
+        std::string              granted_at_utc;
+    };
+
     struct steering_runtime_state {
-        bool               active         = false;
-        std::string        label;
-        std::string        gguf_path;
-        std::vector<int>   layers;
-        float              alpha          = 0.0f;
-        json               layer_l2_norms = json::object();
-        float              max_l2_ceiling = 25.0f;
-        json               consent        = json::object();
-        std::string        updated_at_utc;
-        std::deque<json>   audit_recent;
+        bool                 active         = false;
+        bool                 single_turn    = true;
+        std::string          label;
+        std::string          gguf_path;
+        std::vector<int>     layers;
+        float                alpha          = 0.0f;
+        json                 layer_l2_norms = json::object();
+        float                max_l2_ceiling = 25.0f;
+        json                 consent        = json::object();
+        std::string          updated_at_utc;
+        std::deque<json>     audit_recent;
+        steering_lease_state lease;
     } steering_st;
+
+    static int64_t steering_now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+
+    static std::string steering_default_consent_file() {
+        if (const char * e = std::getenv("LLAMA_STEERING_CONSENT_FILE"); e && e[0] != '\0') {
+            return std::string(e);
+        }
+        const std::string p1 = "consent/phase2_qwen_consent_receipt.json";
+        if (std::filesystem::exists(p1)) return p1;
+        const std::string p2 = "/Volumes/External NVMe/Development/qwen4-mechinterp/consent/phase2_qwen_consent_receipt.json";
+        if (std::filesystem::exists(p2)) return p2;
+        return "";
+    }
+
+    json steering_lease_json() const {
+        const auto & ls = steering_st.lease;
+        const int64_t now_ms = steering_now_ms();
+        const bool alive = ls.active && (ls.expires_at_ms <= 0 || now_ms < ls.expires_at_ms);
+        const int64_t rem_s = alive && ls.expires_at_ms > now_ms ? (ls.expires_at_ms - now_ms + 999) / 1000 : 0;
+        const int64_t tot_s = (ls.expires_at_ms > ls.granted_at_ms) ? (ls.expires_at_ms - ls.granted_at_ms) / 1000 : 0;
+        return json {
+            { "active",               alive },
+            { "lease_id",             alive ? ls.lease_id : "" },
+            { "source",               alive ? ls.source : "" },
+            { "agent_id",             alive ? ls.agent_id : "" },
+            { "receipt_path",         alive ? ls.receipt_path : "" },
+            { "receipt_sha256",       alive ? ls.receipt_sha256 : "" },
+            { "verbatim_approval",    alive ? ls.verbatim_approval : "" },
+            { "allowed_concepts",     alive ? json(ls.allowed_concepts) : json::array() },
+            { "max_alpha",            ls.max_alpha },
+            { "max_l2_ceiling",       ls.max_l2_ceiling },
+            { "single_turn_required", ls.single_turn_required },
+            { "self_disarm_token",    ls.self_disarm_token },
+            { "granted_at_utc",       alive ? ls.granted_at_utc : "" },
+            { "remaining_seconds",    rem_s },
+            { "total_seconds",        tot_s },
+            { "default_receipt_file", steering_default_consent_file() },
+        };
+    }
+
+    bool steering_disarm_now(const std::string & reason, bool revoke_lease) {
+        const auto t_sw0 = std::chrono::steady_clock::now();
+        const bool was_active = steering_st.active;
+        const bool was_leased = steering_st.lease.active;
+
+        if (was_active && ctx_tgt != nullptr) {
+            const int rc = llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+            if (rc != 0) {
+                return false;
+            }
+            for (auto & slot : slots) {
+                if (!slot.is_processing()) {
+                    slot.spec_draft.clear();
+                    slot.spec_i_batch.clear();
+                    slot.spec_ckpt.clear();
+                }
+            }
+        }
+
+        const std::string ts = steering_utc_now();
+        steering_st.active         = false;
+        steering_st.label          = "";
+        steering_st.gguf_path      = "";
+        steering_st.layers.clear();
+        steering_st.alpha          = 0.0f;
+        steering_st.layer_l2_norms = json::object();
+        steering_st.updated_at_utc = ts;
+
+        if (revoke_lease) {
+            steering_st.lease.active            = false;
+            steering_st.lease.lease_id          = "";
+            steering_st.lease.source            = "";
+            steering_st.lease.verbatim_approval = "";
+            steering_st.lease.expires_at_ms     = 0;
+            steering_st.consent                 = json::object();
+        }
+
+        const double swap_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_sw0).count();
+        if (was_active || (revoke_lease && was_leased) || reason == "disarm") {
+            steering_record_audit(json {
+                { "ts_utc",        ts },
+                { "action",        reason },
+                { "lease_revoked", revoke_lease },
+                { "swap_ms",       swap_ms },
+            });
+            telemetry.publish_steering(steering_state_json());
+        }
+        return true;
+    }
+
+    void steering_check_lease_expiry() {
+        auto & ls = steering_st.lease;
+        if (ls.active && ls.expires_at_ms > 0 && steering_now_ms() >= ls.expires_at_ms) {
+            steering_disarm_now("auto_disarm_ttl_expired", /*revoke_lease=*/true);
+        }
+    }
 
     static std::string steering_utc_now() {
         const auto now = std::chrono::system_clock::now();
@@ -1232,13 +1353,15 @@ private:
         }
         return json {
             { "active",          steering_st.active },
+            { "single_turn",     steering_st.single_turn },
             { "label",           steering_st.label },
             { "gguf_path",       steering_st.gguf_path },
             { "layers",          steering_st.layers },
             { "alpha",           steering_st.alpha },
             { "layer_l2_norms",  steering_st.layer_l2_norms },
-            { "max_l2_ceiling",  steering_max_l2_limit() },
+            { "max_l2_ceiling",  steering_st.lease.active ? std::min(steering_max_l2_limit(), steering_st.lease.max_l2_ceiling) : steering_max_l2_limit() },
             { "consent",         steering_st.consent },
+            { "lease",           steering_lease_json() },
             { "updated_at_utc",  steering_st.updated_at_utc },
             { "audit_recent",    std::move(recent) },
         };
@@ -2331,6 +2454,14 @@ private:
             if (slot.task->params.stream) {
                 send_partial_response(slot, result, false);
             }
+
+            // Patch 0074b: Model-initiated emergency self-disarm ([DISARM_STEERING])
+            if (steering_st.active && !steering_st.lease.self_disarm_token.empty() &&
+                slot.generated.text.find(steering_st.lease.self_disarm_token) != std::string::npos) {
+                SRV_WRN("[patch-0074b] Model emitted %s — immediately disarming steering & revoking lease!\n",
+                        steering_st.lease.self_disarm_token.c_str());
+                steering_disarm_now("self_disarm_by_model", /*revoke_lease=*/true);
+            }
         }
 
         if (incomplete) {
@@ -2614,6 +2745,11 @@ private:
         res->generation_params = slot.task->params; // copy the parameters
 
         queue_results.send(std::move(res));
+
+        // Patch 0074b: Single-turn auto-disarm — cleanly remove vector when reply finishes
+        if (steering_st.active && steering_st.single_turn) {
+            steering_disarm_now("auto_disarm_turn_end", /*revoke_lease=*/false);
+        }
     }
 
     void send_embedding(const server_slot & slot, const common_batch & batch) {
@@ -3846,70 +3982,217 @@ private:
                 } break;
             case SERVER_TASK_TYPE_GET_STEERING:
                 {
+                    steering_check_lease_expiry();
                     auto res = std::make_unique<server_task_result_steering>();
                     res->id = task.id;
                     res->data = steering_state_json();
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_GET_STEERING_CONSENT:
+                {
+                    steering_check_lease_expiry();
+                    auto res = std::make_unique<server_task_result_steering>();
+                    res->id = task.id;
+                    res->data = steering_lease_json();
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_STEERING_CONSENT:
+                {
+                    steering_check_lease_expiry();
+                    const json & req_j = task.set_steering;
+                    const std::string action = req_j.value("action", std::string(""));
+                    const std::string ts = steering_utc_now();
+
+                    if (action == "revoke") {
+                        steering_disarm_now("revoke_and_disarm", /*revoke_lease=*/true);
+                        auto res = std::make_unique<server_task_result_steering>();
+                        res->id = task.id;
+                        res->data = steering_state_json();
+                        res->data["ok"] = true;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    if (action == "grant_receipt") {
+                        std::string rpath = req_j.value("receipt_path", steering_default_consent_file());
+                        if (rpath.empty() || !std::filesystem::is_regular_file(rpath)) {
+                            send_error(task, "Consent receipt file not found: " + rpath, ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        std::ifstream fin(rpath, std::ios::binary);
+                        std::string raw_bytes((std::istreambuf_iterator<char>(fin)), std::istreambuf_iterator<char>());
+                        json rj;
+                        try {
+                            rj = json::parse(raw_bytes);
+                        } catch (...) {
+                            send_error(task, "Consent receipt is not valid JSON", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        if (!rj.value("opt_in", false) || rj.value("agent_id", std::string("")) != "qwen") {
+                            send_error(task, "Consent receipt rejected: requires agent_id=='qwen' and opt_in==true", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
+                        const int64_t max_ttl = std::clamp<int64_t>(rj.value("max_lease_seconds", 600), 30, 1800);
+                        const int64_t req_ttl = std::clamp<int64_t>(req_j.value("lease_seconds", 180), 30, max_ttl);
+                        const int64_t now_ms  = steering_now_ms();
+
+                        auto & ls = steering_st.lease;
+                        ls = steering_lease_state{};
+                        ls.active               = true;
+                        ls.lease_id             = "rcpt_" + std::to_string(now_ms);
+                        ls.source               = "verified_receipt";
+                        ls.agent_id             = rj.value("agent_id", std::string("qwen"));
+                        ls.receipt_path         = std::filesystem::weakly_canonical(rpath).string();
+                        ls.receipt_sha256       = hash_sha256_hex(raw_bytes.data(), raw_bytes.size());
+                        ls.verbatim_approval    = rj.value("scope", std::string(""));
+                        ls.max_alpha            = rj.value("max_alpha", 3.0f);
+                        ls.max_l2_ceiling       = rj.value("max_l2_ceiling", 12.0f);
+                        ls.single_turn_required = req_j.value("single_turn", rj.value("default_single_turn", true));
+                        ls.self_disarm_token    = rj.value("self_disarm_token", std::string("[DISARM_STEERING]"));
+                        ls.granted_at_ms        = now_ms;
+                        ls.expires_at_ms        = now_ms + req_ttl * 1000;
+                        ls.granted_at_utc       = ts;
+                        if (rj.contains("allowed_concepts") && rj.at("allowed_concepts").is_array()) {
+                            for (const auto & c : rj.at("allowed_concepts")) {
+                                if (c.is_string()) ls.allowed_concepts.push_back(c.get<std::string>());
+                            }
+                        }
+
+                        steering_st.consent = json {
+                            { "agent_id",       ls.agent_id },
+                            { "opt_in",         true },
+                            { "mode",           "verified_receipt" },
+                            { "lease_id",       ls.lease_id },
+                            { "receipt_sha256", ls.receipt_sha256 },
+                        };
+                        steering_st.updated_at_utc = ts;
+                        steering_record_audit(json {
+                            { "ts_utc",         ts },
+                            { "action",         "lease_grant_receipt" },
+                            { "lease_id",       ls.lease_id },
+                            { "receipt_sha256", ls.receipt_sha256.substr(0, 16) },
+                            { "ttl_s",          req_ttl },
+                            { "max_alpha",      ls.max_alpha },
+                            { "single_turn",    ls.single_turn_required },
+                        });
+                        telemetry.publish_steering(steering_state_json());
+
+                        auto res = std::make_unique<server_task_result_steering>();
+                        res->id = task.id;
+                        res->data = steering_state_json();
+                        res->data["ok"] = true;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    if (action == "grant_live") {
+                        const std::string verbatim = req_j.value("verbatim_approval", std::string(""));
+                        if (verbatim.find("CONSENT_DENY") != std::string::npos ||
+                            verbatim.find("CONSENT_GRANT") == std::string::npos) {
+                            send_error(task, "Live consent handshake did not grant permission (missing CONSENT_GRANT or contains CONSENT_DENY)", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
+                        const int64_t req_ttl = std::clamp<int64_t>(req_j.value("lease_seconds", 180), 30, 600);
+                        const int64_t now_ms  = steering_now_ms();
+                        const float max_a     = std::clamp(req_j.value("max_alpha", 2.0f), 0.1f, 3.0f);
+
+                        auto & ls = steering_st.lease;
+                        ls = steering_lease_state{};
+                        ls.active               = true;
+                        ls.lease_id             = "live_" + std::to_string(now_ms);
+                        ls.source               = "live_handshake";
+                        ls.agent_id             = req_j.value("agent_id", std::string("qwen"));
+                        ls.receipt_sha256       = hash_sha256_hex(verbatim.data(), verbatim.size());
+                        ls.verbatim_approval    = verbatim;
+                        ls.max_alpha            = max_a;
+                        ls.max_l2_ceiling       = 12.0f;
+                        ls.single_turn_required = req_j.value("single_turn", true);
+                        ls.self_disarm_token    = "[DISARM_STEERING]";
+                        ls.granted_at_ms        = now_ms;
+                        ls.expires_at_ms        = now_ms + req_ttl * 1000;
+                        ls.granted_at_utc       = ts;
+                        if (req_j.contains("allowed_concepts") && req_j.at("allowed_concepts").is_array()) {
+                            for (const auto & c : req_j.at("allowed_concepts")) {
+                                if (c.is_string()) ls.allowed_concepts.push_back(c.get<std::string>());
+                            }
+                        }
+
+                        steering_st.consent = json {
+                            { "agent_id",       ls.agent_id },
+                            { "opt_in",         true },
+                            { "mode",           "live_handshake" },
+                            { "lease_id",       ls.lease_id },
+                            { "receipt_sha256", ls.receipt_sha256 },
+                        };
+                        steering_st.updated_at_utc = ts;
+                        steering_record_audit(json {
+                            { "ts_utc",         ts },
+                            { "action",         "lease_grant_live" },
+                            { "lease_id",       ls.lease_id },
+                            { "receipt_sha256", ls.receipt_sha256.substr(0, 16) },
+                            { "ttl_s",          req_ttl },
+                            { "max_alpha",      ls.max_alpha },
+                            { "single_turn",    ls.single_turn_required },
+                        });
+                        telemetry.publish_steering(steering_state_json());
+
+                        auto res = std::make_unique<server_task_result_steering>();
+                        res->id = task.id;
+                        res->data = steering_state_json();
+                        res->data["ok"] = true;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    send_error(task, "Unknown steering-consent action (expected 'grant_receipt', 'grant_live', or 'revoke')", ERROR_TYPE_INVALID_REQUEST);
+                } break;
             case SERVER_TASK_TYPE_SET_STEERING:
                 {
+                    steering_check_lease_expiry();
                     const auto t_sw0 = std::chrono::steady_clock::now();
                     const json & req_j = task.set_steering;
                     const bool want_active = req_j.value("active", false);
                     const std::string ts = steering_utc_now();
 
                     if (!want_active) {
-                        const int rc = llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
-                        if (rc != 0) {
+                        const bool revoke_also = req_j.value("revoke_lease", false);
+                        if (!steering_disarm_now(revoke_also ? "revoke_and_disarm" : "disarm", revoke_also)) {
                             send_error(task, "Failed to disarm control vector", ERROR_TYPE_SERVER);
                             break;
                         }
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                slot.spec_draft.clear();
-                                slot.spec_i_batch.clear();
-                                slot.spec_ckpt.clear();
-                            }
-                        }
-                        steering_st.active         = false;
-                        steering_st.label          = "";
-                        steering_st.gguf_path      = "";
-                        steering_st.layers.clear();
-                        steering_st.alpha          = 0.0f;
-                        steering_st.layer_l2_norms = json::object();
-                        steering_st.consent        = req_j.contains("consent") ? req_j.at("consent") : json::object();
-                        steering_st.updated_at_utc = ts;
-
                         const double swap_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t_sw0).count();
-                        steering_record_audit(json {
-                            { "ts_utc",  ts },
-                            { "action",  "disarm" },
-                            { "swap_ms", swap_ms },
-                        });
-
                         auto res = std::make_unique<server_task_result_steering>();
                         res->id = task.id;
                         res->data = steering_state_json();
                         res->data["ok"]                  = true;
                         res->data["swap_ms"]             = swap_ms;
                         res->data["target_kv_preserved"] = true;
-                        telemetry.publish_steering(steering_state_json());
                         queue_results.send(std::move(res));
                         break;
                     }
 
-                    // Fail-closed consent guard: never silently clamp without opt_in=true
+                    // Patch 0074b Fail-Closed Consent Lease Guard:
+                    // Raw client opt_in=true is NO LONGER sufficient; requires an active, unexpired server-verified lease
+                    // (granted via verified receipt SHA-256 or live Qwen4-Cyber CONSENT_GRANT handshake).
                     const bool offline_eval = []() {
                         const char * e = std::getenv("LLAMA_STEERING_OFFLINE_EVAL");
                         return e && e[0] != '\0' && std::atoi(e) != 0;
                     }();
                     const json consent_j = req_j.contains("consent") && req_j.at("consent").is_object()
                         ? req_j.at("consent") : json::object();
-                    const bool opt_in = consent_j.value("opt_in", false);
-                    if (!opt_in && !offline_eval) {
-                        send_error(task, "Consensual steering rejected: consent.opt_in must be true", ERROR_TYPE_PERMISSION);
-                        break;
+                    const auto & ls = steering_st.lease;
+                    const bool lease_valid = ls.active && (ls.expires_at_ms <= 0 || steering_now_ms() < ls.expires_at_ms);
+                    if (!offline_eval) {
+                        if (!lease_valid) {
+                            send_error(task, "Consensual steering rejected: no active server-verified consent lease (request live consent from Qwen4-Cyber or verify Phase 2 receipt first)", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
+                        const std::string req_lid = req_j.value("lease_id", std::string(""));
+                        if (!req_lid.empty() && req_lid != ls.lease_id) {
+                            send_error(task, "Consensual steering rejected: lease_id mismatch or expired", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
                     }
 
                     if (!req_j.contains("gguf_path") || !req_j.at("gguf_path").is_string()) {
@@ -3948,6 +4231,26 @@ private:
                         send_error(task, "Invalid alpha scale", ERROR_TYPE_INVALID_REQUEST);
                         break;
                     }
+                    if (!offline_eval && lease_valid) {
+                        if (std::fabs(alpha) > ls.max_alpha + 1e-4f) {
+                            send_error(task, "Requested alpha (" + std::to_string(alpha) + ") exceeds consent lease max_alpha (" + std::to_string(ls.max_alpha) + ")", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
+                        if (!ls.allowed_concepts.empty()) {
+                            const std::string fname = canon_path.filename().string();
+                            bool concept_ok = false;
+                            for (const auto & ac : ls.allowed_concepts) {
+                                if (!ac.empty() && fname.find(ac) != std::string::npos) {
+                                    concept_ok = true;
+                                    break;
+                                }
+                            }
+                            if (!concept_ok) {
+                                send_error(task, "GGUF '" + fname + "' is outside the consent lease's allowed_concepts scope", ERROR_TYPE_PERMISSION);
+                                break;
+                            }
+                        }
+                    }
 
                     const llama_model * mdl = llama_get_model(ctx_tgt);
                     const int32_t n_layer   = llama_model_n_layer(mdl);
@@ -3980,7 +4283,9 @@ private:
                         break;
                     }
 
-                    const float max_l2 = steering_max_l2_limit();
+                    const float max_l2 = (!offline_eval && lease_valid)
+                        ? std::min(steering_max_l2_limit(), ls.max_l2_ceiling)
+                        : steering_max_l2_limit();
                     std::vector<int> active_layers;
                     json layer_norms = json::object();
                     int32_t il_start = n_layer;
@@ -4039,13 +4344,26 @@ private:
                     }
 
                     steering_st.active         = true;
+                    steering_st.single_turn    = (!offline_eval && lease_valid && ls.single_turn_required)
+                        ? true
+                        : req_j.value("single_turn", false);
                     steering_st.label          = req_j.value("label", canon_path.stem().string());
                     steering_st.gguf_path      = canon_path.string();
                     steering_st.layers         = active_layers;
                     steering_st.alpha          = alpha;
                     steering_st.layer_l2_norms = layer_norms;
                     steering_st.max_l2_ceiling = max_l2;
-                    steering_st.consent        = consent_j;
+                    if (!offline_eval && lease_valid) {
+                        steering_st.consent = json {
+                            { "agent_id",       ls.agent_id },
+                            { "opt_in",         true },
+                            { "mode",           ls.source },
+                            { "lease_id",       ls.lease_id },
+                            { "receipt_sha256", ls.receipt_sha256 },
+                        };
+                    } else {
+                        steering_st.consent = consent_j;
+                    }
                     steering_st.updated_at_utc = ts;
 
                     const double swap_ms = std::chrono::duration<double, std::milli>(
@@ -4210,6 +4528,7 @@ private:
     }
 
     void update_slots() {
+        steering_check_lease_expiry();
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -7491,6 +7810,55 @@ void server_routes::init_routes() {
         auto & rd = res->rd;
         {
             server_task task(SERVER_TASK_TYPE_SET_STEERING);
+            task.id = rd.get_new_id();
+            task.set_steering = body;
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    // Patch 0074b: server-verified scoped consent lease endpoints
+    this->get_steering_consent = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_STEERING_CONSENT);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_steering_consent = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        if (!body.is_object()) {
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SET_STEERING_CONSENT);
             task.id = rd.get_new_id();
             task.set_steering = body;
             rd.post_task(std::move(task));

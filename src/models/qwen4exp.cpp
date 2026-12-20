@@ -4,8 +4,11 @@
 #include "llama-memory-recurrent.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1699,6 +1702,153 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
 //   mixed_n = (t[p]*m[0]) ^ ... ^ (t[p-n+1]*m[n-1]);  row = mixed_n % vocab[h] + offset[h]
 // The hash runs host-side because ggml has no int64 and no xor. EOS resets the window.
 
+// Patch 0067: 44 MB lock-free direct-mapped seqlock row cache over TENSOR_READ_LAZY
+// per_layer_token_embd.weight (11.52 GB IQ4_NL on Qwen4-35B-A3B, 72 B/row).
+// Eliminates repeated NVMe page faults without wiring the 11.52 GB shard AND eliminates
+// the Layer-1 CPU ggml_get_rows graph split by uploading dequantized F32 rows directly.
+namespace {
+
+static constexpr size_t QWEN4_PLE_MAX_ROW_BYTES = 76; // IQ4_NL[128]=72B, IQ4_XS[128]=68B, Q4_0[128]=72B
+
+struct qwen4exp_ple_slot {
+    std::atomic<uint32_t> seq{0};    // even = stable, odd = writer active
+    int32_t               row_id{-1};
+    uint8_t               data[QWEN4_PLE_MAX_ROW_BYTES];
+};
+static_assert(sizeof(qwen4exp_ple_slot) == 84, "84 B x 524,288 slots = 44.04 MB");
+
+struct qwen4exp_ple_row_cache {
+    std::vector<qwen4exp_ple_slot> slots;
+    uint32_t                       mask       = 0;
+    std::atomic<const void *>      owner_data { nullptr };
+    size_t                         owner_nb1  = 0;
+    ggml_type                      owner_type = GGML_TYPE_COUNT;
+    std::mutex                     init_mtx;
+
+    std::atomic<uint64_t> n_hits   { 0 };
+    std::atomic<uint64_t> n_misses { 0 };
+
+    static inline uint32_t hash_row(int32_t row_id) {
+        uint64_t h = (uint64_t) (uint32_t) row_id * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        return (uint32_t) (h ^ (h >> 31));
+    }
+
+    static bool stats_enabled() {
+        static const bool en = []() {
+            const char * env = std::getenv("LLAMA_PLE_CACHE_STATS");
+            return env && env[0] != '\0' && std::atoi(env) != 0;
+        }();
+        return en;
+    }
+
+    ~qwen4exp_ple_row_cache() {
+        if (stats_enabled()) {
+            const uint64_t h = n_hits.load(std::memory_order_relaxed);
+            const uint64_t m = n_misses.load(std::memory_order_relaxed);
+            const uint64_t tot = h + m;
+            if (tot > 0) {
+                LLAMA_LOG_INFO("qwen4exp_ple_row_cache: slots=%zu (%.2f MB) hits=%" PRIu64 " misses=%" PRIu64 " hit_rate=%.2f%%\n",
+                        slots.size(), (double) (slots.size() * sizeof(qwen4exp_ple_slot)) / 1e6,
+                        h, m, 100.0 * (double) h / (double) tot);
+            }
+        }
+    }
+
+    void ensure_owner(const ggml_tensor * ple) {
+        if (owner_data.load(std::memory_order_acquire) == ple->data &&
+            owner_nb1 == ple->nb[1] && owner_type == ple->type && !slots.empty()) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(init_mtx);
+        if (owner_data.load(std::memory_order_relaxed) == ple->data &&
+            owner_nb1 == ple->nb[1] && owner_type == ple->type && !slots.empty()) {
+            return;
+        }
+        if (slots.empty()) {
+            int bits = 19; // 524,288 slots * 84 B = 44.04 MB
+            if (const char * env = std::getenv("LLAMA_PLE_CACHE_SLOTS_LOG2")) {
+                const int v = std::atoi(env);
+                if (v >= 14 && v <= 22) {
+                    bits = v;
+                }
+            }
+            const size_t n_slots = (size_t) 1u << bits;
+            slots = std::vector<qwen4exp_ple_slot>(n_slots);
+            mask  = (uint32_t) (n_slots - 1u);
+            LLAMA_LOG_INFO("%s: initialized lock-free seqlock PLE row cache: %zu slots (%.2f MB, row_bytes=%zu, type=%s)\n",
+                    __func__, n_slots, (double) (n_slots * sizeof(qwen4exp_ple_slot)) / 1e6,
+                    ggml_row_size(ple->type, ple->ne[0]), ggml_type_name(ple->type));
+        } else {
+            for (auto & s : slots) {
+                s.row_id = -1;
+                s.seq.store(0u, std::memory_order_relaxed);
+            }
+        }
+        owner_nb1  = ple->nb[1];
+        owner_type = ple->type;
+        owner_data.store(ple->data, std::memory_order_release);
+    }
+
+    inline bool try_read(int32_t row_id, uint8_t * dst, size_t row_bytes) const {
+        const auto & s = slots[hash_row(row_id) & mask];
+        const uint32_t s1 = s.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u || s.row_id != row_id) {
+            return false;
+        }
+        std::memcpy(dst, s.data, row_bytes);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = s.seq.load(std::memory_order_relaxed);
+        return s1 == s2;
+    }
+
+    inline void insert(int32_t row_id, const uint8_t * src, size_t row_bytes) {
+        auto & s = slots[hash_row(row_id) & mask];
+        uint32_t s1 = s.seq.load(std::memory_order_relaxed);
+        if ((s1 & 1u) != 0u) {
+            return; // concurrent writer active: wait-free skip
+        }
+        if (!s.seq.compare_exchange_strong(s1, s1 + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
+            return;
+        }
+        s.row_id = row_id;
+        std::memcpy(s.data, src, row_bytes);
+        s.seq.store(s1 + 2u, std::memory_order_release);
+    }
+};
+
+static qwen4exp_ple_row_cache & get_qwen4exp_ple_cache() {
+    static qwen4exp_ple_row_cache cache;
+    return cache;
+}
+
+static bool qwen4exp_ple_cache_eligible(const ggml_tensor * ple) {
+    static const bool enabled = []() {
+        const char * env = std::getenv("LLAMA_PLE_CACHE");
+        if (!env || env[0] == '\0') {
+            return true; // enabled by default for host-mapped lazy PLE shards
+        }
+        return std::atoi(env) != 0;
+    }();
+    if (!enabled || !ple || !ple->buffer || !ple->data) {
+        return false;
+    }
+    if (!ggml_backend_buffer_is_host(ple->buffer)) {
+        return false;
+    }
+    const size_t row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+    if (row_bytes == 0 || row_bytes > QWEN4_PLE_MAX_ROW_BYTES || row_bytes > ple->nb[1]) {
+        return false;
+    }
+    if (ple->type != GGML_TYPE_F32 && ggml_get_type_traits(ple->type)->to_float == nullptr) {
+        return false;
+    }
+    return true;
+}
+
+} // anonymous namespace
+
 class llm_graph_input_qwen4exp_ple : public llm_graph_input_i {
 public:
     llm_graph_input_qwen4exp_ple(const llama_model & model,
@@ -1709,10 +1859,12 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn();
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        const int64_t expected = (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        return emb ? (emb->ne[1] == expected) : (rows->ne[0] == expected);
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens] (fallback path)
+    ggml_tensor * emb  = nullptr;   // F32 [ple_head_dim, ple_n_heads * n_tokens] (lock-free cache path)
 
     const llama_model & model;
 
@@ -1721,6 +1873,9 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<float>       f32_scratch;
+    std::vector<int32_t>     miss_pos;
+    std::vector<int32_t>     miss_ids;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1787,6 +1942,65 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
 
+        if (emb != nullptr) {
+            auto & cache = get_qwen4exp_ple_cache();
+            cache.ensure_owner(ple);
+
+            const int64_t head_dim  = hparams.ple_head_dim;
+            const size_t  n_rows    = idx.size();
+            const size_t  row_bytes = ggml_row_size(ple->type, ple->ne[0]);
+            const auto    to_float  = ggml_get_type_traits(ple->type)->to_float;
+            const auto *  base_ptr  = (const uint8_t *) ple->data;
+
+            f32_scratch.resize(n_rows * (size_t) head_dim);
+            miss_pos.clear();
+            miss_ids.clear();
+
+            uint8_t raw[QWEN4_PLE_MAX_ROW_BYTES];
+            uint64_t local_hits = 0;
+
+            for (size_t r = 0; r < n_rows; ++r) {
+                const int32_t row_id = idx[r];
+                if (cache.try_read(row_id, raw, row_bytes)) {
+                    float * dst = f32_scratch.data() + r * (size_t) head_dim;
+                    if (ple->type == GGML_TYPE_F32) {
+                        std::memcpy(dst, raw, row_bytes);
+                    } else {
+                        to_float(raw, dst, head_dim);
+                    }
+                    local_hits++;
+                } else {
+                    miss_pos.push_back((int32_t) r);
+                    miss_ids.push_back(row_id);
+                }
+            }
+
+            if (!miss_ids.empty()) {
+                if (model.can_prefetch.count(ple)) {
+                    llama_prefetch_rows(ple, miss_ids.data(), miss_ids.size());
+                }
+                for (size_t m = 0; m < miss_ids.size(); ++m) {
+                    const int32_t row_id = miss_ids[m];
+                    const size_t  r      = (size_t) miss_pos[m];
+                    GGML_ASSERT(row_id >= 0 && row_id < ple->ne[1]);
+                    const uint8_t * src  = base_ptr + (size_t) row_id * ple->nb[1];
+                    cache.insert(row_id, src, row_bytes);
+                    float * dst = f32_scratch.data() + r * (size_t) head_dim;
+                    if (ple->type == GGML_TYPE_F32) {
+                        std::memcpy(dst, src, row_bytes);
+                    } else {
+                        to_float(src, dst, head_dim);
+                    }
+                }
+            }
+
+            cache.n_hits.fetch_add(local_hits, std::memory_order_relaxed);
+            cache.n_misses.fetch_add((uint64_t) miss_ids.size(), std::memory_order_relaxed);
+
+            ggml_backend_tensor_set(emb, f32_scratch.data(), 0, f32_scratch.size() * sizeof(float));
+            return;
+        }
+
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {
             llama_prefetch_rows(ple, idx.data(), idx.size());
@@ -1838,13 +2052,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb->get_attn());
 
-    ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
-    ggml_set_input(ple_inp->rows);
-    ggml_tensor * rows = ple_inp->rows;
-    res->add_input(std::move(ple_inp));
+    ggml_tensor * emb = nullptr;
+    if (qwen4exp_ple_cache_eligible(model.per_layer_tok_embd)) {
+        ple_inp->emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim, n_heads * n_tokens);
+        ggml_set_input(ple_inp->emb);
+        emb = ple_inp->emb;
+        res->add_input(std::move(ple_inp));
+    } else {
+        ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
+        ggml_set_input(ple_inp->rows);
+        ggml_tensor * rows = ple_inp->rows;
+        res->add_input(std::move(ple_inp));
 
-    // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
-    ggml_tensor * emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+        // gather then flatten the heads: get_rows lays the head dimension out slowest, as the reference does
+        emb = ggml_get_rows(ctx0, model.per_layer_tok_embd, rows);
+    }
+
     if (model.per_layer_tok_embd_s) {
         emb = ggml_scale(ctx0, emb, model.per_layer_tok_embd_scale);
     }

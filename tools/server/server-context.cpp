@@ -350,6 +350,24 @@ struct server_slot {
     // state
     slot_state state = SLOT_STATE_IDLE;
 
+    // Patch 0068: Post-turn idle <think>-strip KV compaction state
+    struct idle_compact_state {
+        bool         active     = false;
+        llama_tokens tail_tokens;
+        size_t       tail_pos   = 0;
+        size_t       n_stripped = 0;
+        int64_t      t_start_us = 0;
+
+        void clear() {
+            active = false;
+            tail_tokens.clear();
+            tail_pos   = 0;
+            n_stripped = 0;
+            t_start_us = 0;
+        }
+    };
+    idle_compact_state idle_compact;
+
     server_prompt prompt;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
@@ -395,6 +413,7 @@ struct server_slot {
     }
 
     void prompt_clear() {
+        idle_compact.clear();
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
@@ -1140,6 +1159,13 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    // Patch 0068: Post-turn idle <think>-strip KV compaction config & resolved tag tokens
+    bool        idle_think_compact_en    = false;
+    int32_t     idle_think_compact_chunk = 512;
+    int32_t     idle_think_compact_min   = 16;
+    llama_token tok_think_open           = LLAMA_TOKEN_NULL;
+    llama_token tok_think_close          = LLAMA_TOKEN_NULL;
+
     int trace = 0;        // env: LLAMA_TRACE
     int slots_debug = 0;  // env: LLAMA_SERVER_SLOTS_DEBUG
     int slots_n_diff = 0; // env: LLAMA_SERVER_SLOTS_N_DIFF
@@ -1578,6 +1604,9 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
+                if (idle_think_compact_en && id_slot >= 0 && id_slot < (int) slots.size()) {
+                    schedule_idle_think_compact(slots[id_slot]);
+                }
                 queue_tasks.pop_deferred_task(id_slot);
             };
 
@@ -1589,6 +1618,36 @@ private:
             };
 
             slot.reset();
+        }
+
+        {
+            const char * env = getenv("LLAMA_SERVER_IDLE_THINK_COMPACT");
+            idle_think_compact_en = env && env[0] != '\0' && atoi(env) != 0;
+            if (const char * ec = getenv("LLAMA_SERVER_IDLE_THINK_COMPACT_CHUNK")) {
+                const int v = atoi(ec);
+                if (v >= 32 && v <= 4096) {
+                    idle_think_compact_chunk = v;
+                }
+            }
+            if (const char * em = getenv("LLAMA_SERVER_IDLE_THINK_COMPACT_MIN")) {
+                const int v = atoi(em);
+                if (v >= 1 && v <= 100000) {
+                    idle_think_compact_min = v;
+                }
+            }
+            if (idle_think_compact_en && vocab) {
+                const auto t_open  = common_tokenize(vocab, "<think>",  false, true);
+                const auto t_close = common_tokenize(vocab, "</think>", false, true);
+                if (t_open.size() == 1 && t_close.size() == 1) {
+                    tok_think_open  = t_open[0];
+                    tok_think_close = t_close[0];
+                    SRV_INF("idle <think>-strip KV compaction enabled (chunk=%d, min_strip=%d, open=%d, close=%d)\n",
+                            idle_think_compact_chunk, idle_think_compact_min, tok_think_open, tok_think_close);
+                } else {
+                    SRV_WRN("%s", "LLAMA_SERVER_IDLE_THINK_COMPACT=1 requested, but <think>/</think> are not single tokens; disabling\n");
+                    idle_think_compact_en = false;
+                }
+            }
         }
 
         {
@@ -1845,6 +1904,7 @@ private:
 
         for (auto & slot : slots) {
             if (slot.id != id_slot_keep && !slot.is_processing()) {
+                abort_idle_think_compact(slot, "cache_idle_slots");
                 SLT_TRC(slot, "%s", "saving idle slot to prompt cache\n");
 
                 if (slot.prompt_save(*prompt_cache)) {
@@ -1942,6 +2002,7 @@ private:
     }
 
     bool launch_slot_with_task(server_slot & slot, server_task && task) {
+        abort_idle_think_compact(slot, "new_task");
         auto task_loras = get_task_lora(task);
 
         // the state can come from the prompt cache, so it is compared with its own lora config, not with the one of the last task
@@ -2706,6 +2767,242 @@ private:
         }
 
         return true;
+    }
+
+    // Patch 0068: Post-turn idle <think>-strip KV compaction helpers
+    void abort_idle_think_compact(server_slot & slot, const char * reason) {
+        if (!slot.idle_compact.active) {
+            return;
+        }
+        SLT_INF(slot, "preempted idle <think>-strip compaction (%s) at %zu/%zu tail tokens (kept %zu valid cached tokens)\n",
+                reason, slot.idle_compact.tail_pos, slot.idle_compact.tail_tokens.size(), slot.prompt.tokens.size());
+        slot.idle_compact.clear();
+    }
+
+    void schedule_idle_think_compact(server_slot & slot) {
+        if (!idle_think_compact_en || tok_think_open == LLAMA_TOKEN_NULL || tok_think_close == LLAMA_TOKEN_NULL) {
+            return;
+        }
+        if (slot.is_processing() || slot.truncated || slot.prompt.tokens.has_mtmd) {
+            return;
+        }
+        if (!slot.task_prev || slot.task_prev->type != SERVER_TASK_TYPE_COMPLETION || !slot.task_prev->params.cache_prompt) {
+            return;
+        }
+        const size_t n_tok = slot.prompt.tokens.size();
+        if (n_tok < (size_t) idle_think_compact_min + 2 || slot.prompt.checkpoints.empty()) {
+            return;
+        }
+
+        // Find the last <think> ... </think> span in the slot's cached token sequence
+        size_t open_idx = std::string::npos;
+        for (size_t i = n_tok; i-- > 0; ) {
+            if (slot.prompt.tokens[i] == tok_think_open) {
+                open_idx = i;
+                break;
+            }
+        }
+        if (open_idx == std::string::npos) {
+            return;
+        }
+        size_t close_idx = std::string::npos;
+        for (size_t i = open_idx + 1; i < n_tok; ++i) {
+            if (slot.prompt.tokens[i] == tok_think_close) {
+                close_idx = i;
+                break;
+            }
+        }
+        if (close_idx == std::string::npos) {
+            return;
+        }
+
+        const size_t n_stripped = close_idx - open_idx - 1;
+        if (n_stripped < (size_t) idle_think_compact_min) {
+            return;
+        }
+
+        // Find the latest checkpoint at or before open_idx + 1 (right after <think>)
+        std::shared_ptr<const common_prompt_checkpoint> best_ckpt;
+        for (const auto & ckpt : slot.prompt.checkpoints) {
+            if (ckpt->n_tokens > 0 && ckpt->n_tokens <= (int64_t) (open_idx + 1)) {
+                if (!best_ckpt || ckpt->n_tokens > best_ckpt->n_tokens) {
+                    best_ckpt = ckpt;
+                }
+            }
+        }
+        if (!best_ckpt) {
+            SLT_DBG(slot, "idle <think>-strip skipped: no checkpoint <= %zu\n", open_idx + 1);
+            return;
+        }
+
+        // Build stripped tail tokens: [ckpt->n_tokens .. open_idx] + </think> + trim_left(answer)
+        llama_tokens tail;
+        tail.reserve(n_tok - (size_t) best_ckpt->n_tokens - n_stripped);
+        for (size_t i = (size_t) best_ckpt->n_tokens; i <= open_idx; ++i) {
+            tail.push_back(slot.prompt.tokens[i]);
+        }
+        tail.push_back(tok_think_close);
+
+        size_t ans_beg = close_idx + 1;
+        while (ans_beg < n_tok) {
+            const llama_token t = slot.prompt.tokens[ans_beg];
+            if (t == LLAMA_TOKEN_NULL) {
+                return;
+            }
+            const std::string piece = common_token_to_piece(ctx_tgt, t, false);
+            bool all_ws = !piece.empty();
+            for (unsigned char c : piece) {
+                if (c != ' ' && c != '\n' && c != '\r' && c != '\t') {
+                    all_ws = false;
+                    break;
+                }
+            }
+            if (!all_ws) {
+                break;
+            }
+            ans_beg++;
+        }
+        for (size_t i = ans_beg; i < n_tok; ++i) {
+            const llama_token t = slot.prompt.tokens[i];
+            if (t == LLAMA_TOKEN_NULL) {
+                return;
+            }
+            tail.push_back(t);
+        }
+
+        // Restore checkpoint right at/before <think> and trim KV cache to exact checkpoint boundary
+        if (!best_ckpt->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+            !best_ckpt->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
+            SLT_WRN(slot, "%s", "idle <think>-strip: failed to restore pre-think checkpoint\n");
+            return;
+        }
+        common_speculative_set_state(spec.get(), slot.id, best_ckpt->data_spec);
+
+        slot.prompt.tokens.keep_first((size_t) best_ckpt->n_tokens);
+        slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+        for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end(); ) {
+            if ((*it)->n_tokens > best_ckpt->n_tokens) {
+                it = slot.prompt.checkpoints.erase(it);
+            } else {
+                ++it;
+            }
+        }
+
+        slot.idle_compact.active      = true;
+        slot.idle_compact.tail_tokens = std::move(tail);
+        slot.idle_compact.tail_pos    = 0;
+        slot.idle_compact.n_stripped  = n_stripped;
+        slot.idle_compact.t_start_us  = ggml_time_us();
+
+        SLT_INF(slot, "queued idle <think>-strip compaction: stripping %zu reasoning tokens, re-prefilling %zu tail tokens in %d-tok chunks (ckpt @ %" PRId64 ")\n",
+                n_stripped, slot.idle_compact.tail_tokens.size(), idle_think_compact_chunk, best_ckpt->n_tokens);
+
+        // Kick the loop so update_slots() runs the first chunk once all slots are idle
+        server_task next_task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+        next_task.id = queue_tasks.get_new_id();
+        queue_tasks.post(std::move(next_task));
+    }
+
+    // Runs ONE preemptible <=512-tok compaction chunk on an idle slot.
+    // Returns true if more compaction chunks remain (caller should post NEXT_RESPONSE so new user tasks preempt first).
+    bool idle_compact_step() {
+        if (!idle_think_compact_en) {
+            return false;
+        }
+        server_slot * target = nullptr;
+        for (auto & slot : slots) {
+            if (!slot.is_processing() && slot.idle_compact.active) {
+                target = &slot;
+                break;
+            }
+        }
+        if (!target) {
+            return false;
+        }
+
+        auto & slot = *target;
+        auto & ic   = slot.idle_compact;
+
+        const size_t rem = ic.tail_tokens.size() - ic.tail_pos;
+        if (rem > 0) {
+            const int32_t max_chunk = std::min<int32_t>(idle_think_compact_chunk, (int32_t) llama_n_batch(ctx_tgt));
+            const size_t  n_chunk   = std::min<size_t>(rem, (size_t) std::max<int32_t>(1, max_chunk));
+
+            common_set_adapter_lora(ctx_tgt, slot.prompt.lora);
+            llama_set_embeddings(ctx_tgt, false);
+
+            common_batch cbatch(ctx_tgt);
+            llama_pos pos = slot.prompt.tokens.pos_next();
+            for (size_t i = 0; i < n_chunk; ++i) {
+                cbatch.add(ic.tail_tokens[ic.tail_pos + i], pos++, slot.id, false);
+            }
+
+            int ret = 0;
+            queue_tasks.yield_to_queue([&]() {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, cbatch.get());
+            });
+            if (ret != 0) {
+                SLT_WRN(slot, "idle <think>-strip compaction decode failed (ret=%d); aborting cleanly\n", ret);
+                ic.clear();
+                return false;
+            }
+
+            if (spec) {
+                bool spec_ok = true;
+                queue_tasks.yield_to_queue([&]() {
+                    spec_ok = common_speculative_process(spec.get(), cbatch);
+                });
+                if (!spec_ok) {
+                    SLT_WRN(slot, "%s", "idle <think>-strip compaction draft sync failed; aborting cleanly\n");
+                    ic.clear();
+                    return false;
+                }
+            }
+
+            for (size_t i = 0; i < n_chunk; ++i) {
+                slot.prompt.tokens.push_back(ic.tail_tokens[ic.tail_pos + i]);
+            }
+            ic.tail_pos += n_chunk;
+        }
+
+        if (ic.tail_pos < ic.tail_tokens.size()) {
+            // More chunks left — yield back to server_queue so any incoming request preempts us immediately!
+            return true;
+        }
+
+        // Compaction finished! Create a fresh checkpoint at the compacted end & refresh prompt_cache.
+        if (params_base.n_ctx_checkpoints > 0) {
+            const auto pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+            const auto pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+            if (pmin >= 0 && pmax >= pmin) {
+                auto ckpt = std::make_shared<common_prompt_checkpoint>();
+                ckpt->id_task = slot.task_prev ? slot.task_prev->id : -1;
+                ckpt->update_pos(slot.prompt.n_tokens(), pmin, pmax);
+                ckpt->update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                ckpt->update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                common_speculative_get_state(spec.get(), slot.id, ckpt->data_spec);
+                while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
+                    slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+                }
+                slot.prompt.checkpoints.push_back(std::move(ckpt));
+            }
+        }
+        if (prompt_cache && slot.prompt_save(*prompt_cache)) {
+            prompt_cache->update();
+        }
+
+        const double dt_ms = (double) (ggml_time_us() - ic.t_start_us) / 1000.0;
+        SLT_INF(slot, "idle <think>-strip compaction done: stripped %zu reasoning tokens, re-prefilled %zu tail tokens in %.2f ms (new n_tokens = %d)\n",
+                ic.n_stripped, ic.tail_tokens.size(), dt_ms, slot.prompt.n_tokens());
+        ic.clear();
+
+        // Check if another idle slot also has pending compaction
+        for (const auto & other : slots) {
+            if (!other.is_processing() && other.idle_compact.active) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -3572,6 +3869,13 @@ private:
             }
 
             if (all_idle) {
+                if (idle_compact_step()) {
+                    server_task task(SERVER_TASK_TYPE_NEXT_RESPONSE);
+                    task.id = queue_tasks.get_new_id();
+                    queue_tasks.post(std::move(task));
+                    return;
+                }
+
                 SRV_TRC("%s", "all slots are idle\n");
 
                 metrics_flush_idle();
@@ -4845,6 +5149,17 @@ private:
 
                 if (slot.can_speculate()) {
                     common_speculative_begin(spec.get(), slot.id, slot.prompt.tokens.get_text_tokens());
+                }
+
+                // Patch 0068: Anchor a PARTIAL_ONLY checkpoint at prompt end (<think>) so post-turn
+                // idle <think>-strip compaction can rewind straight to <think> with zero prefix re-prefill.
+                if (idle_think_compact_en && params_base.n_ctx_checkpoints > 0 && !slot.prompt.tokens.has_mtmd &&
+                    tok_think_open != LLAMA_TOKEN_NULL && slot.prompt.n_tokens() > 0) {
+                    const auto pmin = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
+                    const auto pmax = llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id);
+                    if (pmin >= 0 && pmax >= pmin) {
+                        create_checkpoint(slot, /*n_tokens_cur=*/0, pmin, pmax);
+                    }
                 }
             } else if (slot.state != SLOT_STATE_GENERATING) {
                 return;

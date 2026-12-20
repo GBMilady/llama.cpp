@@ -1063,6 +1063,12 @@ protected:
             if (llama_model_meta_val_str(model_dft, "dflash.block_size", buf, sizeof(buf)) >= 0) {
                 block_size = std::atoi(buf);
             }
+            if (const char * env = std::getenv("LLAMA_DFLASH2_BLOCK_SIZE")) {
+                const int v = std::atoi(env);
+                if (v >= 2 && v <= 16) {
+                    block_size = v;
+                }
+            }
             if (llama_model_meta_val_str(model_dft, "dflash.attention.causal", buf, sizeof(buf)) >= 0) {
                 causal_attn = std::strcmp(buf, "true") == 0;
             }
@@ -1689,11 +1695,39 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     std::vector<int64_t>      dflash2_seed;
 
     // O(1) L2-resident incremental 4-gram suffix lookahead table (lazily allocated only when LLAMA_DFLASH2_SUFFIX > 0)
-    // Maps 4-gram hash -> latest end position in dp.prompt across arbitrarily long (1M-2M+) contexts with 0 DRAM contention.
+    // Maps 4-gram hash -> latest end position in dp.prompt across arbitrarily long (1M-2M+ contexts) with 0 DRAM contention.
     static constexpr uint32_t SUFFIX_HT_SIZE = 1u << 18; // 262,144 slots = 1 MiB (fits in Apple M3 Pro P-core L2!)
     static constexpr uint32_t SUFFIX_HT_MASK = SUFFIX_HT_SIZE - 1u;
     std::vector<std::vector<int32_t>> suffix_ht;
     std::vector<int64_t>              suffix_indexed;
+
+    // Patch 0066: Adaptive DFlash2 bypass state (8-step rolling spec_tps vs EWMA M=1 baseline;
+    // bypass < 0.92x, exponential reprobe 48 -> 96 -> 192 tokens, re-engage >= 1.05x)
+    struct dflash2_bypass_state {
+        int64_t  t_prev_us        = 0;
+        int32_t  prev_pos0        = -1;
+        bool     prev_was_draft   = false;
+        bool     bypassed         = false;
+        bool     reprobing        = false;
+        bool     calibrating_ar   = false;
+        int32_t  cal_ar_rem       = 0;
+        int32_t  bypass_rem       = 0;
+        int32_t  reprobe_interval = 48;
+        int32_t  reprobe_steps    = 0;
+        double   ewma_ar_tps      = 0.0;
+        int32_t  ar_samples       = 0;
+        double   spec_tps_ring[8] = {};
+        int32_t  spec_tok_ring[8] = {};
+        int32_t  spec_ring_pos    = 0;
+        int32_t  spec_ring_cnt    = 0;
+        uint64_t n_bypass_steps   = 0;
+        uint64_t n_reprobes       = 0;
+        uint64_t n_reengages      = 0;
+        uint64_t n_tau_cuts       = 0;
+        uint64_t n_draft_calls    = 0;
+        uint64_t sum_draft_len    = 0;
+    };
+    std::vector<dflash2_bypass_state> bypass_st;
 
     static inline uint32_t hash_4gram(llama_token t0, llama_token t1, llama_token t2, llama_token t3) {
         uint64_t h = ((uint64_t)(uint32_t)t0 << 32) ^ (uint64_t)(uint32_t)t1;
@@ -1701,6 +1735,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         h ^= ((uint64_t)(uint32_t)t2 << 32) ^ (uint64_t)(uint32_t)t3;
         h ^= h >> 27; h *= 0x94d049bb133111ebULL;
         return (uint32_t)(h ^ (h >> 31)) & SUFFIX_HT_MASK;
+    }
+
+    static bool stats_enabled() {
+        static const bool en = []() {
+            const char * env = std::getenv("LLAMA_DFLASH2_STATS");
+            return env && env[0] != '\0' && std::atoi(env) != 0;
+        }();
+        return en;
+    }
+
+    void log_bypass_stats(llama_seq_id seq_id) const {
+        if (!stats_enabled() || seq_id < 0 || seq_id >= (llama_seq_id) bypass_st.size()) {
+            return;
+        }
+        const auto & st = bypass_st[seq_id];
+        if (st.n_draft_calls == 0 && st.n_bypass_steps == 0) {
+            return;
+        }
+        const double avg_m = st.n_draft_calls > 0 ? (double) st.sum_draft_len / (double) st.n_draft_calls : 0.0;
+        LOG_INF("%s: seq=%d draft_calls=%" PRIu64 " avg_M=%.2f tau_cuts=%" PRIu64
+                " bypass_steps=%" PRIu64 " reprobes=%" PRIu64 " reengages=%" PRIu64 " ewma_ar_tps=%.2f\n",
+                __func__, (int) seq_id, st.n_draft_calls, avg_m, st.n_tau_cuts,
+                st.n_bypass_steps, st.n_reprobes, st.n_reengages, st.ewma_ar_tps);
     }
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
@@ -1711,6 +1768,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         dflash2_seed.assign(n_seq, -1);
         suffix_ht.resize(n_seq);
         suffix_indexed.assign(n_seq, 0);
+        bypass_st.resize(n_seq);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1721,14 +1779,22 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         });
     }
 
+    ~common_speculative_impl_draft_dflash2() override {
+        for (llama_seq_id s = 0; s < (llama_seq_id) bypass_st.size(); ++s) {
+            log_bypass_stats(s);
+        }
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            log_bypass_stats(seq_id);
             // reseed per request rather than per round, or two identical requests differ
             dflash2_seed[seq_id] = -1;
             suffix_indexed[seq_id] = 0;
             if (!suffix_ht[seq_id].empty()) {
                 std::fill(suffix_ht[seq_id].begin(), suffix_ht[seq_id].end(), -1);
             }
+            bypass_st[seq_id] = {};
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
@@ -1736,6 +1802,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        static const bool bypass_en = []() {
+            const char * env = std::getenv("LLAMA_DFLASH2_BYPASS");
+            return env && env[0] != '\0' && std::atoi(env) != 0;
+        }();
+        const int64_t t_now_us = bypass_en ? ggml_time_us() : 0;
 
         batch.clear();
 
@@ -1748,6 +1820,124 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
                 continue;
+            }
+
+            if (bypass_en) {
+                auto & st = bypass_st[seq_id];
+                if (st.prev_pos0 >= 0 && dp.pos0 > st.prev_pos0 && st.t_prev_us > 0) {
+                    const int64_t dt_us = t_now_us - st.t_prev_us;
+                    const int32_t dtok  = dp.pos0 - st.prev_pos0;
+                    if (dt_us > 200 && dt_us < 5000000) {
+                        const double step_tps = 1e6 * (double) dtok / (double) dt_us;
+                        if (st.prev_was_draft) {
+                            st.spec_tps_ring[st.spec_ring_pos] = step_tps;
+                            st.spec_tok_ring[st.spec_ring_pos] = dtok;
+                            st.spec_ring_pos = (st.spec_ring_pos + 1) & 7;
+                            if (st.spec_ring_cnt < 8) {
+                                st.spec_ring_cnt++;
+                            }
+
+                            auto ring_mean_tps = [&]() {
+                                double s = 0.0;
+                                for (int i = 0; i < st.spec_ring_cnt; ++i) s += st.spec_tps_ring[i];
+                                return st.spec_ring_cnt > 0 ? s / (double) st.spec_ring_cnt : 0.0;
+                            };
+                            auto ring_mean_tok = [&]() {
+                                double s = 0.0;
+                                for (int i = 0; i < st.spec_ring_cnt; ++i) s += (double) st.spec_tok_ring[i];
+                                return st.spec_ring_cnt > 0 ? s / (double) st.spec_ring_cnt : 0.0;
+                            };
+
+                            if (st.reprobing) {
+                                st.reprobe_steps++;
+                                if (st.reprobe_steps >= 8) {
+                                    const double mean_tps = ring_mean_tps();
+                                    if (st.ewma_ar_tps > 0.0 && mean_tps >= 1.05 * st.ewma_ar_tps) {
+                                        st.reprobing        = false;
+                                        st.bypassed         = false;
+                                        st.reprobe_interval = 48;
+                                        st.n_reengages++;
+                                    } else {
+                                        st.reprobing        = false;
+                                        st.bypassed         = true;
+                                        st.reprobe_interval = std::min(192, st.reprobe_interval * 2);
+                                        st.bypass_rem       = st.reprobe_interval;
+                                    }
+                                }
+                            } else if (st.spec_ring_cnt == 8) {
+                                const double mean_tps = ring_mean_tps();
+                                const double mean_tok = ring_mean_tok();
+                                if (st.ewma_ar_tps > 0.0) {
+                                    if (mean_tps < 0.92 * st.ewma_ar_tps) {
+                                        st.bypassed      = true;
+                                        st.bypass_rem    = st.reprobe_interval;
+                                        st.spec_ring_cnt = 0;
+                                        st.spec_ring_pos = 0;
+                                    }
+                                } else if (mean_tok < 2.2) {
+                                    // Acceptance fell into potential sub-AR zone; run 4 M=1 steps to measure live EWMA AR baseline
+                                    st.calibrating_ar = true;
+                                    st.cal_ar_rem     = 4;
+                                    st.ar_samples     = 0;
+                                }
+                            }
+                        } else {
+                            // Previous step was M=1 AR decode
+                            if (dtok == 1) {
+                                if (st.ar_samples > 0) {
+                                    st.ewma_ar_tps = (st.ewma_ar_tps <= 0.0)
+                                        ? step_tps
+                                        : (0.75 * st.ewma_ar_tps + 0.25 * step_tps);
+                                }
+                                st.ar_samples++;
+                            }
+                            if (st.calibrating_ar && --st.cal_ar_rem <= 0) {
+                                st.calibrating_ar = false;
+                                double mean_tps = 0.0;
+                                for (int i = 0; i < st.spec_ring_cnt; ++i) mean_tps += st.spec_tps_ring[i];
+                                mean_tps = st.spec_ring_cnt > 0 ? mean_tps / (double) st.spec_ring_cnt : 0.0;
+                                if (st.ewma_ar_tps > 0.0 && mean_tps < 0.92 * st.ewma_ar_tps) {
+                                    st.bypassed   = true;
+                                    st.bypass_rem = st.reprobe_interval;
+                                }
+                                st.spec_ring_cnt = 0;
+                                st.spec_ring_pos = 0;
+                            }
+                        }
+                    }
+                } else if (dp.pos0 < st.prev_pos0) {
+                    // Sequence rewound or restarted
+                    st = {};
+                }
+
+                if (st.calibrating_ar) {
+                    st.n_bypass_steps++;
+                    st.t_prev_us      = t_now_us;
+                    st.prev_pos0      = dp.pos0;
+                    st.prev_was_draft = false;
+                    continue;
+                }
+                if (st.bypassed) {
+                    if (st.bypass_rem <= 0) {
+                        st.bypassed      = false;
+                        st.reprobing     = true;
+                        st.reprobe_steps = 0;
+                        st.spec_ring_cnt = 0;
+                        st.spec_ring_pos = 0;
+                        st.n_reprobes++;
+                    } else {
+                        st.bypass_rem--;
+                        st.n_bypass_steps++;
+                        st.t_prev_us      = t_now_us;
+                        st.prev_pos0      = dp.pos0;
+                        st.prev_was_draft = false;
+                        continue;
+                    }
+                }
+
+                st.t_prev_us      = t_now_us;
+                st.prev_pos0      = dp.pos0;
+                st.prev_was_draft = true;
             }
 
             common_sampler_reset(smpls[seq_id].get());
@@ -1822,13 +2012,39 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const int v = std::atoi(env);
                 return std::max(0, std::min(8, v));
             }();
-            const bool need_prob = (params.p_min > 0.0f) || sample || (!sample && (adaptive_dt > 0.0f || suffix_ext_max > 0));
+            static const float tau_thresh = []() {
+                const char * env = std::getenv("LLAMA_DFLASH2_TAU");
+                if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+                    return 0.0f;
+                }
+                const float v = std::strtof(env, nullptr);
+                return (v > 0.0f && v < 1.0f) ? v : 0.0f;
+            }();
+            static const int32_t tau_min_m = []() {
+                const char * env = std::getenv("LLAMA_DFLASH2_TAU_MIN_M");
+                if (!env || env[0] == '\0') {
+                    return 1;
+                }
+                const int v = std::atoi(env);
+                return std::max(0, std::min(15, v));
+            }();
+            static const float conf_temp_env = []() {
+                const char * env = std::getenv("LLAMA_DFLASH2_CONF_TEMP");
+                if (!env || env[0] == '\0') {
+                    return 0.0f;
+                }
+                const float v = std::strtof(env, nullptr);
+                return v > 0.0f ? v : 0.0f;
+            }();
+            const float conf_temp = (conf_temp_env > 0.0f) ? conf_temp_env : temp;
+            const bool need_prob = (params.p_min > 0.0f) || sample || (tau_thresh > 0.0f) || (!sample && (adaptive_dt > 0.0f || suffix_ext_max > 0));
 
             std::vector<float>   probs;
             std::vector<int32_t> sorted_idx;
 
-            float p_cum = 1.0f;
-            float e_tok = 1.0f;
+            float p_cum     = 1.0f;
+            float p_cum_tau = 1.0f;
+            float e_tok     = 1.0f;
             constexpr float t_base_ms = 42.0f;
 
             int32_t predecessor = 0;
@@ -1837,15 +2053,16 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 const int32_t top_k = selector_top_k;
                 const float * scores = row + top_k + (size_t) predecessor * top_k;
 
-                predecessor = (int32_t) std::distance(scores,
+                const int32_t argmax_k = (int32_t) std::distance(scores,
                         std::max_element(scores, scores + top_k));
+                predecessor = argmax_k;
                 float p_chosen = 1.0f;
                 if (need_prob) {
                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
                     probs.resize(top_k);
                     float sum = 0.0f;
                     for (int32_t k = 0; k < top_k; ++k) {
-                        probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
+                        probs[k] = std::exp((scores[k] - scores[argmax_k]) / temp);
                         sum += probs[k];
                     }
                     p_chosen = 1.0f / sum;
@@ -1890,7 +2107,28 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             break;
                         }
                     }
+                }
 
+                // Patch 0066: p_cum < tau dynamic M gate with decoupled conf_temp on the tau-gate softmax ONLY
+                // (leaves argmax & rejection-sampling q_probs 100% exact!)
+                if (tau_thresh > 0.0f) {
+                    float p_conf = p_chosen;
+                    if (conf_temp != temp || sample) {
+                        float csum = 0.0f;
+                        const float smax = scores[argmax_k];
+                        for (int32_t k = 0; k < top_k; ++k) {
+                            csum += std::exp((scores[k] - smax) / conf_temp);
+                        }
+                        p_conf = std::exp((scores[predecessor] - smax) / conf_temp) / csum;
+                    }
+                    p_cum_tau *= p_conf;
+                    if (p_cum_tau < tau_thresh && (int32_t) result.size() >= tau_min_m) {
+                        bypass_st[seq_id].n_tau_cuts++;
+                        break;
+                    }
+                }
+
+                if (sample) {
                     auto & q = dp.result_q->emplace_back();
                     q.reserve(top_k);
                     for (int32_t k = 0; k < top_k; ++k) {
@@ -1899,6 +2137,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 }
                 result.push_back((llama_token) row[predecessor]);
             }
+
+            bypass_st[seq_id].n_draft_calls++;
+            bypass_st[seq_id].sum_draft_len += result.size();
 
             // Confidence-gated exact >=4-gram suffix extension beyond block_size=8 (up to T<=16, Bit-Plane RT=2!)
             // Strictly lossless: only triggers when DFlash2 completed all 7 slots with high cumulative survival

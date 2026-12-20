@@ -31,6 +31,14 @@ void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS, hparams.rope_sections, 4, false);
 
     ml.get_key(LLM_KV_DFLASH_BLOCK_SIZE,       hparams.dflash_block_size,       false);
+    if (const char * env = std::getenv("LLAMA_DFLASH2_BLOCK_SIZE")) {
+        const int v = std::atoi(env);
+        if (v >= 2 && v <= 16) {
+            LLAMA_LOG_INFO("%s: overriding dflash.block_size %u -> %d via LLAMA_DFLASH2_BLOCK_SIZE\n",
+                    __func__, hparams.dflash_block_size, v);
+            hparams.dflash_block_size = (uint32_t) v;
+        }
+    }
     ml.get_key(LLM_KV_DFLASH_CONV_KERNEL_SIZE, hparams.dflash_conv_kernel_size, false);
     ml.get_key(LLM_KV_DFLASH_CONV_GROUP_SIZE,  hparams.dflash_conv_group_size,  false);
     ml.get_key(LLM_KV_DFLASH_SELECTOR_RANK,    hparams.dflash_selector_rank,    false);

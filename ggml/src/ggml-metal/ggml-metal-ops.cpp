@@ -4400,7 +4400,7 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 /*.nr0  =*/ nr0,
             };
 
-            if (use_grp_q4_k_gate && ne20 * ne21 <= 128 && ne02 <= 512) {
+            if (use_grp_q4_k_gate && ne20 * ne21 <= 192 && ne02 <= 512) {
                 // Patch 0055: Barrier-free simd_ballot expert-grouped fused gate+up+SwiGLU (nr0=2, nsg=4)!
                 // Zero map0, zero mul_mm_id_zero, zero ggml_metal_op_concurrency_reset GPU drain barriers!
                 auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_grp_q4_K_gate_up_swiglu(lib);

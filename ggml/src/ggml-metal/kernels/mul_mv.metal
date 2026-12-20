@@ -4290,8 +4290,8 @@ kernel void kernel_mul_mv_id_grp_q4_K_f32(
     }
 }
 
-// Patch 0055: Barrier-free simd_ballot Expert-Grouped Fused MoE Q4_K MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(SWIGLU)
-// for 2 <= ne21 <= 16 (ne20 * ne21 <= 128):
+// Patch 0055 + 0066: Barrier-free simd_ballot Expert-Grouped Fused MoE Q4_K MUL_MAT_ID(gate) + MUL_MAT_ID(up) + GLU(SWIGLU)
+// for 2 <= ne21 <= 16 (ne20 * ne21 <= 192, supporting top_e=12 x B=12..16!):
 // ZERO map0, ZERO zero-kernel, ZERO ggml_metal_op_concurrency_reset GPU drain barriers, ZERO extra scratch!
 [[host_name("kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu")]]
 kernel void kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu(
@@ -4308,7 +4308,7 @@ kernel void kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu(
     const int i02 = (int) tgpig.y;
     const int n_slots = args.nei0 * args.nei1;
 
-    uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u;
+    uint m0 = 0u, m1 = 0u, m2 = 0u, m3 = 0u, m4 = 0u, m5 = 0u;
     {
         const int s0 = (int) tiisg;
         int id0 = -2;
@@ -4341,9 +4341,25 @@ kernel void kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu(
             }
             m3 = uint(simd_vote::vote_t(simd_ballot(id3 == i02)));
         }
+        if (n_slots > 128) {
+            const int s4 = 128 + (int) tiisg;
+            int id4 = -2;
+            if (s4 < n_slots) {
+                id4 = ((device const int32_t *) (src2 + (uint64_t)(s4 / args.nei0) * args.nbi1))[s4 % args.nei0];
+            }
+            m4 = uint(simd_vote::vote_t(simd_ballot(id4 == i02)));
+        }
+        if (n_slots > 160) {
+            const int s5 = 160 + (int) tiisg;
+            int id5 = -2;
+            if (s5 < n_slots) {
+                id5 = ((device const int32_t *) (src2 + (uint64_t)(s5 / args.nei0) * args.nbi1))[s5 % args.nei0];
+            }
+            m5 = uint(simd_vote::vote_t(simd_ballot(id5 == i02)));
+        }
     }
 
-    if ((m0 | m1 | m2 | m3) == 0u) {
+    if ((m0 | m1 | m2 | m3 | m4 | m5) == 0u) {
         return;
     }
 
@@ -4370,7 +4386,7 @@ kernel void kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu(
     device const block_q4_K * xu = (device const block_q4_K *) (src0_up   + off0);
     const int y_off0 = ix * QK_K + 64 * iq + 8 * ir;
 
-    while ((m0 | m1 | m2 | m3) != 0u) {
+    while ((m0 | m1 | m2 | m3 | m4 | m5) != 0u) {
         short cnt = 0;
         int slot_idx[MC];
         FOR_UNROLL (short j = 0; j < MC; ++j) {
@@ -4379,6 +4395,8 @@ kernel void kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu(
             else if (m1 != 0u) { uint b = ctz(m1); m1 &= (m1 - 1u); s = 32 + (int) b; }
             else if (m2 != 0u) { uint b = ctz(m2); m2 &= (m2 - 1u); s = 64 + (int) b; }
             else if (m3 != 0u) { uint b = ctz(m3); m3 &= (m3 - 1u); s = 96 + (int) b; }
+            else if (m4 != 0u) { uint b = ctz(m4); m4 &= (m4 - 1u); s = 128 + (int) b; }
+            else if (m5 != 0u) { uint b = ctz(m5); m5 &= (m5 - 1u); s = 160 + (int) b; }
             slot_idx[j] = s;
             cnt += (s >= 0 ? 1 : 0);
         }

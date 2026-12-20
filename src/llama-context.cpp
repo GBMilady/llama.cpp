@@ -889,14 +889,45 @@ void llama_context::select_small_slot(int slot_idx) {
     }
 }
 
+int llama_context::select_small_slot_for_key(uint32_t key) {
+    // 1. Exact key hit (including currently active slot)
+    for (int i = 0; i < SMALL_SLOT_COUNT; ++i) {
+        if (small_slots[i].key == key) {
+            small_slots[i].last_used = ++small_slot_tick;
+            select_small_slot(i);
+            return i;
+        }
+    }
+    // 2. Find first empty slot, or evict LRU slot cleanly after parking active slot
+    int victim = -1;
+    for (int i = 0; i < SMALL_SLOT_COUNT; ++i) {
+        if (small_slots[i].key == 0) {
+            victim = i;
+            break;
+        }
+        if (victim < 0 || small_slots[i].last_used < small_slots[victim].last_used) {
+            victim = i;
+        }
+    }
+    select_small_slot(-1);
+    small_slots[victim].key           = key;
+    small_slots[victim].last_used     = ++small_slot_tick;
+    small_slots[victim].gf_res_active = nullptr;
+    select_small_slot(victim);
+    return victim;
+}
+
 void llama_context::reset_small_slots() {
     select_small_slot(-1);
     for (auto & s : small_slots) {
         s.sched.reset();
         s.gf_res.reset();
         s.gf_res_active = nullptr;
+        s.key           = 0;
+        s.last_used     = 0;
     }
-    primary_small_nt = -1;
+    primary_small_key = 0;
+    small_slot_tick   = 0;
 }
 
 void llama_context::select_sched_slot(bool use_alt) {
@@ -2016,36 +2047,39 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return !e || e[0] == '\0' || std::atoi(e) != 0;
         }();
         const int nt = (int) ubatch.n_tokens;
+        const int ns = (int) ubatch.n_seqs;
         if (is_inject && dflash_inject_slots_en && !graph_reuse_disable &&
-            ubatch.n_seqs == 1 && nt >= SMALL_SLOT_MIN_T && nt <= SMALL_SLOT_MAX_T) {
+            ns >= 1 && ns <= SMALL_SLOT_MAX_SEQS &&
+            nt >= SMALL_SLOT_MIN_T && nt <= SMALL_SLOT_MAX_T) {
             select_sched_slot(false);
-            select_small_slot(nt - SMALL_SLOT_MIN_T);
+            select_small_slot_for_key(((uint32_t) ns << 8) | (uint32_t) nt);
         } else {
             select_small_slot(-1);
             select_sched_slot(is_inject);
         }
     } else if (model.arch != LLM_ARCH_DFLASH) {
-        // Patch 0056+0057: Multi-slot small-batch graph cache for dynamic speculative decode
-        // (LLAMA_DFLASH2_ADAPTIVE [2..8] and LLAMA_DFLASH2_SUFFIX [9..16]):
-        // First distinct T in [2..16] stays on primary reserved sched (0 extra RAM for fixed n_max=7 / AR!),
-        // subsequent distinct T in [2..16] lazily allocate dedicated slots -> 90%+ CUDA Graph reuse!
+        // Patch 0056+0057+0073: Multi-slot small-batch graph cache for dynamic speculative decode
+        // and multi-user concurrency (n_seqs in [1..4], T in [2..32], keyed by (n_seqs, T) with LRU cap 24):
+        // First distinct key stays on primary reserved sched (0 extra RAM for fixed n_max / AR!).
         static const bool multi_slot_en = []() {
             const char * e = std::getenv("LLAMA_MULTI_SLOT_GRAPH");
             return !e || e[0] == '\0' || std::atoi(e) != 0;
         }();
+        const int nt = (int) ubatch.n_tokens;
+        const int ns = (int) ubatch.n_seqs;
         const bool small_ok = multi_slot_en && !graph_reuse_disable &&
             gtype == LLM_GRAPH_TYPE_DEFAULT && n_outputs == (int32_t) ubatch.n_tokens &&
-            ubatch.n_seqs == 1 &&
-            (int) ubatch.n_tokens >= 2 && (int) ubatch.n_tokens <= SMALL_SLOT_MAX_T;
+            ns >= 1 && ns <= SMALL_SLOT_MAX_SEQS &&
+            nt >= 2 && nt <= SMALL_SLOT_MAX_T;
         if (small_ok) {
-            const int nt = (int) ubatch.n_tokens;
-            if (primary_small_nt < 0) {
-                primary_small_nt = nt;
+            const uint32_t key = ((uint32_t) ns << 8) | (uint32_t) nt;
+            if (primary_small_key == 0) {
+                primary_small_key = key;
             }
-            if (nt == primary_small_nt) {
+            if (key == primary_small_key) {
                 select_small_slot(-1);
             } else {
-                select_small_slot(nt - SMALL_SLOT_MIN_T);
+                select_small_slot_for_key(key);
             }
         } else {
             select_small_slot(-1);

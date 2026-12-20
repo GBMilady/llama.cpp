@@ -307,6 +307,7 @@ private:
     llm_graph_result * get_gf_res_prev();
     void select_sched_slot(bool use_alt);
     void select_small_slot(int slot_idx);
+    int  select_small_slot_for_key(uint32_t key);
     void reset_small_slots();
 
     llm_graph_params graph_params(
@@ -486,19 +487,25 @@ private:
     bool                   sched_slot_is_alt = false;
     bool                   ctx_synced        = true; // Patch 0053: skip redundant synchronize() across 8x get_sampled_token_ith()!
 
-    // Patch 0056: Multi-slot small-batch (sched, gf_res) cache for dynamic speculative decode (LLAMA_DFLASH2_ADAPTIVE):
-    // Keeps distinct persistent graphs for n_tokens in [2..8] (first seen T stays on primary sched -> 0 extra RAM when fixed n_max!).
+    // Patch 0056+0073: Multi-slot small-batch (sched, gf_res) cache for dynamic speculative decode
+    // and multi-user concurrency (ubatch.n_seqs <= 4, n_tokens <= 32).
+    // Keyed by (n_seqs << 8) | n_tokens with LRU eviction at SMALL_SLOT_COUNT (24) so memory stays
+    // strictly bounded and first seen key stays on primary reserved sched (0 extra RAM when fixed!).
     struct small_sched_slot {
         ggml_backend_sched_ptr sched;
         llm_graph_result_ptr   gf_res;
         llm_graph_result *     gf_res_active = nullptr;
+        uint32_t               key           = 0;
+        uint64_t               last_used     = 0;
     };
-    static constexpr int SMALL_SLOT_MIN_T = 1;
-    static constexpr int SMALL_SLOT_MAX_T = 16;
-    static constexpr int SMALL_SLOT_COUNT = SMALL_SLOT_MAX_T - SMALL_SLOT_MIN_T + 1;
+    static constexpr int SMALL_SLOT_MIN_T    = 1;
+    static constexpr int SMALL_SLOT_MAX_T    = 32;
+    static constexpr int SMALL_SLOT_MAX_SEQS = 4;
+    static constexpr int SMALL_SLOT_COUNT    = 24;
     std::array<small_sched_slot, SMALL_SLOT_COUNT> small_slots;
-    int     active_small_slot = -1; // -1 = primary reserved sched
-    int     primary_small_nt  = -1; // first small T seen stays on primary sched
+    int      active_small_slot = -1; // -1 = primary reserved sched
+    uint32_t primary_small_key = 0;  // first small (n_seqs, T) seen stays on primary sched
+    uint64_t small_slot_tick   = 0;
     int64_t t_graph_build_us  = 0;
     int64_t t_graph_alloc_us  = 0;
     int32_t n_graph_builds    = 0;

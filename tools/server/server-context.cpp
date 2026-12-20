@@ -3703,6 +3703,52 @@ private:
                     res->id = task.id;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_GET_DRAFT_LORA:
+                {
+                    auto res = std::make_unique<server_task_result_draft_lora>();
+                    res->id = task.id;
+                    json arr = json::array();
+                    const auto cur = common_speculative_get_draft_lora(spec.get());
+                    for (size_t i = 0; i < cur.size(); ++i) {
+                        arr.push_back(json {
+                            { "id",    (int) i },
+                            { "path",  cur[i].path },
+                            { "scale", cur[i].scale },
+                        });
+                    }
+                    res->data = std::move(arr);
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_DRAFT_LORA:
+                {
+                    std::vector<common_draft_lora_entry> entries;
+                    entries.reserve(task.set_draft_lora.size());
+                    for (const auto & kv : task.set_draft_lora) {
+                        entries.push_back({ kv.first, kv.second });
+                    }
+                    const auto sr = common_speculative_set_draft_lora(spec.get(), entries);
+                    if (!sr.ok) {
+                        send_error(task, sr.error, ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    // Target KV & GDN recurrent state stay 100% intact! Only drop stale draft snapshots in checkpoints.
+                    for (auto & slot : slots) {
+                        if (!slot.is_processing()) {
+                            slot.spec_draft.clear();
+                            slot.spec_i_batch.clear();
+                            slot.spec_ckpt.clear();
+                        }
+                    }
+                    auto res = std::make_unique<server_task_result_draft_lora>();
+                    res->id = task.id;
+                    res->data = json {
+                        { "ok",                  true },
+                        { "swap_ms",             sr.swap_ms },
+                        { "n_active",            sr.n_active },
+                        { "target_kv_preserved", true },
+                    };
+                    queue_results.send(std::move(res));
+                } break;
         }
 
         return true;
@@ -6989,6 +7035,64 @@ void server_routes::init_routes() {
         }
 
         GGML_ASSERT(dynamic_cast<server_task_result_apply_lora*>(result.get()) != nullptr);
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->get_draft_lora_adapters = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_DRAFT_LORA);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_draft_lora_adapters = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        if (!body.is_array()) {
+            res->error(format_error_response("Request body must be an array of {path, scale}", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        std::vector<std::pair<std::string, float>> parsed;
+        for (const auto & item : body) {
+            if (!item.is_object() || !item.contains("path")) {
+                res->error(format_error_response("Each draft LoRA entry must be an object with 'path'", ERROR_TYPE_INVALID_REQUEST));
+                return res;
+            }
+            const std::string path = item.at("path").get<std::string>();
+            const float scale = item.contains("scale") ? item.at("scale").get<float>() : 1.0f;
+            parsed.emplace_back(path, scale);
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SET_DRAFT_LORA);
+            task.id = rd.get_new_id();
+            task.set_draft_lora = std::move(parsed);
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
         res->ok(result->to_json());
         return res;
     };

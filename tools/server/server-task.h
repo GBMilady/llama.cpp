@@ -31,6 +31,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_SLOT_ERASE,
     SERVER_TASK_TYPE_GET_LORA,
     SERVER_TASK_TYPE_SET_LORA,
+    SERVER_TASK_TYPE_GET_DRAFT_LORA,
+    SERVER_TASK_TYPE_SET_DRAFT_LORA,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -246,6 +248,9 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_SET_LORA
     std::map<int, float> set_lora; // mapping adapter ID -> scale
+
+    // Patch 0069: used by SERVER_TASK_TYPE_SET_DRAFT_LORA (path + scale)
+    std::vector<std::pair<std::string, float>> set_draft_lora;
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -687,6 +692,11 @@ struct server_task_result_get_lora : server_task_result {
 
 struct server_task_result_apply_lora : server_task_result {
     virtual json to_json() override;
+};
+
+struct server_task_result_draft_lora : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
 };
 
 // used exclusively by router mode

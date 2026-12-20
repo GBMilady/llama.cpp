@@ -102,6 +102,26 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
 // print statistics about the speculative decoding
 void common_speculative_print_stats(const common_speculative * spec);
 
+// Patch 0069: DFlash2/draft LoRA hot-swap (~5-25 ms) preserving target KV & GDN state
+struct common_draft_lora_entry {
+    std::string path;
+    float       scale = 1.0f;
+};
+
+struct common_draft_lora_swap_result {
+    bool        ok       = false;
+    double      swap_ms  = 0.0;
+    int32_t     n_active = 0;
+    std::string error;
+};
+
+common_draft_lora_swap_result common_speculative_set_draft_lora(
+        common_speculative * spec,
+        const std::vector<common_draft_lora_entry> & entries);
+
+std::vector<common_draft_lora_entry> common_speculative_get_draft_lora(
+        const common_speculative * spec);
+
 struct common_speculative_deleter {
     void operator()(common_speculative * s) { common_speculative_free(s); }
 };

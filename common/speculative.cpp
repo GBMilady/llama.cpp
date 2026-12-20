@@ -1822,6 +1822,12 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
+            // Patch 0069: If ctx_dft KV was cleared during a live draft-LoRA hot-swap while ctx_tgt
+            // stayed warm at pos0 > 0, skip just 1 draft call so process() seeds fresh features.
+            if (dp.pos0 > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) < 0) {
+                continue;
+            }
+
             if (bypass_en) {
                 auto & st = bypass_st[seq_id];
                 if (st.prev_pos0 >= 0 && dp.pos0 > st.prev_pos0 && st.t_prev_us > 0) {
@@ -3327,6 +3333,11 @@ struct common_speculative {
     std::vector<common_speculative_impl *> impl_last;
 
     std::vector<double> synth_probs;
+
+    // Patch 0069: draft context & cached LoRA adapters for ~5-25 ms hot-swap keeping target KV/GDN intact
+    llama_context * ctx_dft = nullptr;
+    std::unordered_map<std::string, llama_adapter_lora *> draft_lora_cache;
+    std::vector<common_draft_lora_entry>                  draft_lora_active;
 };
 
 static common_ngram_map get_common_ngram_map(
@@ -3939,7 +3950,45 @@ common_speculative * common_speculative_init(common_params_speculative & params,
         /* .impls       = */ std::move(impls),
         /* .impl_last   = */ std::vector<common_speculative_impl *>(n_seq, nullptr),
         /* .synth_probs = */ {},
+        /* .ctx_dft     = */ params.draft.ctx_dft,
+        /* .draft_lora_cache  = */ {},
+        /* .draft_lora_active = */ {},
     });
+
+    // Patch 0069: Optional startup DFlash2/draft LoRA(s) via LLAMA_DFLASH2_LORA=path[:scale][,path2[:scale2]...]
+    if (result->ctx_dft != nullptr) {
+        if (const char * env = std::getenv("LLAMA_DFLASH2_LORA")) {
+            if (env[0] != '\0') {
+                std::vector<common_draft_lora_entry> entries;
+                std::string s(env);
+                size_t start = 0;
+                while (start < s.size()) {
+                    size_t comma = s.find(',', start);
+                    std::string item = (comma == std::string::npos) ? s.substr(start) : s.substr(start, comma - start);
+                    start = (comma == std::string::npos) ? s.size() : (comma + 1);
+                    if (item.empty()) continue;
+                    float scale = 1.0f;
+                    size_t colon = item.rfind(':');
+                    // only treat ':' as scale delimiter if the suffix parses as a float (avoid Windows drive letters)
+                    if (colon != std::string::npos && colon + 1 < item.size()) {
+                        char * endp = nullptr;
+                        float v = std::strtof(item.c_str() + colon + 1, &endp);
+                        if (endp && *endp == '\0') {
+                            scale = v;
+                            item.resize(colon);
+                        }
+                    }
+                    entries.push_back({ item, scale });
+                }
+                if (!entries.empty()) {
+                    auto sr = common_speculative_set_draft_lora(result.get(), entries);
+                    if (!sr.ok) {
+                        SPC_ERR("failed to load LLAMA_DFLASH2_LORA: %s\n", sr.error.c_str());
+                    }
+                }
+            }
+        }
+    }
 
     const int32_t n_max_configured = common_speculative_n_max(&params);
     const int32_t n_max_effective  = common_speculative_n_max(result.get());
@@ -3974,7 +4023,88 @@ void common_speculative_free(common_speculative * spec) {
         return;
     }
 
+    if (spec->ctx_dft != nullptr && !spec->draft_lora_active.empty()) {
+        llama_set_adapters_lora(spec->ctx_dft, nullptr, 0, nullptr);
+    }
+    for (auto & kv : spec->draft_lora_cache) {
+        if (kv.second != nullptr) {
+            llama_adapter_lora_free(kv.second);
+        }
+    }
+    spec->draft_lora_cache.clear();
+
     delete spec;
+}
+
+common_draft_lora_swap_result common_speculative_set_draft_lora(
+        common_speculative * spec,
+        const std::vector<common_draft_lora_entry> & entries) {
+    common_draft_lora_swap_result res;
+    if (spec == nullptr || spec->ctx_dft == nullptr) {
+        res.error = "speculative draft context is not active";
+        return res;
+    }
+
+    const int64_t t0_us = ggml_time_us();
+    auto * ctx_dft = spec->ctx_dft;
+    auto * model_dft = const_cast<llama_model *>(llama_get_model(ctx_dft));
+
+    std::vector<llama_adapter_lora *> ptrs;
+    std::vector<float>                scales;
+    std::vector<common_draft_lora_entry> active;
+    ptrs.reserve(entries.size());
+    scales.reserve(entries.size());
+    active.reserve(entries.size());
+
+    for (const auto & e : entries) {
+        if (e.path.empty() || e.scale == 0.0f) {
+            continue;
+        }
+        auto it = spec->draft_lora_cache.find(e.path);
+        llama_adapter_lora * adp = nullptr;
+        if (it != spec->draft_lora_cache.end()) {
+            adp = it->second;
+        } else {
+            adp = llama_adapter_lora_init(model_dft, e.path.c_str());
+            if (adp == nullptr) {
+                res.error = "failed to load draft LoRA adapter: " + e.path;
+                return res;
+            }
+            spec->draft_lora_cache.emplace(e.path, adp);
+        }
+        ptrs.push_back(adp);
+        scales.push_back(e.scale);
+        active.push_back(e);
+    }
+
+    const int32_t rc = llama_set_adapters_lora(ctx_dft, ptrs.empty() ? nullptr : ptrs.data(), ptrs.size(), scales.empty() ? nullptr : scales.data());
+    if (rc != 0) {
+        res.error = "llama_set_adapters_lora(ctx_dft) failed";
+        return res;
+    }
+
+    // Clear ONLY ctx_dft's tiny KV cache so injected K/V reflect the new draft LoRA;
+    // ctx_tgt's KV cache & GDN recurrent states remain 100% intact!
+    if (auto * mem_dft = llama_get_memory(ctx_dft)) {
+        llama_memory_clear(mem_dft, true);
+    }
+
+    spec->draft_lora_active = std::move(active);
+    res.ok       = true;
+    res.n_active = (int32_t) spec->draft_lora_active.size();
+    res.swap_ms  = (double) (ggml_time_us() - t0_us) / 1000.0;
+
+    SPC_INF("draft LoRA hot-swap: %d active adapter(s) in %.2f ms (target KV/GDN preserved!)\n",
+            res.n_active, res.swap_ms);
+    return res;
+}
+
+std::vector<common_draft_lora_entry> common_speculative_get_draft_lora(
+        const common_speculative * spec) {
+    if (spec == nullptr) {
+        return {};
+    }
+    return spec->draft_lora_active;
 }
 
 common_speculative_draft_params & common_speculative_get_draft_params(

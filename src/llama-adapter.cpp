@@ -18,6 +18,11 @@ ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
         return nullptr;
     }
 
+    // Patch 0074: sparse non-contiguous layer gating (0 wasted ggml_add ops on zero-norm layers)
+    if (!layer_active.empty() && ((size_t) il >= layer_active.size() || !layer_active[il])) {
+        return nullptr;
+    }
+
     return tensors[il];
 }
 
@@ -102,10 +107,16 @@ bool llama_adapter_cvec::apply(
         int32_t il_end) {
     const auto & hparams = model.hparams;
 
+    const int32_t prev_start = layer_start;
+    const int32_t prev_end   = layer_end;
+    const std::vector<uint8_t> prev_active = layer_active;
+
     if (data == nullptr) {
         // disable the current control vector (but leave allocated for later)
         layer_start = -1;
         layer_end   = -1;
+        layer_active.clear();
+        last_topology_changed = (prev_start != -1 || prev_end != -1 || !prev_active.empty());
         return true;
     }
 
@@ -123,14 +134,30 @@ bool llama_adapter_cvec::apply(
     layer_start = il_start;
     layer_end   = il_end;
 
+    // Patch 0074: automatically mark sparse non-zero layers so non-contiguous subsets
+    // (e.g. QSA-only {23,27,31} vs GDN-only {24,28,30}) emit 0 extra ggml_add ops on zero layers.
+    std::vector<uint8_t> new_active(hparams.n_layer(), 0);
     for (size_t il = 1; il < hparams.n_layer(); il++) {
         assert(tensors[il] != nullptr);
 
         const size_t off = n_embd * (il - 1); // buffer doesn't have data for layer 0, since it's never present
         if (off + n_embd <= len) {
-            ggml_backend_tensor_set(tensors[il], data + off, 0, n_embd * ggml_element_size(tensors[il]));
+            const float * src = data + off;
+            ggml_backend_tensor_set(tensors[il], src, 0, n_embd * ggml_element_size(tensors[il]));
+            if ((int32_t) il >= il_start && (int32_t) il <= il_end) {
+                double norm2 = 0.0;
+                for (int j = 0; j < n_embd; ++j) {
+                    norm2 += (double) src[j] * (double) src[j];
+                }
+                if (norm2 > 1e-24) {
+                    new_active[il] = 1;
+                }
+            }
         }
     }
+
+    layer_active = std::move(new_active);
+    last_topology_changed = (layer_start != prev_start || layer_end != prev_end || layer_active != prev_active);
 
     return true;
 }

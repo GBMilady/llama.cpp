@@ -33,6 +33,8 @@ enum server_task_type {
     SERVER_TASK_TYPE_SET_LORA,
     SERVER_TASK_TYPE_GET_DRAFT_LORA,
     SERVER_TASK_TYPE_SET_DRAFT_LORA,
+    SERVER_TASK_TYPE_GET_STEERING,
+    SERVER_TASK_TYPE_SET_STEERING,
     SERVER_TASK_TYPE_TTS,
 };
 
@@ -251,6 +253,9 @@ struct server_task {
 
     // Patch 0069: used by SERVER_TASK_TYPE_SET_DRAFT_LORA (path + scale)
     std::vector<std::pair<std::string, float>> set_draft_lora;
+
+    // Patch 0074: used by SERVER_TASK_TYPE_SET_STEERING (consensual activation steering)
+    json set_steering;
 
     // used by SERVER_TASK_TYPE_TTS
     mtmd_helper::gen_audio::inp tts_inp;
@@ -695,6 +700,12 @@ struct server_task_result_apply_lora : server_task_result {
 };
 
 struct server_task_result_draft_lora : server_task_result {
+    json data;
+    virtual json to_json() override { return data; }
+};
+
+// Patch 0074: consensual steering state / audit result
+struct server_task_result_steering : server_task_result {
     json data;
     virtual json to_json() override { return data; }
 };

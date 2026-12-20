@@ -27,11 +27,18 @@ struct llama_adapter_cvec {
             int32_t il_start,
             int32_t il_end);
 
+    // Patch 0074: true iff the set of active non-zero layers changed on the last apply()
+    bool topology_changed() const { return last_topology_changed; }
+
 private:
     bool init(const llama_model & model);
 
     int32_t layer_start = -1;
     int32_t layer_end   = -1;
+
+    // Patch 0074: sparse per-layer active mask (empty => contiguous [layer_start, layer_end])
+    std::vector<uint8_t> layer_active;
+    bool last_topology_changed = false;
 
     std::vector<ggml_context_ptr> ctxs;
     std::vector<ggml_backend_buffer_ptr> bufs;

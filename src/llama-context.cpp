@@ -2022,7 +2022,11 @@ bool llama_context::set_adapter_cvec(
 
     bool res = cvec->apply(model, data, len, n_embd, il_start, il_end);
 
-    sched_need_reserve = true;
+    // Patch 0074: only invalidate cached graphs / Patch 0073 small_slots when active layer topology changes;
+    // in-place dose sweeps or target<->null swaps on identical layers reuse the compiled Metal graph (<0.1ms)!
+    if (res && cvec->topology_changed()) {
+        sched_need_reserve = true;
+    }
 
     return res;
 }

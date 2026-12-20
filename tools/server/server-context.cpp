@@ -1159,6 +1159,86 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
+    // Patch 0074: transparent consensual activation steering state & audit ring buffer
+    struct steering_runtime_state {
+        bool               active         = false;
+        std::string        label;
+        std::string        gguf_path;
+        std::vector<int>   layers;
+        float              alpha          = 0.0f;
+        json               layer_l2_norms = json::object();
+        float              max_l2_ceiling = 25.0f;
+        json               consent        = json::object();
+        std::string        updated_at_utc;
+        std::deque<json>   audit_recent;
+    } steering_st;
+
+    static std::string steering_utc_now() {
+        const auto now = std::chrono::system_clock::now();
+        const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+        std::tm tm_utc {};
+#ifdef _WIN32
+        gmtime_s(&tm_utc, &tt);
+#else
+        gmtime_r(&tt, &tm_utc);
+#endif
+        char buf[32];
+        std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+        return std::string(buf);
+    }
+
+    static float steering_max_l2_limit() {
+        const char * e = std::getenv("LLAMA_STEERING_MAX_L2");
+        if (e && e[0] != '\0') {
+            const float v = std::strtof(e, nullptr);
+            if (std::isfinite(v) && v > 0.0f) {
+                return v;
+            }
+        }
+        return 25.0f;
+    }
+
+    void steering_record_audit(const json & entry) {
+        steering_st.audit_recent.push_back(entry);
+        while (steering_st.audit_recent.size() > 8) {
+            steering_st.audit_recent.pop_front();
+        }
+        const char * log_env = std::getenv("LLAMA_STEERING_AUDIT_LOG");
+        if (log_env && log_env[0] != '\0') {
+            try {
+                std::filesystem::path lp(log_env);
+                if (lp.has_parent_path()) {
+                    std::filesystem::create_directories(lp.parent_path());
+                }
+                std::ofstream fout(lp, std::ios::app);
+                if (fout) {
+                    fout << entry.dump() << "\n";
+                }
+            } catch (...) {
+                // never crash server on audit file I/O error
+            }
+        }
+    }
+
+    json steering_state_json() const {
+        json recent = json::array();
+        for (const auto & e : steering_st.audit_recent) {
+            recent.push_back(e);
+        }
+        return json {
+            { "active",          steering_st.active },
+            { "label",           steering_st.label },
+            { "gguf_path",       steering_st.gguf_path },
+            { "layers",          steering_st.layers },
+            { "alpha",           steering_st.alpha },
+            { "layer_l2_norms",  steering_st.layer_l2_norms },
+            { "max_l2_ceiling",  steering_max_l2_limit() },
+            { "consent",         steering_st.consent },
+            { "updated_at_utc",  steering_st.updated_at_utc },
+            { "audit_recent",    std::move(recent) },
+        };
+    }
+
     // Patch 0068: Post-turn idle <think>-strip KV compaction config & resolved tag tokens
     bool        idle_think_compact_en    = false;
     int32_t     idle_think_compact_chunk = 512;
@@ -3747,6 +3827,230 @@ private:
                         { "n_active",            sr.n_active },
                         { "target_kv_preserved", true },
                     };
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_GET_STEERING:
+                {
+                    auto res = std::make_unique<server_task_result_steering>();
+                    res->id = task.id;
+                    res->data = steering_state_json();
+                    queue_results.send(std::move(res));
+                } break;
+            case SERVER_TASK_TYPE_SET_STEERING:
+                {
+                    const auto t_sw0 = std::chrono::steady_clock::now();
+                    const json & req_j = task.set_steering;
+                    const bool want_active = req_j.value("active", false);
+                    const std::string ts = steering_utc_now();
+
+                    if (!want_active) {
+                        const int rc = llama_set_adapter_cvec(ctx_tgt, nullptr, 0, 0, -1, -1);
+                        if (rc != 0) {
+                            send_error(task, "Failed to disarm control vector", ERROR_TYPE_SERVER);
+                            break;
+                        }
+                        for (auto & slot : slots) {
+                            if (!slot.is_processing()) {
+                                slot.spec_draft.clear();
+                                slot.spec_i_batch.clear();
+                                slot.spec_ckpt.clear();
+                            }
+                        }
+                        steering_st.active         = false;
+                        steering_st.label          = "";
+                        steering_st.gguf_path      = "";
+                        steering_st.layers.clear();
+                        steering_st.alpha          = 0.0f;
+                        steering_st.layer_l2_norms = json::object();
+                        steering_st.consent        = req_j.contains("consent") ? req_j.at("consent") : json::object();
+                        steering_st.updated_at_utc = ts;
+
+                        const double swap_ms = std::chrono::duration<double, std::milli>(
+                                std::chrono::steady_clock::now() - t_sw0).count();
+                        steering_record_audit(json {
+                            { "ts_utc",  ts },
+                            { "action",  "disarm" },
+                            { "swap_ms", swap_ms },
+                        });
+
+                        auto res = std::make_unique<server_task_result_steering>();
+                        res->id = task.id;
+                        res->data = steering_state_json();
+                        res->data["ok"]                  = true;
+                        res->data["swap_ms"]             = swap_ms;
+                        res->data["target_kv_preserved"] = true;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
+                    // Fail-closed consent guard: never silently clamp without opt_in=true
+                    const bool offline_eval = []() {
+                        const char * e = std::getenv("LLAMA_STEERING_OFFLINE_EVAL");
+                        return e && e[0] != '\0' && std::atoi(e) != 0;
+                    }();
+                    const json consent_j = req_j.contains("consent") && req_j.at("consent").is_object()
+                        ? req_j.at("consent") : json::object();
+                    const bool opt_in = consent_j.value("opt_in", false);
+                    if (!opt_in && !offline_eval) {
+                        send_error(task, "Consensual steering rejected: consent.opt_in must be true", ERROR_TYPE_PERMISSION);
+                        break;
+                    }
+
+                    if (!req_j.contains("gguf_path") || !req_j.at("gguf_path").is_string()) {
+                        send_error(task, "Missing required string field 'gguf_path'", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    const std::string raw_path = req_j.at("gguf_path").get<std::string>();
+                    std::filesystem::path canon_path;
+                    try {
+                        canon_path = std::filesystem::weakly_canonical(std::filesystem::path(raw_path));
+                    } catch (...) {
+                        send_error(task, "Invalid gguf_path", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (!std::filesystem::is_regular_file(canon_path)) {
+                        send_error(task, "Steering GGUF file not found: " + raw_path, ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    // Optional allowlisted directory check (LLAMA_STEERING_DIR)
+                    const char * allow_dir_env = std::getenv("LLAMA_STEERING_DIR");
+                    if (allow_dir_env && allow_dir_env[0] != '\0') {
+                        const auto allow_dir = std::filesystem::weakly_canonical(std::filesystem::path(allow_dir_env));
+                        const std::string cstr = canon_path.string();
+                        const std::string astr = allow_dir.string();
+                        const bool inside = (cstr.rfind(astr, 0) == 0) &&
+                            (cstr.size() == astr.size() || cstr[astr.size()] == '/' || cstr[astr.size()] == '\\');
+                        if (!inside) {
+                            send_error(task, "Steering GGUF path is outside LLAMA_STEERING_DIR allowlist", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
+                    }
+
+                    const float alpha = req_j.value("alpha", 1.0f);
+                    if (!std::isfinite(alpha) || std::fabs(alpha) > 100.0f) {
+                        send_error(task, "Invalid alpha scale", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const llama_model * mdl = llama_get_model(ctx_tgt);
+                    const int32_t n_layer   = llama_model_n_layer(mdl);
+                    const int32_t n_embd    = llama_model_n_embd(mdl);
+
+                    // Optional explicit layer mask subset
+                    std::vector<uint8_t> allowed_layers;
+                    if (req_j.contains("layers")) {
+                        if (!req_j.at("layers").is_array() || req_j.at("layers").empty()) {
+                            send_error(task, "'layers' must be a non-empty array of 0-based layer indices in [1, n_layer-1]", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                        allowed_layers.assign((size_t) n_layer, 0);
+                        bool bad_layer = false;
+                        for (const auto & item : req_j.at("layers")) {
+                            if (!item.is_number_integer()) { bad_layer = true; break; }
+                            const int li = item.get<int>();
+                            if (li <= 0 || li >= n_layer) { bad_layer = true; break; }
+                            allowed_layers[(size_t) li] = 1;
+                        }
+                        if (bad_layer) {
+                            send_error(task, "Requested layer index out of valid steering range [1, n_layer-1]", ERROR_TYPE_INVALID_REQUEST);
+                            break;
+                        }
+                    }
+
+                    auto cvec_data = common_control_vector_load({ { alpha, canon_path.string() } }, n_layer);
+                    if (cvec_data.n_embd != n_embd || cvec_data.data.empty()) {
+                        send_error(task, "Failed to load steering GGUF or n_embd mismatch", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const float max_l2 = steering_max_l2_limit();
+                    std::vector<int> active_layers;
+                    json layer_norms = json::object();
+                    int32_t il_start = n_layer;
+                    int32_t il_end   = -1;
+                    bool l2_exceeded = false;
+                    std::string l2_err;
+
+                    const int32_t stored_layers = (int32_t) (cvec_data.data.size() / (size_t) n_embd);
+                    for (int32_t il = 1; il < n_layer && il <= stored_layers; ++il) {
+                        float * ptr = cvec_data.data.data() + (size_t) (il - 1) * (size_t) n_embd;
+                        if (!allowed_layers.empty() && !allowed_layers[(size_t) il]) {
+                            std::fill(ptr, ptr + n_embd, 0.0f);
+                            continue;
+                        }
+                        double norm2 = 0.0;
+                        for (int32_t j = 0; j < n_embd; ++j) {
+                            norm2 += (double) ptr[j] * (double) ptr[j];
+                        }
+                        const float l2 = (float) std::sqrt(norm2);
+                        if (l2 > 1e-12f) {
+                            if (l2 > max_l2) {
+                                l2_exceeded = true;
+                                l2_err = "Layer " + std::to_string(il) + " L2 norm (" + std::to_string(l2) +
+                                         ") exceeds max_l2 ceiling (" + std::to_string(max_l2) + ")";
+                                break;
+                            }
+                            active_layers.push_back(il);
+                            layer_norms["L" + std::to_string(il)] = std::round((double) l2 * 10000.0) / 10000.0;
+                            il_start = std::min(il_start, il);
+                            il_end   = std::max(il_end, il);
+                        }
+                    }
+                    if (l2_exceeded) {
+                        send_error(task, l2_err, ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+                    if (active_layers.empty()) {
+                        send_error(task, "No non-zero steering layers remained after masking/scaling", ERROR_TYPE_INVALID_REQUEST);
+                        break;
+                    }
+
+                    const int rc = llama_set_adapter_cvec(
+                            ctx_tgt, cvec_data.data.data(), cvec_data.data.size(), n_embd, il_start, il_end);
+                    if (rc != 0) {
+                        send_error(task, "llama_set_adapter_cvec failed", ERROR_TYPE_SERVER);
+                        break;
+                    }
+
+                    // Keep target KV & GDN recurrent state 100% intact; only clear stale draft scratch on idle slots
+                    for (auto & slot : slots) {
+                        if (!slot.is_processing()) {
+                            slot.spec_draft.clear();
+                            slot.spec_i_batch.clear();
+                            slot.spec_ckpt.clear();
+                        }
+                    }
+
+                    steering_st.active         = true;
+                    steering_st.label          = req_j.value("label", canon_path.stem().string());
+                    steering_st.gguf_path      = canon_path.string();
+                    steering_st.layers         = active_layers;
+                    steering_st.alpha          = alpha;
+                    steering_st.layer_l2_norms = layer_norms;
+                    steering_st.max_l2_ceiling = max_l2;
+                    steering_st.consent        = consent_j;
+                    steering_st.updated_at_utc = ts;
+
+                    const double swap_ms = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t_sw0).count();
+                    steering_record_audit(json {
+                        { "ts_utc",         ts },
+                        { "action",         "engage" },
+                        { "label",          steering_st.label },
+                        { "layers",         active_layers },
+                        { "alpha",          alpha },
+                        { "layer_l2_norms", layer_norms },
+                        { "consent",        consent_j },
+                        { "swap_ms",        swap_ms },
+                    });
+
+                    auto res = std::make_unique<server_task_result_steering>();
+                    res->id = task.id;
+                    res->data = steering_state_json();
+                    res->data["ok"]                  = true;
+                    res->data["swap_ms"]             = swap_ms;
+                    res->data["target_kv_preserved"] = true;
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -7082,6 +7386,55 @@ void server_routes::init_routes() {
             server_task task(SERVER_TASK_TYPE_SET_DRAFT_LORA);
             task.id = rd.get_new_id();
             task.set_draft_lora = std::move(parsed);
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    // Patch 0074: transparent consensual activation steering endpoints
+    this->get_steering_vector = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_GET_STEERING);
+            task.id = rd.get_new_id();
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
+        return res;
+    };
+
+    this->post_steering_vector = [this](const server_http_req & req) {
+        auto res = create_response();
+        const json body = json::parse(req.body);
+        if (!body.is_object()) {
+            res->error(format_error_response("Request body must be a JSON object", ERROR_TYPE_INVALID_REQUEST));
+            return res;
+        }
+        auto & rd = res->rd;
+        {
+            server_task task(SERVER_TASK_TYPE_SET_STEERING);
+            task.id = rd.get_new_id();
+            task.set_steering = body;
             rd.post_task(std::move(task));
         }
         auto result = rd.next(req.should_stop);

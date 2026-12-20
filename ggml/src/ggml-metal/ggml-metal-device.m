@@ -1010,6 +1010,7 @@ struct ggml_metal_rsets {
 
     // background heartbeat thread to keep the residency sets alive
     atomic_bool           d_stop;
+    atomic_bool           resident;
     atomic_int            d_loop;
     atomic_int            in_flight;
     atomic_uint_least64_t last_active_ns;
@@ -1107,6 +1108,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                   __func__, res->keep_alive_s, res->ka_pipeline ? res->keepalive_ms : 0);
 
     atomic_store_explicit(&res->d_stop, false, memory_order_relaxed);
+    atomic_store_explicit(&res->resident, true, memory_order_relaxed);
     atomic_store_explicit(&res->d_loop, res->loops_per_s*res->keep_alive_s, memory_order_relaxed);
     atomic_store_explicit(&res->in_flight, 0, memory_order_relaxed);
     atomic_store_explicit(&res->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
@@ -1125,18 +1127,53 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
         const uint64_t ka_window_ns   = (uint64_t) res->keep_alive_s * 1000000000ULL;
 
         while (!atomic_load_explicit(&res->d_stop, memory_order_relaxed)) {
+            const bool vm_pressure = ggml_metal_vm_under_pressure();
 #if defined(GGML_METAL_HAS_RESIDENCY_SETS)
             if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
-                if (atomic_load_explicit(&res->d_loop, memory_order_relaxed) > 0) {
+                const int cur_loop = atomic_load_explicit(&res->d_loop, memory_order_relaxed);
+                if (cur_loop > 0 && !vm_pressure) {
                     [res->lock lock];
 
                     for (int i = 0; i < (int) res->data.count; ++i) {
                         [res->data[i] requestResidency];
                     }
+                    atomic_store_explicit(&res->resident, true, memory_order_release);
 
                     atomic_fetch_sub_explicit(&res->d_loop, 1, memory_order_relaxed);
 
                     [res->lock unlock];
+                } else if (atomic_load_explicit(&res->resident, memory_order_acquire) &&
+                           atomic_load_explicit(&res->in_flight, memory_order_acquire) == 0) {
+                    // Patch 0072: Actively call endResidency when idle > keep_alive_s OR macOS VM pressure
+                    // fires (level >= WARN) so clean mmap weights yield immediately to heavy local GPU training!
+                    bool ended = false;
+                    [res->lock lock];
+                    if (atomic_load_explicit(&res->in_flight, memory_order_acquire) == 0 &&
+                        atomic_load_explicit(&res->resident, memory_order_relaxed)) {
+                        for (int i = 0; i < (int) res->data.count; ++i) {
+                            [res->data[i] endResidency];
+                        }
+                        atomic_store_explicit(&res->resident, false, memory_order_release);
+                        atomic_store_explicit(&res->d_loop, 0, memory_order_relaxed);
+                        ended = true;
+                    }
+                    [res->lock unlock];
+
+                    // Flush residency release on dedicated ka_queue (Apple forum 839089 workaround)
+                    if (ended && ka_queue != nil && res->ka_pipeline != nil && res->ka_buf != nil) {
+                        @autoreleasepool {
+                            id<MTLCommandBuffer> cb = [ka_queue commandBuffer];
+                            id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+                            [en setComputePipelineState:res->ka_pipeline];
+                            [en setBuffer:res->ka_buf offset:0 atIndex:0];
+                            [en dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                            [en endEncoding];
+                            [cb commit];
+                            [cb waitUntilCompleted];
+                        }
+                        GGML_LOG_INFO("%s: released Metal residency sets (%s) — wired weights yielded to OS\n",
+                                      __func__, vm_pressure ? "VM pressure" : "idle timeout");
+                    }
                 }
             }
 #endif
@@ -1147,7 +1184,7 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
 
                 if (atomic_load_explicit(&res->in_flight, memory_order_acquire) == 0 &&
                     idle_ns >= ka_idle_min_ns && idle_ns <= ka_window_ns &&
-                    (now_ns - last_ka_ns) >= ka_interval_ns && !ggml_metal_vm_under_pressure()) {
+                    (now_ns - last_ka_ns) >= ka_interval_ns && !vm_pressure) {
                     @autoreleasepool {
                         NSArray * snapshot = nil;
                         [res->lock lock];
@@ -1848,6 +1885,21 @@ void ggml_metal_device_rsets_keep_alive(ggml_metal_device_t dev) {
         return;
     }
 
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (!atomic_load_explicit(&dev->rsets->resident, memory_order_acquire)) {
+            [dev->rsets->lock lock];
+            if (!atomic_load_explicit(&dev->rsets->resident, memory_order_relaxed)) {
+                for (int i = 0; i < (int) dev->rsets->data.count; ++i) {
+                    [dev->rsets->data[i] requestResidency];
+                }
+                atomic_store_explicit(&dev->rsets->resident, true, memory_order_release);
+            }
+            [dev->rsets->lock unlock];
+        }
+    }
+#endif
+
     atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
     atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
 }
@@ -1858,6 +1910,21 @@ void ggml_metal_device_rsets_busy_inc(ggml_metal_device_t dev) {
     }
 
     atomic_fetch_add_explicit(&dev->rsets->in_flight, 1, memory_order_acq_rel);
+#if defined(GGML_METAL_HAS_RESIDENCY_SETS)
+    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+        if (!atomic_load_explicit(&dev->rsets->resident, memory_order_acquire)) {
+            [dev->rsets->lock lock];
+            if (!atomic_load_explicit(&dev->rsets->resident, memory_order_relaxed)) {
+                for (int i = 0; i < (int) dev->rsets->data.count; ++i) {
+                    [dev->rsets->data[i] requestResidency];
+                }
+                atomic_store_explicit(&dev->rsets->resident, true, memory_order_release);
+            }
+            [dev->rsets->lock unlock];
+        }
+    }
+#endif
+    atomic_store_explicit(&dev->rsets->d_loop, dev->rsets->loops_per_s*dev->rsets->keep_alive_s, memory_order_relaxed);
     atomic_store_explicit(&dev->rsets->last_active_ns, ggml_metal_uptime_ns(), memory_order_relaxed);
 }
 

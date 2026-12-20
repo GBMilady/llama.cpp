@@ -1807,6 +1807,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             const char * env = std::getenv("LLAMA_DFLASH2_BYPASS");
             return env && env[0] != '\0' && std::atoi(env) != 0;
         }();
+        static const float bypass_min_temp = []() {
+            const char * env = std::getenv("LLAMA_DFLASH2_BYPASS_MIN_TEMP");
+            if (!env || env[0] == '\0') {
+                return 0.7f; // Patch 0071: gate bypass to high-temp stochastic streams; keeps greedy/low-temp 100% deterministic
+            }
+            return std::strtof(env, nullptr);
+        }();
         const int64_t t_now_us = bypass_en ? ggml_time_us() : 0;
 
         batch.clear();
@@ -1828,7 +1835,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
-            if (bypass_en) {
+            const bool seq_bypass_en = bypass_en && params.probabilistic && dp.result_q && (dp.temp >= bypass_min_temp);
+            if (seq_bypass_en) {
                 auto & st = bypass_st[seq_id];
                 if (st.prev_pos0 >= 0 && dp.pos0 > st.prev_pos0 && st.t_prev_us > 0) {
                     const int64_t dt_us = t_now_us - st.t_prev_us;
@@ -1903,9 +1911,14 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                             if (st.calibrating_ar && --st.cal_ar_rem <= 0) {
                                 st.calibrating_ar = false;
                                 double mean_tps = 0.0;
-                                for (int i = 0; i < st.spec_ring_cnt; ++i) mean_tps += st.spec_tps_ring[i];
+                                double mean_tok = 0.0;
+                                for (int i = 0; i < st.spec_ring_cnt; ++i) {
+                                    mean_tps += st.spec_tps_ring[i];
+                                    mean_tok += (double) st.spec_tok_ring[i];
+                                }
                                 mean_tps = st.spec_ring_cnt > 0 ? mean_tps / (double) st.spec_ring_cnt : 0.0;
-                                if (st.ewma_ar_tps > 0.0 && mean_tps < 0.92 * st.ewma_ar_tps) {
+                                mean_tok = st.spec_ring_cnt > 0 ? mean_tok / (double) st.spec_ring_cnt : 0.0;
+                                if (st.ewma_ar_tps > 0.0 && mean_tps < 0.92 * st.ewma_ar_tps && mean_tok < 2.2) {
                                     st.bypassed   = true;
                                     st.bypass_rem = st.reprobe_interval;
                                 }

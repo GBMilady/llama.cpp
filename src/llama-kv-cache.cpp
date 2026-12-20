@@ -1514,7 +1514,7 @@ ggml_tensor * llama_kv_cache::get_k(ggml_context * ctx, int32_t il, uint32_t n_k
     auto * k = layers[ikv].k;
 
     const uint64_t kv_size      = cold_slab_size > 0 ? (uint64_t) cold_slab_size : get_size();
-    const uint32_t n_kv_view    = cold_slab_size > 0 ? cold_slab_size : n_kv;
+    const uint32_t n_kv_view    = is_cold_kv() ? cold_slab_size : (cold_slab_size > 0 ? std::min(n_kv, cold_slab_size) : n_kv);
     const uint64_t n_embd_k_gqa = k->ne[0];
 
     assert(n_embd_k_gqa == hparams.n_embd_k_gqa(il));
@@ -1535,7 +1535,7 @@ ggml_tensor * llama_kv_cache::get_v(ggml_context * ctx, int32_t il, uint32_t n_k
     auto * v = layers[ikv].v;
 
     const uint64_t kv_size      = cold_slab_size > 0 ? (uint64_t) cold_slab_size : get_size();
-    const uint32_t n_kv_view    = cold_slab_size > 0 ? cold_slab_size : n_kv;
+    const uint32_t n_kv_view    = is_cold_kv() ? cold_slab_size : (cold_slab_size > 0 ? std::min(n_kv, cold_slab_size) : n_kv);
     const uint64_t n_embd_v_gqa = v->ne[0];
 
     // [TAG_V_CACHE_VARIABLE]

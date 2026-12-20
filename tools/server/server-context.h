@@ -147,6 +147,8 @@ struct server_routes {
     server_http_context::handler_t post_draft_lora_adapters;
     server_http_context::handler_t get_steering_vector;
     server_http_context::handler_t post_steering_vector;
+    server_http_context::handler_t get_telemetry;
+    server_http_context::handler_t get_telemetry_stream;
 
     // to be used in router mode
     json get_model_info() const;

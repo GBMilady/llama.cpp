@@ -21,6 +21,7 @@ add_library(${TARGET} STATIC
     server-realtime.h
     server-stream.cpp
     server-stream.h
+    server-telemetry.h
     server-tools.cpp
     server-tools.h
     server-mcp.cpp

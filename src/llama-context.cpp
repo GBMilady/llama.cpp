@@ -2031,6 +2031,19 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::set_eval_callback(
+            ggml_backend_sched_eval_callback cb_eval,
+            void * cb_eval_user_data) {
+    if (cparams.cb_eval == cb_eval && cparams.cb_eval_user_data == cb_eval_user_data) {
+        return;
+    }
+    cparams.cb_eval           = cb_eval;
+    cparams.cb_eval_user_data = cb_eval_user_data;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
@@ -5379,6 +5392,16 @@ int32_t llama_set_adapter_cvec(
     bool res = ctx->set_adapter_cvec(data, len, n_embd, il_start, il_end);
 
     return res ? 0 : -1;
+}
+
+void llama_set_eval_callback(
+        llama_context * ctx,
+        ggml_backend_sched_eval_callback cb_eval,
+        void * cb_eval_user_data) {
+    if (!ctx) {
+        return;
+    }
+    ctx->set_eval_callback(cb_eval, cb_eval_user_data);
 }
 
 //

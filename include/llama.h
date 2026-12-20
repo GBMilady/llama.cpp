@@ -774,6 +774,13 @@ extern "C" {
                          int32_t   il_start,
                          int32_t   il_end);
 
+    // Dynamically update or clear (NULL) the ggml backend eval callback without invalidating cached graphs.
+    // When NULL, ggml_backend_sched takes the zero-overhead async fast path with 0 extra GPU syncs.
+    LLAMA_API void llama_set_eval_callback(
+            struct llama_context * ctx,
+            ggml_backend_sched_eval_callback cb_eval,
+            void * cb_eval_user_data);
+
     //
     // Memory
     //

@@ -12,6 +12,7 @@
 #include "server-schema.h"
 #include "server-slot-sched.h"
 #include "server-stream.h"
+#include "server-telemetry.h"
 
 #include "build-info.h"
 #include "common.h"
@@ -1104,7 +1105,11 @@ public:
 
     server_context_impl() {
         mtmd_helper_log_set(common_log_default_callback, nullptr);
+        telemetry.init();
     }
+
+    // Patch 0075 (Qwen4-Scope): zero-overhead live neural telemetry hub
+    server_telemetry_hub telemetry;
 
     ~server_context_impl() {
         if (!sleeping) {
@@ -1458,6 +1463,16 @@ private:
         if (ctx_tgt == nullptr) {
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
+        }
+
+        // Patch 0075: log telemetry basis readiness (0 runtime overhead while subscribers == 0)
+        telemetry.publish_steering(steering_state_json());
+        if (telemetry.basis.loaded) {
+            SRV_INF("[qwen4-telemetry] basis loaded (%u emotions, k_neut=%u/%u) from %s (0 overhead when unsubscribed)\n",
+                    telemetry.basis.n_emotions, telemetry.basis.k_neut_early, telemetry.basis.k_neut_late,
+                    telemetry.basis.path.c_str());
+        } else {
+            SRV_INF("%s", "[qwen4-telemetry] telemetry ready (no basis file found; set LLAMA_TELEMETRY_BASIS for VA/179-emo projections)\n");
         }
 
         vocab = llama_model_get_vocab(model_tgt);
@@ -3879,6 +3894,7 @@ private:
                         res->data["ok"]                  = true;
                         res->data["swap_ms"]             = swap_ms;
                         res->data["target_kv_preserved"] = true;
+                        telemetry.publish_steering(steering_state_json());
                         queue_results.send(std::move(res));
                         break;
                     }
@@ -4051,6 +4067,7 @@ private:
                     res->data["ok"]                  = true;
                     res->data["swap_ms"]             = swap_ms;
                     res->data["target_kv_preserved"] = true;
+                    telemetry.publish_steering(steering_state_json());
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -5329,6 +5346,14 @@ private:
 
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
+        const bool tel_tap = telemetry.should_tap() && has_output;
+        if (tel_tap) {
+            telemetry.begin_batch((int) batch.view.size());
+            llama_set_eval_callback(ctx_tgt, server_telemetry_cb_eval, &telemetry);
+        } else {
+            telemetry.end_batch();
+            llama_set_eval_callback(ctx_tgt, nullptr, nullptr);
+        }
         int ret = 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
@@ -5336,6 +5361,9 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (tel_tap) {
+            telemetry.end_batch();
+        }
 
         if (ret != 0) {
             {
@@ -5554,6 +5582,21 @@ private:
                 populate_token_probs(slot, result, slot.task->params.post_sampling_probs, params_base.special, tok_idx);
             }
 
+            if (telemetry.should_tap() && telemetry.captured_any) {
+                const json st_compact = {
+                    { "active",          steering_st.active },
+                    { "label",           steering_st.label },
+                    { "alpha",           steering_st.alpha },
+                    { "layers",          steering_st.layers },
+                    { "layer_l2_norms",  steering_st.layer_l2_norms },
+                    { "consent_opt_in",  steering_st.consent.value("opt_in", false) },
+                    { "consent_agent",   steering_st.consent.value("agent_id", std::string("")) },
+                };
+                telemetry.emit_token(
+                    slot.ctx_tgt, vocab, slot.id, slot.stats.n_gen,
+                    result.tok, result.text_to_send, tok_idx, 0.0, st_compact);
+            }
+
             if (!process_token(result, slot)) {
                 // release slot because of stop condition
                 slot.print_timings();
@@ -5698,6 +5741,21 @@ private:
                 }
 
                 slot.stats.n_gen += 1;
+
+                if (telemetry.should_tap() && telemetry.captured_any) {
+                    const json st_compact = {
+                        { "active",          steering_st.active },
+                        { "label",           steering_st.label },
+                        { "alpha",           steering_st.alpha },
+                        { "layers",          steering_st.layers },
+                        { "layer_l2_norms",  steering_st.layer_l2_norms },
+                        { "consent_opt_in",  steering_st.consent.value("opt_in", false) },
+                        { "consent_agent",   steering_st.consent.value("agent_id", std::string("")) },
+                    };
+                    telemetry.emit_token(
+                        slot.ctx_tgt, vocab, slot.id, slot.stats.n_gen,
+                        result.tok, result.text_to_send, spec_i_batch[i] - off, 0.0, st_compact);
+                }
 
                 if (!process_token(result, slot)) {
                     slot.print_timings();
@@ -7447,6 +7505,98 @@ void server_routes::init_routes() {
             return res;
         }
         res->ok(result->to_json());
+        return res;
+    };
+
+    // Patch 0075 (Qwen4-Scope): real-time per-token neural telemetry snapshot & SSE stream
+    this->get_telemetry = [this](const server_http_req & /* req */) -> server_http_res_ptr {
+        auto res = std::make_unique<server_http_res>();
+        res->status = 200;
+        res->content_type = "application/json; charset=utf-8";
+        res->headers["Cache-Control"] = "no-store";
+        res->headers["Access-Control-Allow-Origin"] = "*";
+        res->data = ctx_server.telemetry.snapshot_json(64).dump(-1, ' ', false, tel_json::error_handler_t::replace);
+        return res;
+    };
+
+    this->get_telemetry_stream = [this](const server_http_req & req) -> server_http_res_ptr {
+        struct server_telemetry_sse_res : server_http_res {
+            server_telemetry_hub * hub = nullptr;
+            bool subscribed            = false;
+            bool sent_hello            = false;
+            uint64_t cursor            = 0;
+            int64_t last_ping_ms       = 0;
+
+            explicit server_telemetry_sse_res(server_telemetry_hub * h) : hub(h) {
+                if (hub) {
+                    hub->add_subscriber();
+                    subscribed = true;
+                    cursor = hub->current_seq();
+                }
+                last_ping_ms = ggml_time_ms();
+            }
+
+            void unsubscribe() {
+                if (subscribed && hub) {
+                    hub->remove_subscriber();
+                    subscribed = false;
+                }
+            }
+
+            void on_complete() override {
+                unsubscribe();
+            }
+
+            ~server_telemetry_sse_res() override {
+                unsubscribe();
+            }
+        };
+
+        auto res = std::make_unique<server_telemetry_sse_res>(&ctx_server.telemetry);
+        res->status = 200;
+        res->content_type = "text/event-stream; charset=utf-8";
+        res->headers["Cache-Control"] = "no-cache";
+        res->headers["Access-Control-Allow-Origin"] = "*";
+
+        auto * raw_res = res.get();
+        auto should_stop = req.should_stop;
+        res->next = [raw_res, should_stop](std::string & output) -> bool {
+            if (should_stop()) {
+                raw_res->unsubscribe();
+                return false;
+            }
+            if (!raw_res->sent_hello) {
+                raw_res->sent_hello = true;
+                const std::string snap = raw_res->hub->snapshot_json(32).dump(-1, ' ', false, tel_json::error_handler_t::replace);
+                output = "event: hello\ndata: " + snap + "\n\n";
+                raw_res->last_ping_ms = ggml_time_ms();
+                return true;
+            }
+            auto events = raw_res->hub->wait_events_since(raw_res->cursor, 400, should_stop);
+            if (should_stop()) {
+                raw_res->unsubscribe();
+                return false;
+            }
+            if (!events.empty()) {
+                std::string buf;
+                for (const auto & ev : events) {
+                    buf += "event: " + ev.kind + "\n";
+                    buf += "id: " + std::to_string(ev.seq) + "\n";
+                    buf += "data: " + ev.json_str + "\n\n";
+                }
+                output = std::move(buf);
+                raw_res->last_ping_ms = ggml_time_ms();
+                return true;
+            }
+            const int64_t now_ms = ggml_time_ms();
+            if (now_ms - raw_res->last_ping_ms >= 5000) {
+                output = ": ping\n\n";
+                raw_res->last_ping_ms = now_ms;
+                return true;
+            }
+            output.clear();
+            return true;
+        };
         return res;
     };
 }

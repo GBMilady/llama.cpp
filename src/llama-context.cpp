@@ -2048,10 +2048,40 @@ void llama_context::set_eval_callback(
     if (cparams.cb_eval == cb_eval && cparams.cb_eval_user_data == cb_eval_user_data) {
         return;
     }
+    const bool was_active = (cparams.cb_eval != nullptr);
+    const bool now_active = (cb_eval != nullptr);
     cparams.cb_eval           = cb_eval;
     cparams.cb_eval_user_data = cb_eval_user_data;
     if (sched) {
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_set_eval_callback_deferred(sched.get(), cparams.cb_eval_deferred);
+    }
+    if (sched_alt) {
+        ggml_backend_sched_set_eval_callback(sched_alt.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_set_eval_callback_deferred(sched_alt.get(), cparams.cb_eval_deferred);
+    }
+    if (cparams.cb_eval_deferred && was_active != now_active) {
+        gf_res_prev_active = nullptr;
+        gf_res_alt_active  = nullptr;
+        reset_small_slots();
+    }
+}
+
+void llama_context::set_eval_callback_deferred(bool deferred) {
+    if (cparams.cb_eval_deferred == deferred) {
+        return;
+    }
+    cparams.cb_eval_deferred = deferred;
+    if (sched) {
+        ggml_backend_sched_set_eval_callback_deferred(sched.get(), cparams.cb_eval_deferred);
+    }
+    if (sched_alt) {
+        ggml_backend_sched_set_eval_callback_deferred(sched_alt.get(), cparams.cb_eval_deferred);
+    }
+    if (cparams.cb_eval != nullptr) {
+        gf_res_prev_active = nullptr;
+        gf_res_alt_active  = nullptr;
+        reset_small_slots();
     }
 }
 
@@ -2131,6 +2161,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+        ggml_backend_sched_set_eval_callback_deferred(sched.get(), cparams.cb_eval_deferred);
 
         const int64_t t0_us = ggml_time_us();
 
@@ -5413,6 +5444,15 @@ void llama_set_eval_callback(
         return;
     }
     ctx->set_eval_callback(cb_eval, cb_eval_user_data);
+}
+
+void llama_set_eval_callback_deferred(
+        llama_context * ctx,
+        bool deferred) {
+    if (!ctx) {
+        return;
+    }
+    ctx->set_eval_callback_deferred(deferred);
 }
 
 //

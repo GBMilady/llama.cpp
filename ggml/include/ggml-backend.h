@@ -391,6 +391,11 @@ extern "C" {
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
 
+    // Patch 0080: When deferred == true, mark tapped nodes as GGML_TENSOR_FLAG_OUTPUT during
+    // alloc_graph, execute each split in one async pass, synchronize once at graph end, and
+    // dispatch callback_eval(t, false) in topological order (42 GPU syncs -> 1 sync).
+    GGML_API void                 ggml_backend_sched_set_eval_callback_deferred(ggml_backend_sched_t sched, bool deferred);
+
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 

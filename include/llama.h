@@ -781,6 +781,11 @@ extern "C" {
             ggml_backend_sched_eval_callback cb_eval,
             void * cb_eval_user_data);
 
+    // Patch 0080: Enable/disable single-sync deferred eval callback mode on the context scheduler.
+    LLAMA_API void llama_set_eval_callback_deferred(
+            struct llama_context * ctx,
+            bool deferred);
+
     //
     // Memory
     //

@@ -1249,6 +1249,7 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
+    bool callback_eval_deferred;
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
@@ -2439,7 +2440,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        if (!sched->callback_eval) {
+        if (!sched->callback_eval || sched->callback_eval_deferred) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
@@ -2484,6 +2485,25 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (sched->callback_eval && sched->callback_eval_deferred) {
+        // Patch 0080: Single post-graph synchronization + batch readout of all tapped tensors
+        // (eliminates per-tap mid-graph Metal command-buffer splits & waitUntilCompleted stalls).
+        for (int i = 0; i < sched->n_backends; i++) {
+            ggml_backend_synchronize(sched->backends[i]);
+        }
+        for (int split_id = 0; split_id < sched->n_splits; split_id++) {
+            struct ggml_backend_sched_split * split = &sched->splits[split_id];
+            for (int j = 0; j < split->graph.n_nodes; j++) {
+                struct ggml_tensor * t = split->graph.nodes[j];
+                if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
+                    if (!sched->callback_eval(t, false, sched->callback_eval_user_data)) {
+                        return GGML_STATUS_ABORTED;
+                    }
+                }
+            }
+        }
     }
 
     return GGML_STATUS_SUCCESS;
@@ -2649,6 +2669,23 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    if (sched->callback_eval && sched->callback_eval_deferred) {
+        // Patch 0080: Pin every tapped tensor (and its view_src root) as OUTPUT before gallocr
+        // allocates scratchpad buffers so intermediate tensors survive through the full single-pass
+        // GPU compute and Metal fusion never elides writing them.
+        for (int i = 0; i < graph->n_nodes; i++) {
+            struct ggml_tensor * t = graph->nodes[i];
+            if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
+                ggml_set_output(t);
+                struct ggml_tensor * root = t->view_src;
+                while (root != NULL) {
+                    ggml_set_output(root);
+                    root = root->view_src;
+                }
+            }
+        }
+    }
+
     ggml_backend_sched_split_graph(sched, graph);
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
@@ -2698,6 +2735,11 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_eval_callback_deferred(ggml_backend_sched_t sched, bool deferred) {
+    GGML_ASSERT(sched);
+    sched->callback_eval_deferred = deferred;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {

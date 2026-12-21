@@ -1902,14 +1902,21 @@ private:
             return false;
         }
 
-        // Patch 0075: log telemetry basis readiness (0 runtime overhead while subscribers == 0)
-        telemetry.publish_steering(steering_state_json());
-        if (telemetry.basis.loaded) {
-            SRV_INF("[qwen4-telemetry] basis loaded (%u emotions, k_neut=%u/%u) from %s (0 overhead when unsubscribed)\n",
-                    telemetry.basis.n_emotions, telemetry.basis.k_neut_early, telemetry.basis.k_neut_late,
-                    telemetry.basis.path.c_str());
-        } else {
-            SRV_INF("%s", "[qwen4-telemetry] telemetry ready (no basis file found; set LLAMA_TELEMETRY_BASIS for VA/179-emo projections)\n");
+        // Patch 0075 + 0080: enable single-sync deferred eval callback mode by default
+        // (42 mid-graph Metal GPU syncs -> 1 post-graph sync; set LLAMA_TELEMETRY_SYNC_LEGACY=1 to A/B compare)
+        {
+            const char * sync_legacy_env = std::getenv("LLAMA_TELEMETRY_SYNC_LEGACY");
+            const bool sync_legacy = sync_legacy_env && sync_legacy_env[0] != '\0' && std::atoi(sync_legacy_env) != 0;
+            llama_set_eval_callback_deferred(ctx_tgt, !sync_legacy);
+            telemetry.publish_steering(steering_state_json());
+            if (telemetry.basis.loaded) {
+                SRV_INF("[qwen4-telemetry] basis loaded (%u emotions, k_neut=%u/%u) from %s (0 overhead when unsubscribed, mode=%s)\n",
+                        telemetry.basis.n_emotions, telemetry.basis.k_neut_early, telemetry.basis.k_neut_late,
+                        telemetry.basis.path.c_str(), sync_legacy ? "legacy-42sync" : "deferred-1sync");
+            } else {
+                SRV_INF("[qwen4-telemetry] telemetry ready (no basis file found; set LLAMA_TELEMETRY_BASIS for VA/179-emo projections, mode=%s)\n",
+                        sync_legacy ? "legacy-42sync" : "deferred-1sync");
+            }
         }
 
         vocab = llama_model_get_vocab(model_tgt);

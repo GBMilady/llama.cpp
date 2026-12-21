@@ -3243,6 +3243,31 @@ private:
             return;
         }
 
+        // Patch 0076: Avoid 15-23s post-compaction stalls when Tiered Cold KV has promoted
+        // (seq_rm + prompt_save + n_kv shrink across cold slab costs far more than stripping a small think block),
+        // and skip tiny (<64 tok) strips at >=64K context.
+        static const size_t idle_compact_max_tok = []() -> size_t {
+            if (const char * e = std::getenv("LLAMA_SERVER_IDLE_THINK_COMPACT_MAX_TOK"); e && e[0] != '\0') {
+                const long long v = std::atoll(e);
+                return v > 0 ? (size_t) v : 0;
+            }
+            if (const char * e = std::getenv("LLAMA_QSA_COLD_KV"); e && e[0] != '\0') {
+                const long long v = std::atoll(e);
+                return v > 0 ? (size_t) v : 0;
+            }
+            return 0;
+        }();
+        if (idle_compact_max_tok > 0 && n_tok >= idle_compact_max_tok) {
+            SLT_DBG(slot, "idle <think>-strip skipped: n_tokens=%zu >= cold_kv=%zu (promoted cold KV)\n",
+                    n_tok, idle_compact_max_tok);
+            return;
+        }
+        if (n_tok >= 65536 && n_stripped < 64) {
+            SLT_DBG(slot, "idle <think>-strip skipped: n_stripped=%zu < 64 at deep n_tokens=%zu\n",
+                    n_stripped, n_tok);
+            return;
+        }
+
         // Find the latest checkpoint at or before open_idx + 1 (right after <think>)
         std::shared_ptr<const common_prompt_checkpoint> best_ckpt;
         for (const auto & ckpt : slot.prompt.checkpoints) {

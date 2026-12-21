@@ -889,6 +889,11 @@ static int server_run_instance(common_params & params, server_role & role, commo
         }
     });
 
+    server_signal_handlers sig_handlers;
+    if (opts.install_signal_handlers) {
+        sig_handlers.install();
+    }
+
     notify_status(SERVER_MODEL_STATUS_LOADING);
 
     if (!ctx_server.load_model(params)) {
@@ -916,11 +921,6 @@ static int server_run_instance(common_params & params, server_role & role, commo
             data["memory"] = memory;
         }
         notify_status(SERVER_MODEL_STATUS_LOADED, data);
-    }
-
-    server_signal_handlers sig_handlers;
-    if (opts.install_signal_handlers) {
-        sig_handlers.install();
     }
 
     server_connect connect_proc;
@@ -982,13 +982,28 @@ static bool llama_server_acquire_metal_exclusivity_guard() {
     }
 
     int fd = ::open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
-    if (fd >= 0) {
-        if (::flock(fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+    if (fd < 0) {
+        std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — failed to open lock file %s (errno=%d: %s).\n"
+                             "[metal-guard] Fix permissions / set LLAMA_METAL_LOCK_FILE, or set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
+                     lock_path, errno, std::strerror(errno));
+        return false;
+    }
+
+    int flock_rc = 0;
+    do {
+        flock_rc = ::flock(fd, LOCK_EX | LOCK_NB);
+    } while (flock_rc != 0 && errno == EINTR);
+
+    if (flock_rc != 0) {
+        const int err = errno;
+        if (err == EWOULDBLOCK || err == EAGAIN) {
             char buf[64] = {0};
             const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
             if (n > 0) {
-                while (n > 0 && (buf[std::strlen(buf) - 1] == '\n' || buf[std::strlen(buf) - 1] == '\r')) {
-                    buf[std::strlen(buf) - 1] = '\0';
+                buf[n] = '\0';
+                size_t len = std::strlen(buf);
+                while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) {
+                    buf[--len] = '\0';
                 }
             }
             ::close(fd);
@@ -997,44 +1012,70 @@ static bool llama_server_acquire_metal_exclusivity_guard() {
                          lock_path, buf[0] ? buf : "unknown");
             return false;
         }
+        ::close(fd);
+        std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — flock(%s) failed (errno=%d: %s).\n"
+                             "[metal-guard] Set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
+                     lock_path, err, std::strerror(err));
+        return false;
     }
 
     // Belt-and-suspenders: also scan KERN_PROC_ALL for any other llama-server (catches processes
     // started without flock AND wedged ?E kernel-exiting processes whose fds already closed).
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    std::vector<kinfo_proc> procs;
     size_t sz = 0;
-    if (::sysctl(mib, 3, nullptr, &sz, nullptr, 0) == 0 && sz > 0) {
-        std::vector<kinfo_proc> procs((sz / sizeof(kinfo_proc)) + 32);
+    bool scan_ok = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        sz = 0;
+        if (::sysctl(mib, 3, nullptr, &sz, nullptr, 0) != 0 || sz == 0) {
+            break;
+        }
+        procs.resize((sz / sizeof(kinfo_proc)) + 64 * (attempt + 1));
         sz = procs.size() * sizeof(kinfo_proc);
         if (::sysctl(mib, 3, procs.data(), &sz, nullptr, 0) == 0) {
-            const size_t count = sz / sizeof(kinfo_proc);
-            const pid_t self_pid = ::getpid();
-            std::string conflict_pids;
-            for (size_t i = 0; i < count; ++i) {
-                const pid_t pid = procs[i].kp_proc.p_pid;
-                if (pid <= 0 || pid == self_pid) {
-                    continue;
+            scan_ok = true;
+            break;
+        }
+        if (errno != ENOMEM) {
+            break;
+        }
+    }
+    if (!scan_ok) {
+        const int err = errno;
+        ::flock(fd, LOCK_UN);
+        ::close(fd);
+        std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — sysctl(KERN_PROC_ALL) failed (errno=%d: %s).\n"
+                             "[metal-guard] Set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
+                     err, std::strerror(err));
+        return false;
+    }
+
+    {
+        const size_t count = sz / sizeof(kinfo_proc);
+        const pid_t self_pid = ::getpid();
+        std::string conflict_pids;
+        for (size_t i = 0; i < count; ++i) {
+            const pid_t pid = procs[i].kp_proc.p_pid;
+            if (pid <= 0 || pid == self_pid) {
+                continue;
+            }
+            if (std::strncmp(procs[i].kp_proc.p_comm, "llama-server", 12) == 0) {
+                if (!conflict_pids.empty()) {
+                    conflict_pids += ", ";
                 }
-                if (std::strcmp(procs[i].kp_proc.p_comm, "llama-server") == 0) {
-                    if (!conflict_pids.empty()) {
-                        conflict_pids += ", ";
-                    }
-                    conflict_pids += std::to_string(pid);
-                    if (procs[i].kp_proc.p_flag & P_WEXIT) {
-                        conflict_pids += "(?E)";
-                    }
+                conflict_pids += std::to_string(pid);
+                if (procs[i].kp_proc.p_flag & P_WEXIT) {
+                    conflict_pids += "(?E)";
                 }
             }
-            if (!conflict_pids.empty()) {
-                if (fd >= 0) {
-                    ::flock(fd, LOCK_UN);
-                    ::close(fd);
-                }
-                std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — existing llama-server PID(s) [%s] still present on host.\n"
-                                     "[metal-guard] Stop them (or reboot if wedged in ?E) first, or set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
-                             conflict_pids.c_str());
-                return false;
-            }
+        }
+        if (!conflict_pids.empty()) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+            std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — existing llama-server PID(s) [%s] still present on host.\n"
+                                 "[metal-guard] Stop them (or reboot if wedged in ?E) first, or set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
+                         conflict_pids.c_str());
+            return false;
         }
     }
 

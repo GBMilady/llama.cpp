@@ -27,6 +27,16 @@
 #include <windows.h>
 #endif
 
+#if defined(__APPLE__)
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#endif
+
 static std::function<void(int)> shutdown_handler;
 static std::atomic_flag is_terminating = ATOMIC_FLAG_INIT;
 
@@ -949,6 +959,99 @@ static int server_run_instance(common_params & params, server_role & role, commo
     return 0;
 }
 
+#if defined(__APPLE__)
+// Patch 0077: Fail-closed single-GPU Metal exclusivity guard on macOS.
+// Prevents two concurrent large-model llama-server instances from colliding on Apple Silicon UMA
+// (which can trigger an unkillable ?E AGXDeviceUserClient kernel deadlock requiring a reboot).
+// Override with LLAMA_ALLOW_CONCURRENT=1 (or QWEN4_ALLOW_CONCURRENT_LLAMA=1) on high-RAM hosts.
+static bool llama_server_acquire_metal_exclusivity_guard() {
+    const char * allow1 = std::getenv("LLAMA_ALLOW_CONCURRENT");
+    const char * allow2 = std::getenv("QWEN4_ALLOW_CONCURRENT_LLAMA");
+    if ((allow1 && std::strcmp(allow1, "1") == 0) || (allow2 && std::strcmp(allow2, "1") == 0)) {
+        return true;
+    }
+
+    static int s_metal_lock_fd = -1;
+    if (s_metal_lock_fd >= 0) {
+        return true;
+    }
+
+    const char * lock_path = std::getenv("LLAMA_METAL_LOCK_FILE");
+    if (!lock_path || lock_path[0] == '\0') {
+        lock_path = "/tmp/llama-server-metal.lock";
+    }
+
+    int fd = ::open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        if (::flock(fd, LOCK_EX | LOCK_NB) != 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
+            char buf[64] = {0};
+            const ssize_t n = ::pread(fd, buf, sizeof(buf) - 1, 0);
+            if (n > 0) {
+                while (n > 0 && (buf[std::strlen(buf) - 1] == '\n' || buf[std::strlen(buf) - 1] == '\r')) {
+                    buf[std::strlen(buf) - 1] = '\0';
+                }
+            }
+            ::close(fd);
+            std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — another llama-server already holds %s (holder PID=%s).\n"
+                                 "[metal-guard] Stop the other instance first, or set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
+                         lock_path, buf[0] ? buf : "unknown");
+            return false;
+        }
+    }
+
+    // Belt-and-suspenders: also scan KERN_PROC_ALL for any other llama-server (catches processes
+    // started without flock AND wedged ?E kernel-exiting processes whose fds already closed).
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t sz = 0;
+    if (::sysctl(mib, 3, nullptr, &sz, nullptr, 0) == 0 && sz > 0) {
+        std::vector<kinfo_proc> procs((sz / sizeof(kinfo_proc)) + 32);
+        sz = procs.size() * sizeof(kinfo_proc);
+        if (::sysctl(mib, 3, procs.data(), &sz, nullptr, 0) == 0) {
+            const size_t count = sz / sizeof(kinfo_proc);
+            const pid_t self_pid = ::getpid();
+            std::string conflict_pids;
+            for (size_t i = 0; i < count; ++i) {
+                const pid_t pid = procs[i].kp_proc.p_pid;
+                if (pid <= 0 || pid == self_pid) {
+                    continue;
+                }
+                if (std::strcmp(procs[i].kp_proc.p_comm, "llama-server") == 0) {
+                    if (!conflict_pids.empty()) {
+                        conflict_pids += ", ";
+                    }
+                    conflict_pids += std::to_string(pid);
+                    if (procs[i].kp_proc.p_flag & P_WEXIT) {
+                        conflict_pids += "(?E)";
+                    }
+                }
+            }
+            if (!conflict_pids.empty()) {
+                if (fd >= 0) {
+                    ::flock(fd, LOCK_UN);
+                    ::close(fd);
+                }
+                std::fprintf(stderr, "[metal-guard] ERROR: refusing to start — existing llama-server PID(s) [%s] still present on host.\n"
+                                     "[metal-guard] Stop them (or reboot if wedged in ?E) first, or set LLAMA_ALLOW_CONCURRENT=1 to override.\n",
+                             conflict_pids.c_str());
+                return false;
+            }
+        }
+    }
+
+    if (fd >= 0) {
+        if (::ftruncate(fd, 0) == 0) {
+            char pidbuf[32];
+            const int len = std::snprintf(pidbuf, sizeof(pidbuf), "%d\n", (int) ::getpid());
+            if (len > 0) {
+                (void) ::pwrite(fd, pidbuf, (size_t) len, 0);
+            }
+        }
+        s_metal_lock_fd = fd;
+    }
+    return true;
+}
+#endif
+
 //
 // entry points
 //
@@ -971,6 +1074,12 @@ static int server_run(common_params & params, int argc, char ** argv, server_rol
     }
 
     const server_role_type role_type = server_role_detect(params, role);
+
+#if defined(__APPLE__)
+    if (role_type == SERVER_ROLE_INSTANCE && !llama_server_acquire_metal_exclusivity_guard()) {
+        return 1;
+    }
+#endif
 
     // only an instance loads a model; the others must not touch the GPU, so skip the
     // device enumeration for them and the CUDA primary context stays uncreated
@@ -1012,6 +1121,13 @@ int llama_server(int argc, char ** argv) {
     if (!common_params_parse(argc, argv, params, LLAMA_EXAMPLE_SERVER)) {
         return 1;
     }
+
+#if defined(__APPLE__)
+    // Run BEFORE llama_backend_init() so a blocked launch NEVER touches Metal/AGX!
+    if (!llama_server_acquire_metal_exclusivity_guard()) {
+        return 1;
+    }
+#endif
 
     SRV_INF("%s", "initializing ...\n");
 

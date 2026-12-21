@@ -249,6 +249,8 @@ struct server_telemetry_hub {
     static constexpr int N_EXPERT    = 256;
     static constexpr int N_TOPK      = 8;
     static constexpr int N_GDN_H     = 32;
+    static constexpr int N_GDN_Z     = 4096;
+    static constexpr int N_QSA_H     = 16;
     static constexpr int TURB_WIN    = 12;
     static constexpr size_t RING_MAX = 128;
 
@@ -281,6 +283,8 @@ struct server_telemetry_hub {
     TapSlice sl_ml21, sl_mt21, sl_mw21;
     TapSlice sl_ml27, sl_mt27, sl_mw27;
     TapSlice sl_beta28, sl_alpha14;
+    TapSlice sl_z16, sl_z20, sl_z21, sl_z36;
+    TapSlice sl_qsa7, sl_qsa11, sl_qsa23;
 
     std::vector<uint8_t> scratch;
     std::vector<float>   h_l10;       // [MAX_CAP_B * N_EMBD]
@@ -305,6 +309,10 @@ struct server_telemetry_hub {
 
     std::vector<float>   beta28_h26;  // [MAX_CAP_B]
     std::vector<float>   alpha14_h09; // [MAX_CAP_B]
+
+    // Stage 2 Multi-Token Champions: GDN z-gates & QSA attention head norms
+    std::vector<float>   z16_2133, z20_3871, z21_1530, z21_1333, z36_2640;
+    std::vector<float>   qsa07_h13, qsa11_h06, qsa23_h06;
 
     // Per-slot turbulence, RPE & <think> rolling history (decode thread only)
     struct SlotHistory {
@@ -367,6 +375,9 @@ struct server_telemetry_hub {
 
         beta28_h26.assign(MAX_CAP_B, 0.0f);
         alpha14_h09.assign(MAX_CAP_B, 0.0f);
+        for (auto * v : { &z16_2133, &z20_3871, &z21_1530, &z21_1333, &z36_2640, &qsa07_h13, &qsa11_h06, &qsa23_h06 }) {
+            v->assign(MAX_CAP_B, 0.0f);
+        }
         scratch.reserve(256 * 1024);
     }
 
@@ -396,6 +407,8 @@ struct server_telemetry_hub {
         sl_ml21 = sl_mt21 = sl_mw21 = {};
         sl_ml27 = sl_mt27 = sl_mw27 = {};
         sl_beta28 = sl_alpha14 = {};
+        sl_z16 = sl_z20 = sl_z21 = sl_z36 = {};
+        sl_qsa7 = sl_qsa11 = sl_qsa23 = {};
     }
 
     void end_batch() {
@@ -500,6 +513,8 @@ struct server_telemetry_hub {
             K_ML21, K_MT21, K_MW21,
             K_ML27, K_MT27, K_MW27,
             K_BETA28, K_ALPHA14,
+            K_Z16, K_Z20, K_Z21, K_Z36,
+            K_QSA7, K_QSA11, K_QSA23,
         };
         Kind k = K_NONE;
         switch (name[0]) {
@@ -535,7 +550,16 @@ struct server_telemetry_hub {
                 if (std::strcmp(name, "beta_sigmoid-28") == 0) k = K_BETA28;
                 break;
             case 'a':
-                if (std::strcmp(name, "a_softplus-14") == 0) k = K_ALPHA14;
+                if      (std::strcmp(name, "a_softplus-14") == 0)  k = K_ALPHA14;
+                else if (std::strcmp(name, "attn_gated-7") == 0)   k = K_QSA7;
+                else if (std::strcmp(name, "attn_gated-11") == 0)  k = K_QSA11;
+                else if (std::strcmp(name, "attn_gated-23") == 0)  k = K_QSA23;
+                break;
+            case 'z':
+                if      (std::strcmp(name, "z-16") == 0) k = K_Z16;
+                else if (std::strcmp(name, "z-20") == 0) k = K_Z20;
+                else if (std::strcmp(name, "z-21") == 0) k = K_Z21;
+                else if (std::strcmp(name, "z-36") == 0) k = K_Z36;
                 break;
             default:
                 break;
@@ -742,6 +766,63 @@ struct server_telemetry_hub {
                 for (int bi = 0; bi < cb; ++bi) {
                     const size_t row_off = static_cast<size_t>(sb + bi) * stride_b - base_off;
                     dst_vec[bi] = read_f32(raw, t->type, row_off + head_idx * stride_h);
+                }
+                sl = { true, B, sb, cb };
+                break;
+            }
+            case K_Z16:
+            case K_Z20:
+            case K_Z21:
+            case K_Z36: {
+                // GDN z-gate [4096, B]
+                if (t->ne[0] != N_GDN_Z || t->ne[1] <= 0) break;
+                const int B = static_cast<int>(t->ne[1]);
+                int sb = 0, cb = 0;
+                compute_cap_window(B, sb, cb);
+                const uint8_t * raw = fetch_slice(t, static_cast<size_t>(sb) * t->nb[1], static_cast<size_t>(B) * t->nb[1], base_off);
+                if (!raw) break;
+                for (int bi = 0; bi < cb; ++bi) {
+                    const size_t row_off = static_cast<size_t>(sb + bi) * t->nb[1] - base_off;
+                    if (k == K_Z16) {
+                        z16_2133[bi] = read_f32(raw, t->type, row_off + 2133u * t->nb[0]);
+                    } else if (k == K_Z20) {
+                        z20_3871[bi] = read_f32(raw, t->type, row_off + 3871u * t->nb[0]);
+                    } else if (k == K_Z21) {
+                        z21_1530[bi] = read_f32(raw, t->type, row_off + 1530u * t->nb[0]);
+                        z21_1333[bi] = read_f32(raw, t->type, row_off + 1333u * t->nb[0]);
+                    } else {
+                        z36_2640[bi] = read_f32(raw, t->type, row_off + 2640u * t->nb[0]);
+                    }
+                }
+                if      (k == K_Z16) sl_z16 = { true, B, sb, cb };
+                else if (k == K_Z20) sl_z20 = { true, B, sb, cb };
+                else if (k == K_Z21) sl_z21 = { true, B, sb, cb };
+                else                 sl_z36 = { true, B, sb, cb };
+                break;
+            }
+            case K_QSA7:
+            case K_QSA11:
+            case K_QSA23: {
+                // QSA attn_gated [n_head * d_head, B] -> per-head L2 norm
+                if (t->ne[0] < N_QSA_H || (t->ne[0] % N_QSA_H) != 0 || t->ne[1] <= 0) break;
+                const int d_head = static_cast<int>(t->ne[0] / N_QSA_H);
+                const int B = static_cast<int>(t->ne[1]);
+                int sb = 0, cb = 0;
+                compute_cap_window(B, sb, cb);
+                const uint8_t * raw = fetch_slice(t, static_cast<size_t>(sb) * t->nb[1], static_cast<size_t>(B) * t->nb[1], base_off);
+                if (!raw) break;
+                const int head_id = (k == K_QSA7) ? 13 : 6;
+                auto & dst_vec = (k == K_QSA7) ? qsa07_h13 : (k == K_QSA11) ? qsa11_h06 : qsa23_h06;
+                auto & sl      = (k == K_QSA7) ? sl_qsa7   : (k == K_QSA11) ? sl_qsa11  : sl_qsa23;
+                for (int bi = 0; bi < cb; ++bi) {
+                    const size_t row_off = static_cast<size_t>(sb + bi) * t->nb[1] - base_off;
+                    double n2 = 0.0;
+                    const size_t h_base = static_cast<size_t>(head_id * d_head);
+                    for (int d = 0; d < d_head; ++d) {
+                        const float v = read_f32(raw, t->type, row_off + (h_base + static_cast<size_t>(d)) * t->nb[0]);
+                        n2 += static_cast<double>(v) * static_cast<double>(v);
+                    }
+                    dst_vec[bi] = safe_f(static_cast<float>(std::sqrt(n2)));
                 }
                 sl = { true, B, sb, cb };
                 break;
@@ -994,6 +1075,23 @@ struct server_telemetry_hub {
         const float n423_v = (bi_sw32 >= 0) ? safe_f(sw32_n423[bi_sw32]) : 0.0f;
         const float n277_v = (bi_sw10 >= 0) ? safe_f(sw10_n277[bi_sw10]) : 0.0f;
 
+        const int bi_z16   = resolve_bi(sl_z16, tok_idx);
+        const int bi_z20   = resolve_bi(sl_z20, tok_idx);
+        const int bi_z21   = resolve_bi(sl_z21, tok_idx);
+        const int bi_z36   = resolve_bi(sl_z36, tok_idx);
+        const int bi_qsa7  = resolve_bi(sl_qsa7, tok_idx);
+        const int bi_qsa11 = resolve_bi(sl_qsa11, tok_idx);
+        const int bi_qsa23 = resolve_bi(sl_qsa23, tok_idx);
+
+        const float s2_z16_2133 = (bi_z16   >= 0) ? safe_f(z16_2133[bi_z16])   : 0.0f;
+        const float s2_z20_3871 = (bi_z20   >= 0) ? safe_f(z20_3871[bi_z20])   : 0.0f;
+        const float s2_z21_1530 = (bi_z21   >= 0) ? safe_f(z21_1530[bi_z21])   : 0.0f;
+        const float s2_z21_1333 = (bi_z21   >= 0) ? safe_f(z21_1333[bi_z21])   : 0.0f;
+        const float s2_z36_2640 = (bi_z36   >= 0) ? safe_f(z36_2640[bi_z36])   : 0.0f;
+        const float s2_q07_h13  = (bi_qsa7  >= 0) ? safe_f(qsa07_h13[bi_qsa7]) : 0.0f;
+        const float s2_q11_h06  = (bi_qsa11 >= 0) ? safe_f(qsa11_h06[bi_qsa11]) : 0.0f;
+        const float s2_q23_h06  = (bi_qsa23 >= 0) ? safe_f(qsa23_h06[bi_qsa23]) : 0.0f;
+
         auto z_of = [&](float val, int cidx) -> float {
             return safe_f((val - basis.champ_mean[cidx]) / basis.champ_std[cidx]);
         };
@@ -1152,6 +1250,16 @@ struct server_telemetry_hub {
                 { "nnz",   basis.rpe_indices.size() },
                 { "value", round4(rpe_value) },
                 { "delta", round4(rpe_delta) },
+            } },
+            { "stage2", {
+                { "L16_Z2133", round4(s2_z16_2133) },
+                { "L20_Z3871", round4(s2_z20_3871) },
+                { "L21_Z1530", round4(s2_z21_1530) },
+                { "L21_Z1333", round4(s2_z21_1333) },
+                { "L36_Z2640", round4(s2_z36_2640) },
+                { "L07_H13",   round4(s2_q07_h13)  },
+                { "L11_H06",   round4(s2_q11_h06)  },
+                { "L23_H06",   round4(s2_q23_h06)  },
             } },
             { "champions", {
                 { "L21_E190", exp_json(e190) },

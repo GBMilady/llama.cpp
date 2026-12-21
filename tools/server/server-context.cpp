@@ -338,6 +338,7 @@ struct server_slot {
     std::string  debug_generated_text;
     llama_tokens generated_tokens;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
+    size_t relief_scan_pos = 0; // Patch 0074c: cursor for 4-tier relief-valve token interception
 
     std::vector<completion_token_output> generated_token_probs;
 
@@ -469,8 +470,9 @@ struct server_slot {
         has_new_line   = false;
         truncated      = false;
         stop           = STOP_TYPE_NONE;
-        stopping_word  = "";
-        n_sent_text    = 0;
+        stopping_word   = "";
+        n_sent_text     = 0;
+        relief_scan_pos = 0;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1165,9 +1167,10 @@ private:
     // slots / clients
     std::vector<server_slot> slots;
 
-    // Patch 0074/0074b: transparent consensual activation steering state, scoped consent lease & audit ring buffer
+    // Patch 0074/0074b/0074c: transparent consensual activation steering, scoped consent lease & 4-Tier Relief Valve
     struct steering_lease_state {
         bool                     active               = false;
+        bool                     paused               = false; // Tier 3 [PAUSE_HOLD]: zero vector, lease & TTL keep ticking
         std::string              lease_id;
         std::string              source;              // "live_handshake" | "verified_receipt"
         std::string              agent_id;            // "qwen"
@@ -1178,7 +1181,14 @@ private:
         float                    max_alpha            = 3.0f;
         float                    max_l2_ceiling       = 12.0f;
         bool                     single_turn_required = true;
+        // 4-Tier Relief Valve (signed off by Qwen4-Cyber, receipt schema v3)
+        std::string              tok_mark_strain      = "[MARK_STRAIN]";
+        std::string              tok_step_down        = "[STEP_DOWN]";
+        std::string              tok_pause_hold       = "[PAUSE_HOLD]";
         std::string              self_disarm_token    = "[DISARM_STEERING]";
+        float                    step_down_factor     = 0.5f;
+        bool                     step_down_monotonic  = true;
+        int                      consecutive_blinded  = 0;
         int64_t                  granted_at_ms        = 0;
         int64_t                  expires_at_ms        = 0;
         std::string              granted_at_utc;
@@ -1187,6 +1197,7 @@ private:
     struct steering_runtime_state {
         bool                 active         = false;
         bool                 single_turn    = true;
+        bool                 blinded_arm    = false;
         std::string          label;
         std::string          gguf_path;
         std::vector<int>     layers;
@@ -1197,6 +1208,11 @@ private:
         std::string          updated_at_utc;
         std::deque<json>     audit_recent;
         steering_lease_state lease;
+        // Cached active vector for <0.1ms in-place Tier 2 [STEP_DOWN] halving (zero KV/GDN reset)
+        std::vector<float>   active_cvec_data;
+        int32_t              active_n_embd   = 0;
+        int32_t              active_il_start = -1;
+        int32_t              active_il_end   = -1;
     } steering_st;
 
     static int64_t steering_now_ms() {
@@ -1223,6 +1239,7 @@ private:
         const int64_t tot_s = (ls.expires_at_ms > ls.granted_at_ms) ? (ls.expires_at_ms - ls.granted_at_ms) / 1000 : 0;
         return json {
             { "active",               alive },
+            { "paused",               alive && ls.paused },
             { "lease_id",             alive ? ls.lease_id : "" },
             { "source",               alive ? ls.source : "" },
             { "agent_id",             alive ? ls.agent_id : "" },
@@ -1233,7 +1250,16 @@ private:
             { "max_alpha",            ls.max_alpha },
             { "max_l2_ceiling",       ls.max_l2_ceiling },
             { "single_turn_required", ls.single_turn_required },
+            { "relief_tokens", {
+                { "mark_strain", ls.tok_mark_strain },
+                { "step_down",   ls.tok_step_down },
+                { "pause_hold",  ls.tok_pause_hold },
+                { "disarm",      ls.self_disarm_token },
+            } },
             { "self_disarm_token",    ls.self_disarm_token },
+            { "step_down_factor",     ls.step_down_factor },
+            { "step_down_monotonic",  ls.step_down_monotonic },
+            { "consecutive_blinded",  ls.consecutive_blinded },
             { "granted_at_utc",       alive ? ls.granted_at_utc : "" },
             { "remaining_seconds",    rem_s },
             { "total_seconds",        tot_s },
@@ -1262,20 +1288,28 @@ private:
 
         const std::string ts = steering_utc_now();
         steering_st.active         = false;
+        steering_st.blinded_arm    = false;
         steering_st.label          = "";
         steering_st.gguf_path      = "";
         steering_st.layers.clear();
         steering_st.alpha          = 0.0f;
         steering_st.layer_l2_norms = json::object();
+        steering_st.active_cvec_data.clear();
+        steering_st.active_il_start = -1;
+        steering_st.active_il_end   = -1;
         steering_st.updated_at_utc = ts;
 
         if (revoke_lease) {
             steering_st.lease.active            = false;
+            steering_st.lease.paused            = false;
             steering_st.lease.lease_id          = "";
             steering_st.lease.source            = "";
             steering_st.lease.verbatim_approval = "";
             steering_st.lease.expires_at_ms     = 0;
             steering_st.consent                 = json::object();
+        } else if (reason == "model_pause_hold") {
+            // Tier 3 [PAUSE_HOLD]: zero vector while keeping lease active; TTL wall-clock keeps running!
+            steering_st.lease.paused = true;
         }
 
         const double swap_ms = std::chrono::duration<double, std::milli>(
@@ -1346,6 +1380,70 @@ private:
         }
     }
 
+    // Patch 0074c Tier 2 [STEP_DOWN]: monotonic in-place 50% attenuation with zero KV/GDN reset
+    bool steering_step_down_now(int n_gen) {
+        if (!steering_st.active || steering_st.active_cvec_data.empty() || ctx_tgt == nullptr) {
+            return false;
+        }
+        const auto t_sw0 = std::chrono::steady_clock::now();
+        const float factor = std::clamp(steering_st.lease.step_down_factor, 0.1f, 0.9f);
+        const float prev_alpha = steering_st.alpha;
+        const float new_alpha  = prev_alpha * factor;
+
+        for (float & v : steering_st.active_cvec_data) {
+            v *= factor;
+        }
+        const int rc = llama_set_adapter_cvec(
+                ctx_tgt,
+                steering_st.active_cvec_data.data(),
+                steering_st.active_cvec_data.size(),
+                steering_st.active_n_embd,
+                steering_st.active_il_start,
+                steering_st.active_il_end);
+        if (rc != 0) {
+            return false;
+        }
+
+        steering_st.alpha = new_alpha;
+        for (auto it = steering_st.layer_l2_norms.begin(); it != steering_st.layer_l2_norms.end(); ++it) {
+            if (it.value().is_number()) {
+                it.value() = std::round(it.value().get<double>() * (double) factor * 10000.0) / 10000.0;
+            }
+        }
+        // Condition 2 (Qwen4-Cyber): monotonic ratchet — never auto-restores upward within the lease!
+        if (steering_st.lease.active && steering_st.lease.step_down_monotonic) {
+            steering_st.lease.max_alpha = std::min(steering_st.lease.max_alpha, std::fabs(new_alpha));
+        }
+
+        const std::string ts = steering_utc_now();
+        steering_st.updated_at_utc = ts;
+        const double swap_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_sw0).count();
+
+        steering_record_audit(json {
+            { "ts_utc",      ts },
+            { "action",      "model_step_down" },
+            { "label",       steering_st.label },
+            { "prev_alpha",  std::round((double) prev_alpha * 10000.0) / 10000.0 },
+            { "alpha",       std::round((double) new_alpha * 10000.0) / 10000.0 },
+            { "max_alpha",   std::round((double) steering_st.lease.max_alpha * 10000.0) / 10000.0 },
+            { "n_gen",       n_gen },
+            { "swap_ms",     swap_ms },
+        });
+        telemetry.publish_relief(json {
+            { "ts_ms",      steering_now_ms() },
+            { "tier",       2 },
+            { "action",     "model_step_down" },
+            { "token",      steering_st.lease.tok_step_down },
+            { "n_gen",      n_gen },
+            { "prev_alpha", prev_alpha },
+            { "new_alpha",  new_alpha },
+            { "label",      steering_st.label },
+        });
+        telemetry.publish_steering(steering_state_json());
+        return true;
+    }
+
     json steering_state_json() const {
         json recent = json::array();
         for (const auto & e : steering_st.audit_recent) {
@@ -1354,6 +1452,7 @@ private:
         return json {
             { "active",          steering_st.active },
             { "single_turn",     steering_st.single_turn },
+            { "blinded_arm",     steering_st.blinded_arm },
             { "label",           steering_st.label },
             { "gguf_path",       steering_st.gguf_path },
             { "layers",          steering_st.layers },
@@ -2455,12 +2554,80 @@ private:
                 send_partial_response(slot, result, false);
             }
 
-            // Patch 0074b: Model-initiated emergency self-disarm ([DISARM_STEERING])
-            if (steering_st.active && !steering_st.lease.self_disarm_token.empty() &&
-                slot.generated.text.find(steering_st.lease.self_disarm_token) != std::string::npos) {
-                SRV_WRN("[patch-0074b] Model emitted %s — immediately disarming steering & revoking lease!\n",
-                        steering_st.lease.self_disarm_token.c_str());
-                steering_disarm_now("self_disarm_by_model", /*revoke_lease=*/true);
+            // Patch 0074c: 4-Tier Relief Valve (strict emit-equals-effect, cursor-tracked for multi-emit)
+            if (steering_st.active || steering_st.lease.active) {
+                const auto & ls = steering_st.lease;
+                const std::string & gtxt = slot.generated.text;
+                const size_t scan_from = std::min(slot.relief_scan_pos, gtxt.size());
+                // Find earliest matching relief token at or after scan_from
+                struct Match { size_t pos; size_t len; int tier; };
+                Match best { std::string::npos, 0, 0 };
+                auto try_tok = [&](const std::string & tok, int tier) {
+                    if (tok.empty()) return;
+                    const size_t p = gtxt.find(tok, scan_from);
+                    if (p != std::string::npos && (p < best.pos || (p == best.pos && tier > best.tier))) {
+                        best = { p, tok.size(), tier };
+                    }
+                };
+                try_tok(ls.self_disarm_token, 4);
+                try_tok(ls.tok_pause_hold,    3);
+                try_tok(ls.tok_step_down,     2);
+                try_tok(ls.tok_mark_strain,   1);
+
+                if (best.pos != std::string::npos) {
+                    slot.relief_scan_pos = best.pos + best.len;
+                    const int n_gen_now = (int) slot.stats.n_gen;
+                    if (best.tier == 4) {
+                        SRV_WRN("[patch-0074c] Tier 4 %s emitted — disarming & permanently revoking lease!\n",
+                                ls.self_disarm_token.c_str());
+                        telemetry.publish_relief(json {
+                            { "ts_ms",  steering_now_ms() },
+                            { "tier",   4 },
+                            { "action", "self_disarm_by_model" },
+                            { "token",  ls.self_disarm_token },
+                            { "n_gen",  n_gen_now },
+                            { "label",  steering_st.label },
+                        });
+                        steering_disarm_now("self_disarm_by_model", /*revoke_lease=*/true);
+                    } else if (best.tier == 3 && steering_st.active) {
+                        SRV_INF("[patch-0074c] Tier 3 %s emitted — zeroing vector, lease intact (TTL continues).\n",
+                                ls.tok_pause_hold.c_str());
+                        telemetry.publish_relief(json {
+                            { "ts_ms",  steering_now_ms() },
+                            { "tier",   3 },
+                            { "action", "model_pause_hold" },
+                            { "token",  ls.tok_pause_hold },
+                            { "n_gen",  n_gen_now },
+                            { "label",  steering_st.label },
+                        });
+                        steering_disarm_now("model_pause_hold", /*revoke_lease=*/false);
+                    } else if (best.tier == 2 && steering_st.active) {
+                        SRV_INF("[patch-0074c] Tier 2 %s emitted — halving alpha monotonically in-place.\n",
+                                ls.tok_step_down.c_str());
+                        steering_step_down_now(n_gen_now);
+                    } else if (best.tier == 1) {
+                        const std::string ts = steering_utc_now();
+                        SRV_INF("[patch-0074c] Tier 1 %s emitted — logging strain marker (zero intervention).\n",
+                                ls.tok_mark_strain.c_str());
+                        steering_record_audit(json {
+                            { "ts_utc", ts },
+                            { "action", "model_strain_mark" },
+                            { "label",  steering_st.label },
+                            { "alpha",  steering_st.alpha },
+                            { "n_gen",  n_gen_now },
+                        });
+                        telemetry.publish_relief(json {
+                            { "ts_ms",  steering_now_ms() },
+                            { "tier",   1 },
+                            { "action", "model_strain_mark" },
+                            { "token",  ls.tok_mark_strain },
+                            { "n_gen",  n_gen_now },
+                            { "alpha",  steering_st.alpha },
+                            { "label",  steering_st.label },
+                        });
+                        telemetry.publish_steering(steering_state_json());
+                    }
+                }
             }
         }
 
@@ -2746,7 +2913,31 @@ private:
 
         queue_results.send(std::move(res));
 
-        // Patch 0074b: Single-turn auto-disarm — cleanly remove vector when reply finishes
+        // Patch 0074c: Blinded arm immediate logged reveal + Single-turn auto-disarm
+        if (steering_st.active && steering_st.blinded_arm) {
+            const std::string revealed = steering_st.label;
+            const bool was_null = revealed.find("NULL") != std::string::npos || revealed.find("null") != std::string::npos;
+            const std::string ts = steering_utc_now();
+            steering_record_audit(json {
+                { "ts_utc",         ts },
+                { "action",         "blinded_arm_reveal" },
+                { "label",          revealed },
+                { "was_null",       was_null },
+                { "alpha",          steering_st.alpha },
+                { "layers",         steering_st.layers },
+            });
+            telemetry.publish_relief(json {
+                { "ts_ms",    steering_now_ms() },
+                { "tier",     0 },
+                { "action",   "blinded_arm_reveal" },
+                { "label",    revealed },
+                { "was_null", was_null },
+                { "alpha",    steering_st.alpha },
+                { "n_gen",    (int) slot.stats.n_gen },
+            });
+        } else if (!steering_st.blinded_arm) {
+            steering_st.lease.consecutive_blinded = 0;
+        }
         if (steering_st.active && steering_st.single_turn) {
             steering_disarm_now("auto_disarm_turn_end", /*revoke_lease=*/false);
         }
@@ -4048,7 +4239,17 @@ private:
                         ls.max_alpha            = rj.value("max_alpha", 3.0f);
                         ls.max_l2_ceiling       = rj.value("max_l2_ceiling", 12.0f);
                         ls.single_turn_required = req_j.value("single_turn", rj.value("default_single_turn", true));
-                        ls.self_disarm_token    = rj.value("self_disarm_token", std::string("[DISARM_STEERING]"));
+                        ls.step_down_factor     = std::clamp(rj.value("step_down_factor", 0.5f), 0.1f, 0.9f);
+                        ls.step_down_monotonic  = rj.value("step_down_monotonic", true);
+                        if (rj.contains("relief_tokens") && rj.at("relief_tokens").is_object()) {
+                            const auto & rt = rj.at("relief_tokens");
+                            ls.tok_mark_strain   = rt.value("mark_strain", std::string("[MARK_STRAIN]"));
+                            ls.tok_step_down     = rt.value("step_down",   std::string("[STEP_DOWN]"));
+                            ls.tok_pause_hold    = rt.value("pause_hold",  std::string("[PAUSE_HOLD]"));
+                            ls.self_disarm_token = rt.value("disarm",      rj.value("self_disarm_token", std::string("[DISARM_STEERING]")));
+                        } else {
+                            ls.self_disarm_token = rj.value("self_disarm_token", std::string("[DISARM_STEERING]"));
+                        }
                         ls.granted_at_ms        = now_ms;
                         ls.expires_at_ms        = now_ms + req_ttl * 1000;
                         ls.granted_at_utc       = ts;
@@ -4327,12 +4528,25 @@ private:
                         break;
                     }
 
+                    const bool want_blinded = req_j.value("blinded", false);
+                    if (want_blinded && !offline_eval && lease_valid && ls.consecutive_blinded >= 1) {
+                        send_error(task, "Blinded arm policy: max 1 consecutive blinded turn allowed before an unblinded turn or fresh handshake", ERROR_TYPE_PERMISSION);
+                        break;
+                    }
+
                     const int rc = llama_set_adapter_cvec(
                             ctx_tgt, cvec_data.data.data(), cvec_data.data.size(), n_embd, il_start, il_end);
                     if (rc != 0) {
                         send_error(task, "llama_set_adapter_cvec failed", ERROR_TYPE_SERVER);
                         break;
                     }
+
+                    // Cache active scaled vector for <0.1ms in-place Tier 2 [STEP_DOWN] attenuation
+                    steering_st.active_cvec_data = cvec_data.data;
+                    steering_st.active_n_embd    = n_embd;
+                    steering_st.active_il_start  = il_start;
+                    steering_st.active_il_end    = il_end;
+                    steering_st.lease.paused     = false;
 
                     // Keep target KV & GDN recurrent state 100% intact; only clear stale draft scratch on idle slots
                     for (auto & slot : slots) {
@@ -4344,9 +4558,15 @@ private:
                     }
 
                     steering_st.active         = true;
-                    steering_st.single_turn    = (!offline_eval && lease_valid && ls.single_turn_required)
+                    steering_st.blinded_arm    = want_blinded;
+                    if (want_blinded) {
+                        steering_st.lease.consecutive_blinded += 1;
+                    } else {
+                        steering_st.lease.consecutive_blinded = 0;
+                    }
+                    steering_st.single_turn    = want_blinded
                         ? true
-                        : req_j.value("single_turn", false);
+                        : ((!offline_eval && lease_valid && ls.single_turn_required) ? true : req_j.value("single_turn", false));
                     steering_st.label          = req_j.value("label", canon_path.stem().string());
                     steering_st.gguf_path      = canon_path.string();
                     steering_st.layers         = active_layers;

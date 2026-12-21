@@ -720,6 +720,10 @@ struct server_telemetry_hub {
         publish_event("steering", steering_json, false);
     }
 
+    void publish_relief(const tel_json & relief_json) {
+        publish_event("relief", relief_json, false);
+    }
+
     void emit_token(
             llama_context * ctx,
             const llama_vocab * vocab,

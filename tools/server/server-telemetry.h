@@ -258,6 +258,7 @@ struct server_telemetry_hub {
     bool                   env_always_enabled = false;
     std::atomic<int>       subscribers { 0 };
     std::atomic<uint64_t>  events_emitted { 0 };
+    std::atomic<float>     last_entropy_bits { -1.0f };
 
     // Per-batch captured tap buffers (decode thread only)
     bool  capture_active  = false;
@@ -1172,6 +1173,7 @@ struct server_telemetry_hub {
             const double log_z = std::log(std::max(sum_exp, 1e-30));
             const double h_nats = std::max(0.0, log_z - (sum_dx_exp / std::max(sum_exp, 1e-30)));
             entropy_bits = static_cast<float>(h_nats / 0.6931471805599453);
+            last_entropy_bits.store(entropy_bits, std::memory_order_relaxed);
             if (tok_id >= 0 && tok_id < n_vocab) {
                 const double lp = static_cast<double>(logits[tok_id] - max_l) - log_z;
                 tok_logprob = static_cast<float>(lp);

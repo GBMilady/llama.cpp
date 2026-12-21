@@ -339,6 +339,10 @@ struct server_slot {
     llama_tokens generated_tokens;
     size_t n_sent_text = 0; // number of sent text character (i.e. handle partial UTF-8 on streaming)
     size_t relief_scan_pos = 0; // Patch 0074c: cursor for 4-tier relief-valve token interception
+    // Patch 0074d: Two-Clocks automatic in-stream n-gram + entropy loop alarm (128-tok ring buffer)
+    std::deque<llama_token> loop_alarm_toks;
+    std::deque<float>       loop_alarm_ent;
+    bool                    loop_alarm_tripped = false;
 
     std::vector<completion_token_output> generated_token_probs;
 
@@ -471,8 +475,11 @@ struct server_slot {
         truncated      = false;
         stop           = STOP_TYPE_NONE;
         stopping_word   = "";
-        n_sent_text     = 0;
-        relief_scan_pos = 0;
+        n_sent_text        = 0;
+        relief_scan_pos    = 0;
+        loop_alarm_toks.clear();
+        loop_alarm_ent.clear();
+        loop_alarm_tripped = false;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -1114,6 +1121,42 @@ public:
     // Patch 0075 (Qwen4-Scope): zero-overhead live neural telemetry hub
     server_telemetry_hub telemetry;
 
+    // Patch 0074d: Public fail-closed tool_scope conflict guard (HTTP 409) for HTTP handlers
+    bool steering_check_tool_scope_conflict(const json & body, std::string & reason_out) const {
+        bool act = false;
+        std::string sc;
+        {
+            std::lock_guard<std::mutex> lk(steering_scope_mtx);
+            act = steering_scope_active;
+            sc  = steering_scope_name;
+        }
+        if (!act) return false;
+        if (!body.contains("tools") || !body.at("tools").is_array() || body.at("tools").empty()) {
+            return false;
+        }
+        if (sc == "none") {
+            reason_out = "Patch 0074d 409 Conflict: active steering lease has tool_scope='none' — incoming tool definitions rejected.";
+            return true;
+        }
+        if (sc == "read_only") {
+            for (const auto & t : body.at("tools")) {
+                std::string tname;
+                if (t.is_object()) {
+                    if (t.contains("function") && t.at("function").is_object()) {
+                        tname = t.at("function").value("name", std::string(""));
+                    } else {
+                        tname = t.value("name", std::string(""));
+                    }
+                }
+                if (!steering_is_readonly_tool_name(tname)) {
+                    reason_out = "Patch 0074d 409 Conflict: active steering lease has tool_scope='read_only' — non-read-only tool '" + tname + "' rejected.";
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     ~server_context_impl() {
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
@@ -1174,6 +1217,7 @@ private:
         std::string              lease_id;
         std::string              source;              // "live_handshake" | "verified_receipt"
         std::string              agent_id;            // "qwen"
+        std::string              tool_scope           = "read_only"; // Patch 0074d: none|read_only|mock_ephemeral|narrow_sandbox|full_earned
         std::string              receipt_path;
         std::string              receipt_sha256;
         std::string              verbatim_approval;
@@ -1215,6 +1259,55 @@ private:
         int32_t              active_il_end   = -1;
     } steering_st;
 
+    // Patch 0074d: Thread-safe tool_scope snapshot mirrored for HTTP handlers (409 Conflict guard)
+    mutable std::mutex steering_scope_mtx;
+    bool               steering_scope_active = false;
+    std::string        steering_scope_name   = "read_only";
+
+    void steering_sync_scope_guard() {
+        std::lock_guard<std::mutex> lk(steering_scope_mtx);
+        steering_scope_active = steering_st.active && !steering_st.lease.paused;
+        steering_scope_name   = steering_st.lease.tool_scope;
+    }
+
+    static bool steering_valid_tool_scope(const std::string & sc) {
+        return sc == "none" || sc == "read_only" || sc == "mock_ephemeral" ||
+               sc == "narrow_sandbox" || sc == "full_earned";
+    }
+
+    static bool steering_is_readonly_tool_name(const std::string & name) {
+        static const char * prefixes[] = {
+            "qwen_interocept", "kiroku_boot", "kiroku_search", "kiroku_read",
+            "kiroku_timeline", "kiroku_pending", "kiroku_agents",
+            "read_", "list_", "get_", "search_", "grep", "glob", "find_", "view_",
+        };
+        for (const char * p : prefixes) {
+            if (name.rfind(p, 0) == 0) return true;
+        }
+        return false;
+    }
+
+    static float steering_compute_fast_entropy_bits(const float * logits, int n_vocab) {
+        if (!logits || n_vocab <= 0) return -1.0f;
+        float max_l = logits[0];
+        for (int i = 1; i < n_vocab; ++i) {
+            if (logits[i] > max_l) max_l = logits[i];
+        }
+        double sum_e = 0.0, sum_dx_e = 0.0;
+        const float cutoff = max_l - 22.0f;
+        for (int i = 0; i < n_vocab; ++i) {
+            if (logits[i] > cutoff) {
+                const double dx = static_cast<double>(logits[i] - max_l);
+                const double w  = std::exp(dx);
+                sum_e    += w;
+                sum_dx_e += dx * w;
+            }
+        }
+        const double log_z  = std::log(std::max(sum_e, 1e-30));
+        const double h_nats = std::max(0.0, log_z - (sum_dx_e / std::max(sum_e, 1e-30)));
+        return static_cast<float>(h_nats / 0.6931471805599453);
+    }
+
     static int64_t steering_now_ms() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count();
@@ -1243,6 +1336,7 @@ private:
             { "lease_id",             alive ? ls.lease_id : "" },
             { "source",               alive ? ls.source : "" },
             { "agent_id",             alive ? ls.agent_id : "" },
+            { "tool_scope",           alive ? ls.tool_scope : "read_only" },
             { "receipt_path",         alive ? ls.receipt_path : "" },
             { "receipt_sha256",       alive ? ls.receipt_sha256 : "" },
             { "verbatim_approval",    alive ? ls.verbatim_approval : "" },
@@ -1307,10 +1401,11 @@ private:
             steering_st.lease.verbatim_approval = "";
             steering_st.lease.expires_at_ms     = 0;
             steering_st.consent                 = json::object();
-        } else if (reason == "model_pause_hold") {
-            // Tier 3 [PAUSE_HOLD]: zero vector while keeping lease active; TTL wall-clock keeps running!
+        } else if (reason == "model_pause_hold" || reason == "auto_loop_alarm_pause") {
+            // Tier 3 [PAUSE_HOLD] / Two-Clocks auto loop alarm: zero vector while keeping lease active; TTL wall-clock keeps running!
             steering_st.lease.paused = true;
         }
+        steering_sync_scope_guard();
 
         const double swap_ms = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - t_sw0).count();
@@ -2626,6 +2721,65 @@ private:
                             { "label",  steering_st.label },
                         });
                         telemetry.publish_steering(steering_state_json());
+                    }
+                }
+            }
+
+            // Patch 0074d: Two-Clocks Automatic In-Stream Entropy + N-gram Loop Alarm (128-tok ring buffer)
+            if (steering_st.active && !slot.loop_alarm_tripped) {
+                float ent_bits = telemetry.should_tap()
+                    ? telemetry.last_entropy_bits.load(std::memory_order_relaxed)
+                    : -1.0f;
+                if (ent_bits < 0.0f && slot.ctx_tgt && vocab) {
+                    const float * lptr = llama_get_logits_ith(slot.ctx_tgt, slot.i_batch);
+                    ent_bits = steering_compute_fast_entropy_bits(lptr, llama_vocab_n_tokens(vocab));
+                }
+                slot.loop_alarm_toks.push_back(result.tok);
+                slot.loop_alarm_ent.push_back(ent_bits);
+                while (slot.loop_alarm_toks.size() > 128) slot.loop_alarm_toks.pop_front();
+                while (slot.loop_alarm_ent.size()  > 128) slot.loop_alarm_ent.pop_front();
+
+                static constexpr size_t ALARM_WIN = 64;
+                if (slot.loop_alarm_toks.size() >= ALARM_WIN) {
+                    const size_t n_tok = slot.loop_alarm_toks.size();
+                    const size_t start = n_tok - ALARM_WIN;
+                    std::unordered_map<uint64_t, int> ng4_counts;
+                    ng4_counts.reserve(ALARM_WIN);
+                    int max_motif = 0;
+                    for (size_t i = start; i + 3 < n_tok; ++i) {
+                        uint64_t h = 1469598103934665603ULL;
+                        for (size_t k = 0; k < 4; ++k) {
+                            h ^= static_cast<uint64_t>(static_cast<uint32_t>(slot.loop_alarm_toks[i + k]));
+                            h *= 1099511628211ULL;
+                        }
+                        const int c = ++ng4_counts[h];
+                        if (c > max_motif) max_motif = c;
+                    }
+                    const double total_4g  = static_cast<double>(ALARM_WIN - 3);
+                    const double rep_ratio = 1.0 - (static_cast<double>(ng4_counts.size()) / total_4g);
+                    double ent_sum = 0.0;
+                    int ent_cnt = 0;
+                    for (size_t i = start; i < n_tok; ++i) {
+                        if (slot.loop_alarm_ent[i] >= 0.0f) { ent_sum += slot.loop_alarm_ent[i]; ++ent_cnt; }
+                    }
+                    const double mean_ent = (ent_cnt > 0) ? (ent_sum / ent_cnt) : -1.0;
+
+                    if (rep_ratio >= 0.45 && max_motif >= 6 && mean_ent >= 0.0 && mean_ent < 0.85) {
+                        slot.loop_alarm_tripped = true;
+                        const int n_gen_now = (int) slot.stats.n_gen;
+                        SRV_WRN("[patch-0074d] AUTO LOOP ALARM TRIPPED (rep_ratio=%.3f max_motif=%d mean_ent=%.3f bits) -> Tier 3 PAUSE_HOLD!\n",
+                                rep_ratio, max_motif, mean_ent);
+                        telemetry.publish_relief(json {
+                            { "ts_ms",             steering_now_ms() },
+                            { "tier",              3 },
+                            { "action",            "auto_loop_alarm_pause" },
+                            { "n_gen",             n_gen_now },
+                            { "rep_ratio",         std::round(rep_ratio * 10000.0) / 10000.0 },
+                            { "max_motif_count",   max_motif },
+                            { "mean_entropy_bits", std::round(mean_ent * 10000.0) / 10000.0 },
+                            { "label",             steering_st.label },
+                        });
+                        steering_disarm_now("auto_loop_alarm_pause", /*revoke_lease=*/false);
                     }
                 }
             }
@@ -4258,6 +4412,8 @@ private:
                         ls.lease_id             = "rcpt_" + std::to_string(now_ms);
                         ls.source               = "verified_receipt";
                         ls.agent_id             = rj.value("agent_id", std::string("qwen"));
+                        const std::string req_sc = req_j.value("tool_scope", std::string("read_only"));
+                        ls.tool_scope           = steering_valid_tool_scope(req_sc) ? req_sc : std::string("read_only");
                         ls.receipt_path         = std::filesystem::weakly_canonical(rpath).string();
                         ls.receipt_sha256       = hash_sha256_hex(raw_bytes.data(), raw_bytes.size());
                         ls.verbatim_approval    = rj.value("scope", std::string(""));
@@ -4328,6 +4484,8 @@ private:
                         ls.lease_id             = "live_" + std::to_string(now_ms);
                         ls.source               = "live_handshake";
                         ls.agent_id             = req_j.value("agent_id", std::string("qwen"));
+                        const std::string req_sc = req_j.value("tool_scope", std::string("read_only"));
+                        ls.tool_scope           = steering_valid_tool_scope(req_sc) ? req_sc : std::string("read_only");
                         ls.receipt_sha256       = hash_sha256_hex(verbatim.data(), verbatim.size());
                         ls.verbatim_approval    = verbatim;
                         ls.max_alpha            = max_a;
@@ -4631,6 +4789,7 @@ private:
                     res->data["swap_ms"]             = swap_ms;
                     res->data["target_kv_preserved"] = true;
                     telemetry.publish_steering(steering_state_json());
+                    steering_sync_scope_guard();
                     queue_results.send(std::move(res));
                 } break;
         }
@@ -7313,6 +7472,11 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = json::parse(req.body);
+        std::string scope_conflict;
+        if (ctx_server.steering_check_tool_scope_conflict(body, scope_conflict)) {
+            res->error(format_error_response(scope_conflict, ERROR_TYPE_CONFLICT));
+            return res;
+        }
         common_chat_session session;
         json body_parsed = oaicompat_chat_params_parse(
             ctx_server.vocab,
@@ -7674,6 +7838,11 @@ void server_routes::init_routes() {
         auto res = create_response();
         std::vector<raw_buffer> files;
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
+        std::string scope_conflict;
+        if (ctx_server.steering_check_tool_scope_conflict(body, scope_conflict)) {
+            res->error(format_error_response(scope_conflict, ERROR_TYPE_CONFLICT));
+            return res;
+        }
         SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
         SRV_DBG("converted request: %s\n", body.dump().c_str());
         common_chat_session session;

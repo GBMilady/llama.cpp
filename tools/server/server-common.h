@@ -67,6 +67,7 @@ enum error_type {
     ERROR_TYPE_UNAVAILABLE, // custom error
     ERROR_TYPE_NOT_SUPPORTED, // custom error
     ERROR_TYPE_EXCEED_CONTEXT_SIZE, // custom error
+    ERROR_TYPE_CONFLICT, // Patch 0074d: HTTP 409 tool_scope conflict under active steering
 };
 
 // thin wrapper around common_grammar_trigger with (de)serialization functions

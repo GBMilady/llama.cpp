@@ -353,6 +353,7 @@ struct server_slot {
     bool truncated      = false;
 
     stop_type stop;
+    stop_type last_stop = STOP_TYPE_NONE; // Patch 0074g: captured before reset() for release-callback disarm logic
 
     std::string stopping_word;
 
@@ -740,6 +741,9 @@ struct server_slot {
             }
 
             callback_on_reset(*this);
+
+            // Patch 0074g: capture terminal stop reason before reset() clears it!
+            last_stop = stop;
 
             reset();
 
@@ -1302,6 +1306,7 @@ private:
         std::string              receipt_sha256;
         std::string              verbatim_approval;
         std::vector<std::string> allowed_concepts;
+        std::vector<std::string> allowed_vectors;       // Patch 0074g: exact GGUF filename allowlist (enforces band in C++!)
         float                    max_alpha             = 3.0f;
         float                    max_l2_ceiling        = 12.0f;
         bool                     single_turn_required  = true;
@@ -1344,17 +1349,15 @@ private:
         int32_t              active_il_end         = -1;
     } steering_st;
 
-    // Patch 0074d/e: Thread-safe tool_scope snapshot mirrored for HTTP handlers (409 Conflict guard)
+    // Patch 0074d/e/g: Thread-safe tool_scope snapshot mirrored for HTTP handlers (409 Conflict guard)
     mutable std::mutex steering_scope_mtx;
     bool               steering_scope_active     = false;
     std::string        steering_scope_name       = "read_only";
-    int64_t            steering_scope_expires_ms = 0;
 
     void steering_sync_scope_guard() {
         std::lock_guard<std::mutex> lk(steering_scope_mtx);
         steering_scope_active     = steering_st.active && !steering_st.lease.paused;
         steering_scope_name       = steering_st.lease.tool_scope;
-        steering_scope_expires_ms = steering_st.lease.expires_at_ms;
     }
 
     static bool steering_valid_tool_scope(const std::string & sc) {
@@ -1445,6 +1448,7 @@ private:
             { "receipt_sha256",       alive ? ls.receipt_sha256 : "" },
             { "verbatim_approval",    alive ? ls.verbatim_approval : "" },
             { "allowed_concepts",     alive ? json(ls.allowed_concepts) : json::array() },
+            { "allowed_vectors",      alive ? json(ls.allowed_vectors) : json::array() },
             { "max_alpha",            ls.max_alpha },
             { "max_l2_ceiling",       ls.max_l2_ceiling },
             { "single_turn_required", ls.single_turn_required },
@@ -2133,8 +2137,11 @@ private:
 
             slot.callback_on_release = [this](int id_slot) {
                 if (id_slot >= 0 && id_slot < (int) slots.size()) {
-                    // Patch 0074f: Global release disarm — covers cancel, error, context overflow, AND multi-turn abnormal exits!
-                    if (steering_st.active && (steering_st.single_turn || slots[id_slot].stop == STOP_TYPE_NONE)) {
+                    // Patch 0074g: Global release disarm using pre-reset last_stop — disarms on single-turn,
+                    // cancel/error (STOP_TYPE_NONE), and context/token limit (STOP_TYPE_LIMIT)!
+                    const stop_type prev_stop = slots[id_slot].last_stop;
+                    const bool abnormal_stop = (prev_stop == STOP_TYPE_NONE || prev_stop == STOP_TYPE_LIMIT);
+                    if (steering_st.active && (steering_st.single_turn || abnormal_stop)) {
                         steering_disarm_now("auto_disarm_on_release", /*revoke_lease=*/false);
                     }
                     if (idle_think_compact_en) {
@@ -2724,6 +2731,11 @@ private:
         // reset server kill-switch counter
         n_empty_consecutive = 0;
 
+        // Patch 0074g: Mark steered_dirty on task launch while steering is active (covers pre-token cancel!)
+        if (steering_st.active) {
+            slot.steered_dirty = true;
+        }
+
         SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
         return true;
     }
@@ -2814,8 +2826,8 @@ private:
                         steering_st.last_relief_event = rev;
                         telemetry.publish_relief(rev);
                         steering_disarm_now("self_disarm_by_model", /*revoke_lease=*/true);
-                    } else if (best.tier == 3 && steering_st.active) {
-                        SRV_INF("[patch-0074e] Tier 3 %s emitted — zeroing vector, sticky pause.\n",
+                    } else if (best.tier == 3 && (steering_st.active || steering_st.lease.active)) {
+                        SRV_INF("[patch-0074g] Tier 3 %s emitted — zeroing vector & setting sticky pause (even post-single-turn while lease open).\n",
                                 ls.tok_pause_hold.c_str());
                         const json rev = {
                             { "ts_ms",  steering_now_ms() },
@@ -4363,8 +4375,12 @@ private:
                         break;
                     }
 
-                    // Patch 0074f: Restoring a clean pre-steering .state checkpoint clears steered_dirty!
-                    slot->steered_dirty = false;
+                    // Patch 0074g: Only clear steered_dirty on restore if this server has zero steering history!
+                    if (steering_st.steering_epoch == 0 && !steering_st.active) {
+                        slot->steered_dirty = false;
+                    } else {
+                        slot->steered_dirty = true;
+                    }
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
@@ -4666,6 +4682,11 @@ private:
                                 if (c.is_string()) ls.allowed_concepts.push_back(c.get<std::string>());
                             }
                         }
+                        if (rj.contains("allowed_vectors") && rj.at("allowed_vectors").is_array()) {
+                            for (const auto & v : rj.at("allowed_vectors")) {
+                                if (v.is_string()) ls.allowed_vectors.push_back(v.get<std::string>());
+                            }
+                        }
 
                         steering_st.consent = json {
                             { "agent_id",       ls.agent_id },
@@ -4896,6 +4917,20 @@ private:
                         if (std::fabs(alpha) > ls.max_alpha + 1e-4f) {
                             send_error(task, "Requested alpha (" + std::to_string(alpha) + ") exceeds consent lease max_alpha (" + std::to_string(ls.max_alpha) + ")", ERROR_TYPE_PERMISSION);
                             break;
+                        }
+                        if (!ls.allowed_vectors.empty()) {
+                            const std::string fname = canon_path.filename().string();
+                            bool vec_ok = false;
+                            for (const auto & av : ls.allowed_vectors) {
+                                if (!av.empty() && fname == av) {
+                                    vec_ok = true;
+                                    break;
+                                }
+                            }
+                            if (!vec_ok) {
+                                send_error(task, "Patch 0074g: GGUF '" + fname + "' is not in exact consent receipt allowed_vectors list (band/tier enforced in C++).", ERROR_TYPE_PERMISSION);
+                                break;
+                            }
                         }
                         if (!ls.allowed_concepts.empty()) {
                             const std::string fname = canon_path.filename().string();
@@ -5696,6 +5731,9 @@ private:
 
                 // this slot still has a prompt to be processed
                 if (slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_STARTED) {
+                    if (steering_st.active) {
+                        slot.steered_dirty = true;
+                    }
                     const auto & input_tokens = slot.task->tokens;
 
                     // used to determine the number of tokens added to the batch for the current slot

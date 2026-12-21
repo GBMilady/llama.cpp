@@ -1263,9 +1263,11 @@ public:
             const int32_t n_rows = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
 
             // an M-RoPE image pins all its rows to one position, so a windowed draft
-            // cache cannot free cells for it - skip it, the draft can jump over the gap
+            // cache cannot free cells for it - skip it and clear ctx_dft so the next
+            // post-image text chunk can start cleanly after the M-RoPE position gap.
             const bool pos_pinned = batch_in.tokens[i_batch_beg[seq_id]].pos[0] == batch_in.tokens[i_batch_end[seq_id]].pos[0];
             if (has_embeddings && n_rows > 1 && pos_pinned) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 continue;
             }
 
@@ -1277,12 +1279,14 @@ public:
                         (int64_t) pos_max - (int64_t) batch_in.tokens[i_batch_beg[seq_id] + start_offset - 1].pos[0] < swa_bound) {
                     --start_offset;
                 }
-                if (start_offset > 0) {
-                    const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
-                    const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
-                    if (p_last >= 0 && p_first != p_last + 1) {
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
-                    }
+            }
+            // Clear ctx_dft KV whenever there is any position gap (e.g. after a skipped M-RoPE
+            // image or SWA-bounded prefill jump) so ctx_dft never aborts on non-consecutive pos.
+            if (start_offset < n_rows) {
+                const llama_pos p_first = batch_in.tokens[i_batch_beg[seq_id] + start_offset].pos[0];
+                const llama_pos p_last  = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+                if (p_last >= 0 && p_first != p_last + 1) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
                 }
             }
             for (int32_t offset = start_offset; offset < n_rows; offset += n_ubatch) {
@@ -1361,6 +1365,11 @@ public:
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+            if (n > 0 && dft_pos_max >= 0 && dft_pos_max + 1 != n) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                continue;
+            }
 
             const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
             const int32_t n_block_tokens = n_draft + 1;
@@ -1570,6 +1579,11 @@ public:
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+            if (n > 0 && dft_pos_max >= 0 && dft_pos_max + 1 != n) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                continue;
+            }
 
             const int32_t n_draft = std::min<int32_t>(params.n_max, block_size - 1);
             const int32_t n_block_tokens = n_draft + (sample_from_anchor ? 0 : 1);
@@ -1829,9 +1843,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
-            // Patch 0069: If ctx_dft KV was cleared during a live draft-LoRA hot-swap while ctx_tgt
-            // stayed warm at pos0 > 0, skip just 1 draft call so process() seeds fresh features.
-            if (dp.pos0 > 0 && llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) < 0) {
+            // Patch 0069 / 0079b: If ctx_dft KV is empty (draft-LoRA hot-swap or skipped M-RoPE image)
+            // or non-consecutive with dp.pos0, reset ctx_dft and skip 1 draft call so process() re-seeds cleanly.
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+            if (dp.pos0 > 0 && (dft_pos_max < 0 || dft_pos_max + 1 != dp.pos0)) {
+                if (dft_pos_max >= 0) {
+                    llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                }
                 continue;
             }
 
@@ -2320,6 +2338,11 @@ public:
             common_sampler_reset(smpls[seq_id].get());
 
             const int32_t n = (int32_t) dp.pos0;
+            const llama_pos dft_pos_max = llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id);
+            if (n > 0 && dft_pos_max >= 0 && dft_pos_max + 1 != n) {
+                llama_memory_seq_rm(llama_get_memory(ctx_dft), seq_id, -1, -1);
+                continue;
+            }
 
             // the scorer reads a full block
             i_block_beg[seq_id] = batch.size();

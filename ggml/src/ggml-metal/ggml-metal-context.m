@@ -237,7 +237,9 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         snprintf(res->name, sizeof(res->name), "%s", props_dev->name);
 
-        res->d_queue = dispatch_queue_create("ggml-metal", DISPATCH_QUEUE_CONCURRENT);
+        dispatch_queue_attr_t dq_attr = dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INTERACTIVE, 0);
+        res->d_queue = dispatch_queue_create("ggml-metal", dq_attr);
 
         res->use_concurrency = getenv("GGML_METAL_CONCURRENCY_DISABLE") == nil;
 

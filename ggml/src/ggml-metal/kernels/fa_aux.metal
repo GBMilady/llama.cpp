@@ -1340,7 +1340,7 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
         ushort tiitg [[thread_index_in_threadgroup]],
         ushort tiisg [[thread_index_in_simdgroup]],
         ushort sgitg [[simdgroup_index_in_threadgroup]]) {
-    constexpr short NSG    = 4;
+    constexpr short NSG    = 8;
     constexpr short NK     = NSG * 8;
     constexpr short RT     = 4;
     constexpr short STEPS  = 8;
@@ -1420,6 +1420,7 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
     }
 
     threadgroup half2 sq[32][64];
+    threadgroup float sw[8][4];
 
     for (short step = 0; step < STEPS; ++step) {
         const int step_tok_off = step * (2 * RT);
@@ -1459,43 +1460,47 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
             sq[row][2 * c4 + 0] = half2(qv.x, qv.y);
             sq[row][2 * c4 + 1] = half2(qv.z, qv.w);
         }
+        if (tiitg < 32) {
+            const ushort tok = tiitg >> 2;
+            const ushort h   = tiitg & 3;
+            const int ib_cl  = min(step_batch_0 + (int) tok, args.n_batch - 1);
+            device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
+            const float wv = pw[h];
+            sw[tok][h] = args.head_bonus_use_vec ? (wv * (1.0f + args.head_bonus_vec[h])) : wv;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float acc[RT][2] = {};
 
         FOR_UNROLL (short ib = 0; ib < 4; ++ib) {
             const short q_idx0 = ib * 16 + b_off2;
-            const short q_idx1 = q_idx0 + 2;
-
-            half2 b0[RT][2];
-            half2 b1[RT][2];
-            FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
-                const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
-                const short r1 = r0 + 1;
-                b0[rt][0] = sq[r0][q_idx0];
-                b1[rt][0] = sq[r0][q_idx1];
-                b0[rt][1] = sq[r1][q_idx0];
-                b1[rt][1] = sq[r1][q_idx1];
-            }
 
             simdgroup_float8x8 mp[RT];
             FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
                 mp[rt] = make_filled_simdgroup_matrix<float, 8>(0.0f);
             }
 
-            FOR_UNROLL (short s = 0; s < 4; ++s) {
-                const half2 h = li_q4_frag(kq[ib], s);
-                simdgroup_half8x8 ma;
-                ma.thread_elements()[0] = h.x;
-                ma.thread_elements()[1] = h.y;
+            FOR_UNROLL (short p = 0; p < 2; ++p) {
+                const short q_idx = q_idx0 + 2 * p;
+                const half2 h_even = li_q4_frag(kq[ib], 2 * p);
+                const half2 h_odd  = li_q4_frag(kq[ib], 2 * p + 1);
+                simdgroup_half8x8 ma0, ma1;
+                ma0.thread_elements()[0] = h_even.x;
+                ma0.thread_elements()[1] = h_even.y;
+                ma1.thread_elements()[0] = h_odd.x;
+                ma1.thread_elements()[1] = h_odd.y;
 
                 FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
-                    const half2 v0 = (s >= 2) ? b1[rt][0] : b0[rt][0];
-                    const half2 v1 = (s >= 2) ? b1[rt][1] : b0[rt][1];
-                    simdgroup_half8x8 mb;
-                    mb.thread_elements()[0] = ((s & 1) != 0) ? v0.y : v0.x;
-                    mb.thread_elements()[1] = ((s & 1) != 0) ? v1.y : v1.x;
-                    simdgroup_multiply_accumulate(mp[rt], ma, mb, mp[rt]);
+                    const short r0 = (2 * rt + tok_in_tile) * 4 + h0;
+                    const half2 v0 = sq[r0][q_idx];
+                    const half2 v1 = sq[r0 + 1][q_idx];
+                    simdgroup_half8x8 mb0, mb1;
+                    mb0.thread_elements()[0] = v0.x;
+                    mb0.thread_elements()[1] = v1.x;
+                    simdgroup_multiply_accumulate(mp[rt], ma0, mb0, mp[rt]);
+                    mb1.thread_elements()[0] = v0.y;
+                    mb1.thread_elements()[1] = v1.y;
+                    simdgroup_multiply_accumulate(mp[rt], ma1, mb1, mp[rt]);
                 }
             }
 
@@ -1505,13 +1510,13 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
             }
         }
 
+        const bool write_lane = ((tiisg & 1) == 0 && ik_real < args.n_kv);
         FOR_UNROLL (short rt = 0; rt < RT; ++rt) {
-            const int ib_r  = step_batch_0 + 2 * rt + tok_in_tile;
-            const int ib_cl = min(ib_r, args.n_batch - 1);
-            device const float * pw = (device const float *) (w + (int64_t) ib_cl * args.nbw1 + w_stream_off);
+            const short tok_s = 2 * rt + tok_in_tile;
+            const int   ib_r  = step_batch_0 + (int) tok_s;
 
-            const float wh0 = args.head_bonus_use_vec ? (pw[h0] * (1.0f + args.head_bonus_vec[h0])) : pw[h0];
-            const float wh1 = args.head_bonus_use_vec ? (pw[h1] * (1.0f + args.head_bonus_vec[h1])) : pw[h1];
+            const float wh0 = sw[tok_s][h0];
+            const float wh1 = sw[tok_s][h1];
             const float v0  = max(acc[rt][0], 0.0f) * wh0;
             const float v1  = max(acc[rt][1], 0.0f) * wh1;
             float score = v0 + v1;
@@ -1522,10 +1527,10 @@ kernel void kernel_lightning_indexer_mma_prefill_q4_0(
                 score += args.head_bonus_scalar * mx;
             }
 
-            if ((tiisg & 1) == 0 && ik_real < args.n_kv && ib_r < args.n_batch) {
+            if (write_lane && ib_r < args.n_batch) {
                 device float * pd = (device float *) (dst + (int64_t) ib_r * args.nb1 + d_stream_off);
                 if (args.mask_compact) {
-                    const int2 bnd = all_bounds[step_tok_off + 2 * rt + tok_in_tile];
+                    const int2 bnd = all_bounds[step_tok_off + tok_s];
                     pd[ik_real] = (ik_real >= bnd.x && ik_real < bnd.y) ? score : -INFINITY;
                 } else {
                     device const half * pm = (device const half *) (m + (int64_t) ib_r * args.nbm1 + m_stream_off);

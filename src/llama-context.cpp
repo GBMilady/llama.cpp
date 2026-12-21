@@ -346,12 +346,23 @@ llama_context::llama_context(
             const uint32_t slab_blks = req_cold_slab / llama_qsa_cold_kv::BLOCK_CELLS;
             const uint32_t top_k_blk = std::max<uint32_t>(1u, hparams.indexer_top_k / std::max<uint32_t>(1u, hparams.indexer_kpool)) + 1u;
             uint32_t safe_ub = std::max<uint32_t>(16u, slab_blks > 64u ? (slab_blks - 64u) / top_k_blk : 16u);
-            // Patch 0065: Allow explicit prefill ubatch override (LLAMA_QSA_COLD_MAX_UBATCH) since
+            if (safe_ub >= 32u) {
+                safe_ub &= ~31u;
+            }
+            // Patch 0065: Allow explicit prefill ubatch override (LLAMA_QSA_COLD_MAX_UBATCH / LLAMA_QSA_COLD_MAX_UB) since
             // contiguous prefill tokens share ~85-95% of selected QSA blocks (far below worst-case disjoint union).
-            if (const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UBATCH")) {
+            const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UBATCH");
+            if (!env_ub || env_ub[0] == '\0') {
+                env_ub = getenv("LLAMA_QSA_COLD_MAX_UB");
+            }
+            if (env_ub && env_ub[0] != '\0') {
                 const long v = std::strtol(env_ub, nullptr, 10);
                 if (v >= 16) {
-                    safe_ub = std::max<uint32_t>(safe_ub, (uint32_t) std::min<long>(v, (long) cparams.n_batch));
+                    uint32_t req = (uint32_t) std::min<long>(v, (long) cparams.n_batch);
+                    if (req >= 32u) {
+                        req &= ~31u;
+                    }
+                    safe_ub = std::max<uint32_t>(safe_ub, req);
                 }
             }
             if (cparams.n_ubatch > safe_ub) {

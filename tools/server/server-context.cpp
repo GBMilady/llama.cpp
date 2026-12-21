@@ -3487,7 +3487,7 @@ private:
         if (!idle_think_compact_en || tok_think_open == LLAMA_TOKEN_NULL || tok_think_close == LLAMA_TOKEN_NULL) {
             return;
         }
-        if (slot.is_processing() || slot.truncated || slot.prompt.tokens.has_mtmd) {
+        if (slot.is_processing() || slot.truncated || slot.prompt.tokens.has_media()) {
             return;
         }
         if (!slot.task_prev || slot.task_prev->type != SERVER_TASK_TYPE_COMPLETION || !slot.task_prev->params.cache_prompt) {

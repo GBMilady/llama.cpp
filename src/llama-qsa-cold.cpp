@@ -20,6 +20,8 @@
 #endif
 #if defined(__APPLE__)
 #include <dlfcn.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #endif
 
 namespace {
@@ -238,6 +240,9 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
     workers.reserve(N_WORKERS);
     for (size_t tid = 0; tid < N_WORKERS; ++tid) {
         workers.emplace_back([this, tid]() {
+#if defined(__APPLE__)
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
             size_t local_epoch = 0;
             while (true) {
                 const std::function<void(size_t, size_t, uint8_t *)> * fn = nullptr;
@@ -296,6 +301,9 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         io_workers.reserve(n_io_workers);
         for (size_t tid = 0; tid < n_io_workers; ++tid) {
             io_workers.emplace_back([this, tid]() {
+#if defined(__APPLE__)
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
                 size_t local_epoch = 0;
                 while (true) {
                     const std::function<void(size_t, size_t, uint8_t *)> * fn = nullptr;
@@ -586,6 +594,9 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
 
     // Start dedicated persistent DMA thread for overlapped gather<->DMA and Pass 4<->DMA (Patch 0034)
     dma_thread = std::thread([this]() {
+#if defined(__APPLE__)
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
         while (true) {
             size_t slot = 0;
             const uint8_t * stage_ptr = nullptr;

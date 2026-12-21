@@ -101,16 +101,26 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         const uint32_t n_slab_blocks = get_mem_attn()->get_cold_slab_size() / 4u;
         const uint32_t avail = n_slab_blocks > 64u ? (n_slab_blocks - 64u) : 0u;
         uint32_t max_ub = std::max<uint32_t>(1u, avail / 128u);
+        if (max_ub >= 32u) {
+            max_ub &= ~31u; // align to 32-token MMA tile (avoid odd 255)
+        }
         // When opt-in LLAMA_QSA_SHARED_IDX=1 is active on small speculative verify batches (<=16 tokens),
         // all tokens share one 512-block selection plus <=4 local tail blocks, so up to 16 tokens fit cleanly.
         const char * env_shared = getenv("LLAMA_QSA_SHARED_IDX");
         if (env_shared && atoi(env_shared) != 0 && balloc.get_n_tokens() <= 16 && n_slab_blocks >= 640u) {
             max_ub = std::max<uint32_t>(max_ub, 16u);
         }
-        if (const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UB")) {
+        const char * env_ub = getenv("LLAMA_QSA_COLD_MAX_UB");
+        if (!env_ub || env_ub[0] == '\0') {
+            env_ub = getenv("LLAMA_QSA_COLD_MAX_UBATCH");
+        }
+        if (env_ub && env_ub[0] != '\0') {
             const long v = std::strtol(env_ub, nullptr, 10);
             if (v > 0) {
                 max_ub = (uint32_t) v;
+                if (max_ub >= 32u) {
+                    max_ub &= ~31u;
+                }
             }
         }
         n_ubatch = std::min(n_ubatch, max_ub);

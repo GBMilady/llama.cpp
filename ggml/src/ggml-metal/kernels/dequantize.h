@@ -369,6 +369,19 @@ void dequantize_q8_0(device const block_q8_0 *xb, short il, thread type4x4 & reg
     reg = (type4x4) reg_f;
 }
 
+template <>
+void dequantize_q8_0<half4x4>(device const block_q8_0 * xb, short il, thread half4x4 & reg) {
+    device const packed_ushort4 * q8 = (device const packed_ushort4 *)(xb->qs + 16*il);
+    const ushort4 v0 = q8[0];
+    const ushort4 v1 = q8[1];
+    const half d = xb->d;
+
+    reg[0] = half4(as_type<char4>(ushort2(v0.x, v0.y))) * d;
+    reg[1] = half4(as_type<char4>(ushort2(v0.z, v0.w))) * d;
+    reg[2] = half4(as_type<char4>(ushort2(v1.x, v1.y))) * d;
+    reg[3] = half4(as_type<char4>(ushort2(v1.z, v1.w))) * d;
+}
+
 template <typename type4>
 void dequantize_q8_0_t4(device const block_q8_0 *xb, short il, thread type4 & reg) {
     device const packed_char4 * qs = (device const packed_char4 *) xb->qs;
@@ -519,6 +532,38 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
     const ushort mask = il < 2 ? 0x0F : 0xF0;
     for (int i = 0; i < 16; ++i) {
         reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * (q[i] & mask) - ml);
+    }
+}
+
+template <>
+void dequantize_q4_K<half4x4>(device const block_q4_K * xb, short il, thread half4x4 & reg) {
+    const uint4 hdr = uint4(*(device const packed_uint4 *) xb);
+    const half2 dm  = as_type<half2>(hdr.x);
+
+    const uint sh = (uint(il & 6)) << 2; // ((il >> 1) & 3) * 8
+    const uint b0 = (hdr.y >> sh) & 0xFFu;
+    const uint b1 = (hdr.z >> sh) & 0xFFu;
+    const uint b2 = (hdr.w >> sh) & 0xFFu;
+
+    const bool hi_sb = (il >= 8);
+    const uint sc0 = hi_sb ? ((b2 & 0x0Fu) | ((b0 & 0xC0u) >> 2)) : (b0 & 0x3Fu);
+    const uint sc1 = hi_sb ? ((b2 >> 4)    | ((b1 & 0xC0u) >> 2)) : (b1 & 0x3Fu);
+
+    const bool hi_nib = (il & 2) != 0;
+    const half d_eff  = hi_nib ? (dm.x * 0.0625h) : dm.x;
+    const half dl = d_eff * (as_type<half>(ushort(0x6400u | sc0)) - 1024.0h);
+    const half ml = dm.y  * (as_type<half>(ushort(0x6400u | sc1)) - 1024.0h);
+
+    const uint4 qv   = uint4(*(device const packed_uint4 *)(xb->qs + 32*(il >> 2) + 16*(il & 1)));
+    const uint  mask = hi_nib ? 0x00F000F0u : 0x000F000Fu;
+
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uint w = qv[i];
+        const half2 h02 = as_type<half2>((w & mask) | 0x64006400u) - half2(1024.0h);
+        const half2 h13 = as_type<half2>(((w >> 8) & mask) | 0x64006400u) - half2(1024.0h);
+        const half2 r02 = fma(h02, dl, -ml);
+        const half2 r13 = fma(h13, dl, -ml);
+        reg[i] = half4(r02.x, r13.x, r02.y, r13.y);
     }
 }
 

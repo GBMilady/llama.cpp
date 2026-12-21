@@ -188,8 +188,109 @@ struct ggml_metal_library {
     ggml_metal_device_t dev;
     ggml_metal_pipelines_t pipelines; // cache of compiled pipelines
 
+    id<MTLBinaryArchive> binarchive;
+    NSString * binarchive_path;
+    NSString * binarchive_sig;
+    bool binarchive_dirty;
+    dispatch_queue_t binarchive_q;
+    dispatch_source_t binarchive_timer;
+
     NSLock * lock;
 };
+
+static uint64_t ggml_metal_fnv1a64(uint64_t h, const void * data, size_t len) {
+    const uint8_t * p = (const uint8_t *) data;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void ggml_metal_library_flush_binarchive_locked(ggml_metal_library_t lib) {
+    if (!lib || !lib->binarchive || !lib->binarchive_path || !lib->binarchive_dirty) {
+        return;
+    }
+    @autoreleasepool {
+        NSError * err = nil;
+        NSString * dir = [lib->binarchive_path stringByDeletingLastPathComponent];
+        if (dir.length > 0) {
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                      withIntermediateDirectories:YES
+                                                       attributes:nil
+                                                            error:nil];
+        }
+        NSString * tmp_path = [NSString stringWithFormat:@"%@.tmp.%d", lib->binarchive_path, (int) getpid()];
+        NSURL * tmp_url = [NSURL fileURLWithPath:tmp_path];
+        if ([lib->binarchive serializeToURL:tmp_url error:&err]) {
+            if (rename([tmp_path UTF8String], [lib->binarchive_path UTF8String]) == 0) {
+                NSString * sig_path = [lib->binarchive_path stringByAppendingString:@".sig"];
+                [lib->binarchive_sig writeToFile:sig_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                lib->binarchive_dirty = false;
+                GGML_LOG_INFO("%s: persisted MTLBinaryArchive to %s\n", __func__, [lib->binarchive_path UTF8String]);
+            } else {
+                unlink([tmp_path UTF8String]);
+            }
+        } else {
+            GGML_LOG_WARN("%s: failed to serialize MTLBinaryArchive: %s\n",
+                    __func__, err ? [[err localizedDescription] UTF8String] : "unknown");
+            unlink([tmp_path UTF8String]);
+        }
+    }
+}
+
+static void ggml_metal_library_init_binarchive(ggml_metal_library_t lib, id<MTLDevice> device, uint64_t src_hash) {
+    const char * env_path = getenv("GGML_METAL_BINARCHIVE_PATH");
+    if (!env_path || env_path[0] == '\0') {
+        return;
+    }
+    @autoreleasepool {
+        char osver[128] = {0};
+        size_t osver_len = sizeof(osver) - 1;
+        sysctlbyname("kern.osversion", osver, &osver_len, NULL, 0);
+
+        const struct ggml_metal_device_props * props = ggml_metal_device_get_props(lib->dev);
+        NSString * path = [[NSString stringWithUTF8String:env_path] stringByExpandingTildeInPath];
+        NSString * sig  = [NSString stringWithFormat:@"%s|%s|bf16=%d|tensor=%d|h=%016llx",
+                [[device name] UTF8String], osver,
+                props->has_bfloat ? 1 : 0, props->has_tensor ? 1 : 0,
+                (unsigned long long) src_hash];
+
+        lib->binarchive_path = [path retain];
+        lib->binarchive_sig  = [sig retain];
+        lib->binarchive_dirty = false;
+        lib->binarchive_q = dispatch_queue_create("ggml-metal-binarchive", DISPATCH_QUEUE_SERIAL);
+        lib->binarchive_timer = nil;
+
+        NSString * sig_path = [path stringByAppendingString:@".sig"];
+        NSString * disk_sig = [NSString stringWithContentsOfFile:sig_path encoding:NSUTF8StringEncoding error:nil];
+        const bool sig_ok = (disk_sig != nil && [disk_sig isEqualToString:sig] &&
+                [[NSFileManager defaultManager] isReadableFileAtPath:path]);
+
+        NSError * err = nil;
+        MTLBinaryArchiveDescriptor * ad = [MTLBinaryArchiveDescriptor new];
+        if (sig_ok) {
+            ad.url = [NSURL fileURLWithPath:path];
+            lib->binarchive = [device newBinaryArchiveWithDescriptor:ad error:&err];
+            if (lib->binarchive) {
+                GGML_LOG_INFO("%s: loaded persistent MTLBinaryArchive from %s\n", __func__, [path UTF8String]);
+            } else {
+                GGML_LOG_WARN("%s: stale/corrupt MTLBinaryArchive (%s), rebuilding\n",
+                        __func__, err ? [[err localizedDescription] UTF8String] : "unknown");
+            }
+        }
+        if (!lib->binarchive) {
+            ad.url = nil;
+            err = nil;
+            lib->binarchive = [device newBinaryArchiveWithDescriptor:ad error:&err];
+            if (!lib->binarchive) {
+                GGML_LOG_WARN("%s: failed to create MTLBinaryArchive: %s\n",
+                        __func__, err ? [[err localizedDescription] UTF8String] : "unknown");
+            }
+        }
+        [ad release];
+    }
+}
 
 // Build the fn_to_lib routing table by querying each compiled library's public
 // function names. Call once after all per-kind libraries have been compiled.
@@ -335,7 +436,7 @@ static bool ggml_metal_library_compile_all(
     __block atomic_bool any_failure = false;
 
     dispatch_group_t group = dispatch_group_create();
-    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_queue_t queue = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
 
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
         dispatch_group_async(group, queue, ^{
@@ -505,6 +606,14 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
         return NULL;
     }
 
+    {
+        uint64_t h = 14695981039346656037ULL;
+        for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
+            h = ggml_metal_fnv1a64(h, lib_start[kind], (size_t) (lib_end[kind] - lib_start[kind]));
+        }
+        ggml_metal_library_init_binarchive(res, device, h);
+    }
+
     return res;
 #else
 #ifdef SWIFT_PACKAGE
@@ -556,6 +665,15 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
         }
 
         GGML_LOG_INFO("%s: loaded in %.3f sec\n", __func__, (ggml_time_us() - t_start) / 1e6);
+        {
+            uint64_t h = 14695981039346656037ULL;
+            NSDictionary * attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path_lib error:nil];
+            uint64_t fsz = (uint64_t) [attrs fileSize];
+            uint64_t mtime = (uint64_t) [[attrs fileModificationDate] timeIntervalSince1970];
+            h = ggml_metal_fnv1a64(h, &fsz, sizeof(fsz));
+            h = ggml_metal_fnv1a64(h, &mtime, sizeof(mtime));
+            ggml_metal_library_init_binarchive(res, device, h);
+        }
         return res;
     }
 
@@ -603,6 +721,14 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
     if (!ok) {
         ggml_metal_library_free(res);
         return NULL;
+    }
+
+    {
+        uint64_t h = 14695981039346656037ULL;
+        for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
+            h = ggml_metal_fnv1a64(h, lib_start[kind], (size_t) (lib_end[kind] - lib_start[kind]));
+        }
+        ggml_metal_library_init_binarchive(res, device, h);
     }
 
     return res;
@@ -682,6 +808,34 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
     if (!lib) {
         return;
     }
+
+    if (lib->binarchive_q) {
+        dispatch_sync(lib->binarchive_q, ^{
+            if (lib->binarchive_timer) {
+                dispatch_source_cancel(lib->binarchive_timer);
+                dispatch_release(lib->binarchive_timer);
+                lib->binarchive_timer = nil;
+            }
+        });
+        dispatch_release(lib->binarchive_q);
+        lib->binarchive_q = nil;
+    }
+
+    [lib->lock lock];
+    ggml_metal_library_flush_binarchive_locked(lib);
+    if (lib->binarchive) {
+        [lib->binarchive release];
+        lib->binarchive = nil;
+    }
+    if (lib->binarchive_path) {
+        [lib->binarchive_path release];
+        lib->binarchive_path = nil;
+    }
+    if (lib->binarchive_sig) {
+        [lib->binarchive_sig release];
+        lib->binarchive_sig = nil;
+    }
+    [lib->lock unlock];
 
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
         if (lib->objs[kind]) {
@@ -792,7 +946,55 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
         }
 
         id<MTLDevice> device = ggml_metal_device_get_obj(lib->dev);
-        id<MTLComputePipelineState> obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        id<MTLComputePipelineState> obj = nil;
+        if (lib->binarchive) {
+            MTLComputePipelineDescriptor * desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = mtl_function;
+            desc.binaryArchives = @[lib->binarchive];
+            NSError * miss_err = nil;
+            obj = [device newComputePipelineStateWithDescriptor:desc
+                                                        options:MTLPipelineOptionFailOnBinaryArchiveMiss
+                                                     reflection:nil
+                                                          error:&miss_err];
+            if (!obj) {
+                desc.binaryArchives = nil;
+                obj = [device newComputePipelineStateWithDescriptor:desc
+                                                            options:MTLPipelineOptionNone
+                                                         reflection:nil
+                                                              error:&error];
+                if (obj) {
+                    NSError * add_err = nil;
+                    if ([lib->binarchive addComputePipelineFunctionsWithDescriptor:desc error:&add_err]) {
+                        lib->binarchive_dirty = true;
+                        if (lib->binarchive_q) {
+                            dispatch_async(lib->binarchive_q, ^{
+                                if (lib->binarchive_timer) {
+                                    dispatch_source_set_timer(lib->binarchive_timer,
+                                        dispatch_time(DISPATCH_TIME_NOW, (int64_t) (3 * NSEC_PER_SEC)),
+                                        DISPATCH_TIME_FOREVER, (uint64_t) (250 * NSEC_PER_MSEC));
+                                } else {
+                                    dispatch_source_t t = dispatch_source_create(
+                                        DISPATCH_SOURCE_TYPE_TIMER, 0, 0, lib->binarchive_q);
+                                    dispatch_source_set_timer(t,
+                                        dispatch_time(DISPATCH_TIME_NOW, (int64_t) (3 * NSEC_PER_SEC)),
+                                        DISPATCH_TIME_FOREVER, (uint64_t) (250 * NSEC_PER_MSEC));
+                                    dispatch_source_set_event_handler(t, ^{
+                                        [lib->lock lock];
+                                        ggml_metal_library_flush_binarchive_locked(lib);
+                                        [lib->lock unlock];
+                                    });
+                                    lib->binarchive_timer = t;
+                                    dispatch_resume(t);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+            [desc release];
+        } else {
+            obj = [device newComputePipelineStateWithFunction:mtl_function error:&error];
+        }
 
         [mtl_function release];
 

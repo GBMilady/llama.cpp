@@ -2010,7 +2010,8 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
                     q->ne[3], 32, nsg, 1);
             return 1;
         } else {
-            constexpr int nkptg = nsg * 8; // 32 keys/TG
+            const int nsg_pf = (k->type == GGML_TYPE_Q4_0) ? 8 : nsg;
+            const int nkptg  = nsg_pf * 8; // 64 keys/TG (Q4_0) or 32 keys/TG (Q8_0)
             constexpr int nbptg = 64;      // 64 query tokens/TG (8 steps x 8 tokens)
             auto pipeline = ggml_metal_library_get_pipeline_lightning_indexer_mma(ctx->lib, k->type, 4, true);
             ggml_metal_encoder_set_pipeline(enc, pipeline);
@@ -2018,7 +2019,7 @@ int ggml_metal_op_lightning_indexer(ggml_metal_op_t ctx, int idx) {
             ggml_metal_encoder_dispatch_threadgroups(enc,
                     (k->ne[2] + nkptg - 1) / nkptg,
                     (q->ne[2] + nbptg - 1) / nbptg,
-                    q->ne[3], 32, nsg, 1);
+                    q->ne[3], 32, nsg_pf, 1);
             return 1;
         }
     }

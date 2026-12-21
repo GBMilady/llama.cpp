@@ -380,7 +380,8 @@ struct server_slot {
     server_prompt prompt;
 
     bool prompt_save(server_prompt_cache & prompt_cache) const {
-        if (prompt.tokens.size() == 0) {
+        // Patch 0074f: Global choke point — NEVER persist steered_dirty KV/GDN state into shared prompt_cache!
+        if (steered_dirty || prompt.tokens.size() == 0) {
             return false;
         }
 
@@ -1125,19 +1126,17 @@ public:
     // Patch 0075 (Qwen4-Scope): zero-overhead live neural telemetry hub
     server_telemetry_hub telemetry;
 
-    // Patch 0074d/e: Public fail-closed tool_scope conflict guard (HTTP 409) for HTTP handlers
+    // Patch 0074d/e/f: Public fail-closed tool_scope conflict guard (HTTP 409) for HTTP handlers
     bool steering_check_tool_scope_conflict(const json & body, std::string & reason_out) const {
         bool act = false;
         std::string sc;
-        int64_t exp_ms = 0;
         {
             std::lock_guard<std::mutex> lk(steering_scope_mtx);
-            act    = steering_scope_active;
-            sc     = steering_scope_name;
-            exp_ms = steering_scope_expires_ms;
+            act = steering_scope_active;
+            sc  = steering_scope_name;
         }
+        // Fail-closed: as long as steering is actually active, enforce 409 regardless of TTL snapshot!
         if (!act) return false;
-        if (exp_ms > 0 && steering_now_ms() >= exp_ms) return false;
         if (!body.contains("tools") || !body.at("tools").is_array() || body.at("tools").empty()) {
             return false;
         }
@@ -1179,19 +1178,37 @@ public:
         return en && en[0] != '\0' && std::atoi(en) != 0;
     }
 
+    static std::string steering_load_expected_token() {
+        // Patch 0074f: Prefer 0600 LLAMA_STEERING_TOKEN_FILE over process env so sysctl-read/ps cannot leak it!
+        if (const char * tf = std::getenv("LLAMA_STEERING_TOKEN_FILE"); tf && tf[0] != '\0') {
+            std::ifstream fin(tf);
+            if (fin) {
+                std::string tok;
+                std::getline(fin, tok);
+                while (!tok.empty() && (tok.back() == '\r' || tok.back() == '\n' || tok.back() == ' ')) {
+                    tok.pop_back();
+                }
+                if (!tok.empty()) return tok;
+            }
+        }
+        if (const char * te = std::getenv("LLAMA_STEERING_TOKEN"); te && te[0] != '\0') {
+            return std::string(te);
+        }
+        return "";
+    }
+
     static bool steering_check_auth_token(const server_http_req & req, std::string & err_out) {
         const char * oe = std::getenv("LLAMA_STEERING_OFFLINE_EVAL");
         if (oe && oe[0] != '\0' && std::atoi(oe) != 0) return true;
         if (!steering_mutation_enabled()) {
-            err_out = "Patch 0074e: Steering mutation endpoints are disabled on this server (set LLAMA_STEERING_ENABLE=1 + LLAMA_STEERING_TOKEN on an isolated single-slot lab instance).";
+            err_out = "Patch 0074f: Steering mutation endpoints are disabled on this server (set LLAMA_STEERING_ENABLE=1 + LLAMA_STEERING_TOKEN_FILE on an isolated single-slot lab instance).";
             return false;
         }
-        const char * tok_env = std::getenv("LLAMA_STEERING_TOKEN");
-        if (!tok_env || tok_env[0] == '\0') {
-            err_out = "Patch 0074e: Steering mutation fail-closed — LLAMA_STEERING_TOKEN is not configured.";
+        const std::string expected = steering_load_expected_token();
+        if (expected.empty()) {
+            err_out = "Patch 0074f: Steering mutation fail-closed — neither LLAMA_STEERING_TOKEN_FILE nor LLAMA_STEERING_TOKEN is configured.";
             return false;
         }
-        const std::string expected(tok_env);
         std::string provided;
         for (const auto & [k, v] : req.headers) {
             std::string kl = k;
@@ -1285,9 +1302,10 @@ private:
         std::string              receipt_sha256;
         std::string              verbatim_approval;
         std::vector<std::string> allowed_concepts;
-        float                    max_alpha            = 3.0f;
-        float                    max_l2_ceiling       = 12.0f;
-        bool                     single_turn_required = true;
+        float                    max_alpha             = 3.0f;
+        float                    max_l2_ceiling        = 12.0f;
+        bool                     single_turn_required  = true;
+        bool                     negative_dose_allowed = false; // Patch 0074f: engine-enforced sign guard
         // 4-Tier Relief Valve (signed off by Qwen4-Cyber, receipt schema v3)
         std::string              tok_mark_strain      = "[MARK_STRAIN]";
         std::string              tok_step_down        = "[STEP_DOWN]";
@@ -1305,7 +1323,8 @@ private:
         bool                 active                = false;
         bool                 single_turn           = true;
         bool                 blinded_arm           = false;
-        bool                 session_latched_tier4 = false; // Patch 0074e: Tier 4 [DISARM_STEERING] latches for entire process session
+        bool                 session_paused_tier3  = false; // Patch 0074f: Sticky Tier 3 pause — survives revoke & TTL until operator clear_pause!
+        bool                 session_latched_tier4 = false; // Patch 0074e/f: Tier 4 [DISARM_STEERING] latches for entire process session
         uint64_t             steering_epoch        = 0;     // Patch 0074e: monotonically increments on every engage/disarm
         std::string          label;
         std::string          gguf_path;
@@ -1404,12 +1423,8 @@ private:
         }
         const std::string v4a = "consent/phase2_qwen_consent_receipt_v4.json";
         if (std::filesystem::exists(v4a)) return v4a;
-        const std::string v4b = "/Volumes/External NVMe/Development/qwen4-mechinterp/consent/phase2_qwen_consent_receipt_v4.json";
-        if (std::filesystem::exists(v4b)) return v4b;
         const std::string p1 = "consent/phase2_qwen_consent_receipt.json";
         if (std::filesystem::exists(p1)) return p1;
-        const std::string p2 = "/Volumes/External NVMe/Development/qwen4-mechinterp/consent/phase2_qwen_consent_receipt.json";
-        if (std::filesystem::exists(p2)) return p2;
         return "";
     }
 
@@ -1483,9 +1498,14 @@ private:
         steering_st.updated_at_utc  = ts;
         steering_st.steering_epoch += 1;
 
-        if (reason == "self_disarm_by_model") {
-            // Patch 0074e: Tier 4 [DISARM_STEERING] latches for the entire server session!
+        if (reason == "self_disarm_by_model" || reason == "tool_disarm_latched") {
+            // Patch 0074e/f: Tier 4 disarm latches for the entire server session!
             steering_st.session_latched_tier4 = true;
+        }
+        if (reason == "model_pause_hold" || reason == "auto_loop_alarm_pause") {
+            // Patch 0074f: Sticky Tier 3 pause lives on steering_st so revoke/TTL expiry CANNOT clear it!
+            steering_st.session_paused_tier3 = true;
+            steering_st.lease.paused         = true;
         }
         if (revoke_lease) {
             steering_st.lease.active            = false;
@@ -1495,9 +1515,6 @@ private:
             steering_st.lease.verbatim_approval = "";
             steering_st.lease.expires_at_ms     = 0;
             steering_st.consent                 = json::object();
-        } else if (reason == "model_pause_hold" || reason == "auto_loop_alarm_pause") {
-            // Patch 0074e: Sticky Tier 3 [PAUSE_HOLD] / Two-Clocks auto loop alarm — cannot be cleared by re-engage!
-            steering_st.lease.paused = true;
         }
         steering_sync_scope_guard();
 
@@ -1641,6 +1658,7 @@ private:
         return json {
             { "active",                   steering_st.active },
             { "steering_mutation_enabled", steering_mutation_enabled() },
+            { "session_paused_tier3",     steering_st.session_paused_tier3 },
             { "session_latched_tier4",    steering_st.session_latched_tier4 },
             { "steering_epoch",           steering_st.steering_epoch },
             { "single_turn",              steering_st.single_turn },
@@ -2114,8 +2132,14 @@ private:
             SLT_TRC(slot, "new slot, n_ctx = %d\n", slot.n_ctx);
 
             slot.callback_on_release = [this](int id_slot) {
-                if (idle_think_compact_en && id_slot >= 0 && id_slot < (int) slots.size()) {
-                    schedule_idle_think_compact(slots[id_slot]);
+                if (id_slot >= 0 && id_slot < (int) slots.size()) {
+                    // Patch 0074f: Global release disarm — covers cancel, error, context overflow, AND multi-turn abnormal exits!
+                    if (steering_st.active && (steering_st.single_turn || slots[id_slot].stop == STOP_TYPE_NONE)) {
+                        steering_disarm_now("auto_disarm_on_release", /*revoke_lease=*/false);
+                    }
+                    if (idle_think_compact_en) {
+                        schedule_idle_think_compact(slots[id_slot]);
+                    }
                 }
                 queue_tasks.pop_deferred_task(id_slot);
             };
@@ -4273,6 +4297,10 @@ private:
                         break;
                     }
 
+                    if (slot->steered_dirty) {
+                        send_error(task, "Patch 0074f: Refusing to save steered_dirty slot state to disk to prevent KV/GDN residue persistence.", ERROR_TYPE_CONFLICT);
+                        break;
+                    }
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
@@ -4335,6 +4363,8 @@ private:
                         break;
                     }
 
+                    // Patch 0074f: Restoring a clean pre-steering .state checkpoint clears steered_dirty!
+                    slot->steered_dirty = false;
                     const int64_t t_start = ggml_time_us();
 
                     std::string filename = task.slot_action.filename;
@@ -4533,9 +4563,27 @@ private:
                         break;
                     }
 
+                    if (action == "clear_pause") {
+                        // Patch 0074f: Explicit operator reset of sticky Tier 3 pause after unsteered debrief!
+                        steering_st.session_paused_tier3 = false;
+                        steering_st.lease.paused         = false;
+                        steering_record_audit(json { { "ts_utc", ts }, { "action", "operator_clear_tier3_pause" } });
+                        telemetry.publish_steering(steering_state_json());
+                        auto res = std::make_unique<server_task_result_steering>();
+                        res->id = task.id;
+                        res->data = steering_state_json();
+                        res->data["ok"] = true;
+                        queue_results.send(std::move(res));
+                        break;
+                    }
+
                     if (action == "grant_receipt") {
                         if (steering_st.session_latched_tier4) {
-                            send_error(task, "Patch 0074e: Tier 4 [DISARM_STEERING] latched for this server session — restart server after unsteered review to re-enable.", ERROR_TYPE_PERMISSION);
+                            send_error(task, "Patch 0074f: Tier 4 [DISARM_STEERING] latched for this server session — restart server after unsteered review to re-enable.", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
+                        if (steering_st.session_paused_tier3) {
+                            send_error(task, "Patch 0074f: Sticky Tier 3 PAUSE_HOLD active — call operator action='clear_pause' after unsteered debrief before opening a new lease.", ERROR_TYPE_PERMISSION);
                             break;
                         }
                         const bool offline_eval = []() {
@@ -4597,10 +4645,13 @@ private:
                         ls.receipt_path         = std::filesystem::weakly_canonical(rpath).string();
                         ls.receipt_sha256       = actual_sha;
                         ls.verbatim_approval    = rj.value("scope", std::string(""));
-                        // Patch 0074e: Hard server clamps — receipt can tighten limits, NEVER exceed verified bounds or rename relief tokens!
-                        ls.max_alpha            = std::clamp(rj.value("max_alpha", 3.0f), 0.1f, 3.0f);
-                        ls.max_l2_ceiling       = std::clamp(rj.value("max_l2_ceiling", 12.0f), 0.5f, 12.0f);
-                        ls.single_turn_required = req_j.value("single_turn", rj.value("default_single_turn", true));
+                        // Patch 0074e/f: Hard server clamps — receipt can tighten limits, NEVER exceed verified bounds or rename relief tokens!
+                        ls.max_alpha             = std::clamp(rj.value("max_alpha", 3.0f), 0.1f, 3.0f);
+                        ls.max_l2_ceiling        = std::clamp(rj.value("max_l2_ceiling", 12.0f), 0.5f, 12.0f);
+                        ls.single_turn_required  = req_j.value("single_turn", rj.value("default_single_turn", true));
+                        ls.negative_dose_allowed = rj.contains("safe_dose_window") && rj.at("safe_dose_window").is_object()
+                            ? rj.at("safe_dose_window").value("negative_dose_allowed_by_default", false)
+                            : rj.value("negative_dose_allowed", false);
                         ls.step_down_factor     = std::clamp(rj.value("step_down_factor", 0.5f), 0.1f, 0.9f);
                         ls.step_down_monotonic  = true;
                         ls.tok_mark_strain      = "[MARK_STRAIN]";
@@ -4742,8 +4793,10 @@ private:
                     }
 
                     if (!want_active) {
-                        const bool revoke_also = req_j.value("revoke_lease", false);
-                        if (!steering_disarm_now(revoke_also ? "revoke_and_disarm" : "disarm", revoke_also)) {
+                        const bool revoke_also  = req_j.value("revoke_lease", false);
+                        const bool latch_sess   = req_j.value("latch_session", false);
+                        const std::string d_rsn = latch_sess ? "tool_disarm_latched" : (revoke_also ? "revoke_and_disarm" : "disarm");
+                        if (!steering_disarm_now(d_rsn, revoke_also || latch_sess)) {
                             send_error(task, "Failed to disarm control vector", ERROR_TYPE_SERVER);
                             break;
                         }
@@ -4772,7 +4825,11 @@ private:
                         }
                     }
                     if (!offline_eval && steering_st.session_latched_tier4) {
-                        send_error(task, "Patch 0074e: Tier 4 [DISARM_STEERING] latched for this session — steering cannot re-engage.", ERROR_TYPE_PERMISSION);
+                        send_error(task, "Patch 0074f: Tier 4 [DISARM_STEERING] latched for this session — steering cannot re-engage.", ERROR_TYPE_PERMISSION);
+                        break;
+                    }
+                    if (!offline_eval && steering_st.session_paused_tier3) {
+                        send_error(task, "Patch 0074f: Sticky Tier 3 PAUSE_HOLD active — call operator action='clear_pause' after unsteered review before re-engaging.", ERROR_TYPE_PERMISSION);
                         break;
                     }
                     const json consent_j = req_j.contains("consent") && req_j.at("consent").is_object()
@@ -4832,6 +4889,10 @@ private:
                         break;
                     }
                     if (!offline_eval && lease_valid) {
+                        if (alpha < 0.0f && !ls.negative_dose_allowed) {
+                            send_error(task, "Patch 0074f: Negative alpha rejected by consent receipt (negative_dose_allowed=false).", ERROR_TYPE_PERMISSION);
+                            break;
+                        }
                         if (std::fabs(alpha) > ls.max_alpha + 1e-4f) {
                             send_error(task, "Requested alpha (" + std::to_string(alpha) + ") exceeds consent lease max_alpha (" + std::to_string(ls.max_alpha) + ")", ERROR_TYPE_PERMISSION);
                             break;
@@ -4840,13 +4901,14 @@ private:
                             const std::string fname = canon_path.filename().string();
                             bool concept_ok = false;
                             for (const auto & ac : ls.allowed_concepts) {
-                                if (!ac.empty() && fname.find(ac) != std::string::npos) {
+                                // Patch 0074f: Exact cvec_<concept>_ prefix match (not arbitrary substring!)
+                                if (!ac.empty() && fname.rfind("cvec_" + ac + "_", 0) == 0) {
                                     concept_ok = true;
                                     break;
                                 }
                             }
                             if (!concept_ok) {
-                                send_error(task, "GGUF '" + fname + "' is outside the consent lease's allowed_concepts scope", ERROR_TYPE_PERMISSION);
+                                send_error(task, "GGUF '" + fname + "' does not match exact cvec_<concept>_ prefix in consent lease allowed_concepts", ERROR_TYPE_PERMISSION);
                                 break;
                             }
                         }

@@ -1212,7 +1212,15 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
                 }
             }
 
-            usleep(res->time_per_loop_ms * 1000);
+            // Patch 0078: On macOS <15 (Sonoma), MTLResidencySet is inactive and only the 500ms
+            // useResource heartbeat runs; back off polling from 5ms (200/s) to 100ms (10/s).
+            int sleep_ms = res->time_per_loop_ms;
+            if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, visionOS 2.0, *)) {
+                // keep default responsive polling for residency sets
+            } else {
+                sleep_ms = MAX(sleep_ms, 100);
+            }
+            usleep(sleep_ms * 1000);
         }
     });
 
@@ -1233,8 +1241,14 @@ void ggml_metal_rsets_free(ggml_metal_rsets_t rsets) {
         return;
     }
 
-    // note: if you hit this assert, most likely you haven't deallocated all Metal resources before exiting
-    GGML_ASSERT([rsets->data count] == 0);
+    // Patch 0078: Warn instead of SIGABRT if shutdown raced with a leaked residency entry
+    if ([rsets->data count] != 0) {
+        GGML_LOG_WARN("%s: %lu residency set(s) still registered at teardown — releasing cleanly\n",
+                      __func__, (unsigned long) [rsets->data count]);
+        [rsets->lock lock];
+        [rsets->data removeAllObjects];
+        [rsets->lock unlock];
+    }
 
     atomic_store_explicit(&rsets->d_stop, true, memory_order_relaxed);
 

@@ -3767,13 +3767,31 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // make room for the new checkpoint, if needed
-            const auto & cur = *slot.prompt.checkpoints.front();
+            // Patch 0078: Multi-scale checkpoint thinning — keep the oldest anchor (front)
+            // and newest tail (back), evicting the interior checkpoint with the smallest
+            // combined neighbor gap (next->n_tokens - prev->n_tokens) so mid-history edits
+            // never lose early anchors and force a full cold re-prefill.
+            auto victim = slot.prompt.checkpoints.begin();
+            if (slot.prompt.checkpoints.size() >= 3) {
+                int64_t best_gap = INT64_MAX;
+                auto it = std::next(slot.prompt.checkpoints.begin());
+                const auto last = std::prev(slot.prompt.checkpoints.end());
+                for (; it != last; ++it) {
+                    const int64_t prev_tok = (*std::prev(it))->n_tokens;
+                    const int64_t next_tok = (*std::next(it))->n_tokens;
+                    const int64_t gap = next_tok - prev_tok;
+                    if (gap < best_gap) {
+                        best_gap = gap;
+                        victim = it;
+                    }
+                }
+            }
+            const auto & cur = **victim;
 
-            SLT_WRN(slot, "erasing old context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+            SLT_WRN(slot, "erasing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                     cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
 
-            slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            slot.prompt.checkpoints.erase(victim);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate

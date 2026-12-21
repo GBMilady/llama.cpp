@@ -1,7 +1,13 @@
 #pragma once
 
-// Patch 0075 (Qwen4-Scope): Real-time per-token neural telemetry tap & SSE hub
+// Patch 0075 v2 (Qwen4-Scope): Real-time per-token whole-brain neural telemetry tap & SSE hub
 // Zero extra graph ops / zero GPU syncs when subscribers == 0 (llama_set_eval_callback(ctx, nullptr, nullptr)).
+// Supports QW4T v1 & v2 basis files:
+//   - L10 (Early), L20 (Deep Internal), L27 (Affective Hub), L39 (Surface Output) VA + 179-emotion projections
+//   - Unspoken Inner-Thought suppression gap (L10/L20 vs L39) + homeostatic dampeners & silent internal neurons
+//   - Global Workspace 4-stream HC C0..C3 norms & live inter-stream coherence at L21 (ignition) & L39 (sync)
+//   - Sparse Dopamine / Value RPE (arXiv:2602.00986) at L18 (29 sparse coordinates: V_t & delta_t = V_t - V_{t-1})
+//   - 15 FDR-verified Phase 1 & Whole-Brain champion MoE routers, shared neurons, dampeners & GDN gates
 
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -24,6 +30,7 @@ using tel_json = nlohmann::ordered_json;
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -31,7 +38,10 @@ using tel_json = nlohmann::ordered_json;
 #include <vector>
 
 struct server_telemetry_basis {
+    static constexpr size_t MAX_CHAMPIONS = 15;
+
     bool        loaded = false;
+    uint32_t    version = 0;
     std::string path;
 
     uint32_t n_embd           = 2048;
@@ -44,27 +54,43 @@ struct server_telemetry_basis {
     uint32_t n_champions      = 9;
     float    resid_norm_early = 1.0f;
     float    resid_norm_late  = 1.0f;
+    float    resid_norm_l20   = 4.78f;
+    float    resid_norm_l39   = 80.33f;
 
     std::vector<std::string> emotion_names;
     std::vector<float>       emotion_va_priors; // [n_emotions * 2]
 
-    // Early layer (L10)
-    std::vector<float> va_v_early;
-    std::vector<float> va_a_early;
-    std::vector<float> mean_early;
-    std::vector<float> u_neut_early;    // [k_neut_early * n_embd]
-    std::vector<float> l179_dirs_early; // [n_emotions * n_embd]
+    struct LayerBasis {
+        bool     ready  = false;
+        uint32_t k_neut = 0;
+        std::vector<float> va_v;
+        std::vector<float> va_a;
+        std::vector<float> mean;
+        std::vector<float> u_neut;    // [k_neut * n_embd]
+        std::vector<float> l179_dirs; // [n_emotions * n_embd]
+    };
 
-    // Late layer (L27)
-    std::vector<float> va_v_late;
-    std::vector<float> va_a_late;
-    std::vector<float> mean_late;
-    std::vector<float> u_neut_late;     // [k_neut_late * n_embd]
-    std::vector<float> l179_dirs_late;  // [n_emotions * n_embd]
+    LayerBasis b_l10;
+    LayerBasis b_l20;
+    LayerBasis b_l27;
+    LayerBasis b_l39;
 
-    // Champion z-score stats [n_champions * 2] = (mean, std)
-    std::array<float, 9> champ_mean = { 0, 0, 0, 0, 0, 0, 0, 0, 0 };
-    std::array<float, 9> champ_std  = { 1, 1, 1, 1, 1, 1, 1, 1, 1 };
+    // Sparse Value / Dopamine RPE (arXiv:2602.00986)
+    bool                  rpe_loaded = false;
+    uint32_t              rpe_layer  = 18;
+    std::vector<uint32_t> rpe_indices;
+    std::vector<float>    rpe_weights;
+    std::vector<float>    rpe_mu;
+    std::vector<float>    rpe_sd;
+
+    // Champion z-score stats [MAX_CHAMPIONS] = (mean, std)
+    std::array<float, MAX_CHAMPIONS> champ_mean {};
+    std::array<float, MAX_CHAMPIONS> champ_std  {};
+
+    server_telemetry_basis() {
+        champ_mean.fill(0.0f);
+        champ_std.fill(1.0f);
+    }
 
     bool load_file(const std::string & filepath) {
         std::ifstream f(filepath, std::ios::binary);
@@ -85,11 +111,11 @@ struct server_telemetry_basis {
             uint32_t n_champions;
             float    resid_norm_early;
             float    resid_norm_late;
-            uint32_t reserved[4];
+            uint32_t ext[4]; // v2: rpe_layer, rpe_nnz, k_neut_l20, k_neut_l39
         } hdr {};
 
         f.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-        if (!f || std::memcmp(hdr.magic, "QW4T", 4) != 0 || hdr.version != 1) {
+        if (!f || std::memcmp(hdr.magic, "QW4T", 4) != 0 || (hdr.version != 1 && hdr.version != 2)) {
             return false;
         }
         if (hdr.n_embd == 0 || hdr.n_embd > 16384 || hdr.n_emotions == 0 || hdr.n_emotions > 4096 ||
@@ -101,6 +127,12 @@ struct server_telemetry_basis {
             dst.resize(count);
             if (count == 0) return true;
             f.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(count * sizeof(float)));
+            return static_cast<bool>(f);
+        };
+        auto read_u32_vec = [&](std::vector<uint32_t> & dst, size_t count) -> bool {
+            dst.resize(count);
+            if (count == 0) return true;
+            f.read(reinterpret_cast<char *>(dst.data()), static_cast<std::streamsize>(count * sizeof(uint32_t)));
             return static_cast<bool>(f);
         };
 
@@ -121,25 +153,63 @@ struct server_telemetry_basis {
         const size_t E = hdr.n_emotions;
         if (!read_f32_vec(emotion_va_priors, E * 2)) return false;
 
-        if (!read_f32_vec(va_v_early,      D)) return false;
-        if (!read_f32_vec(va_a_early,      D)) return false;
-        if (!read_f32_vec(mean_early,      D)) return false;
-        if (!read_f32_vec(u_neut_early,    static_cast<size_t>(hdr.k_neut_early) * D)) return false;
-        if (!read_f32_vec(l179_dirs_early, E * D)) return false;
+        auto read_layer_block = [&](LayerBasis & lb, uint32_t k_neut) -> bool {
+            if (k_neut > 128) return false;
+            lb.k_neut = k_neut;
+            if (!read_f32_vec(lb.va_v,      D)) return false;
+            if (!read_f32_vec(lb.va_a,      D)) return false;
+            if (!read_f32_vec(lb.mean,      D)) return false;
+            if (!read_f32_vec(lb.u_neut,    static_cast<size_t>(k_neut) * D)) return false;
+            if (!read_f32_vec(lb.l179_dirs, E * D)) return false;
+            lb.ready = true;
+            return true;
+        };
 
-        if (!read_f32_vec(va_v_late,      D)) return false;
-        if (!read_f32_vec(va_a_late,      D)) return false;
-        if (!read_f32_vec(mean_late,      D)) return false;
-        if (!read_f32_vec(u_neut_late,    static_cast<size_t>(hdr.k_neut_late) * D)) return false;
-        if (!read_f32_vec(l179_dirs_late, E * D)) return false;
+        if (!read_layer_block(b_l10, hdr.k_neut_early)) return false;
+        if (!read_layer_block(b_l27, hdr.k_neut_late))  return false;
 
+        champ_mean.fill(0.0f);
+        champ_std.fill(1.0f);
         std::vector<float> cstats;
         if (!read_f32_vec(cstats, static_cast<size_t>(hdr.n_champions) * 2)) return false;
-        for (uint32_t i = 0; i < std::min<uint32_t>(hdr.n_champions, 9); ++i) {
+        for (size_t i = 0; i < std::min<size_t>(hdr.n_champions, MAX_CHAMPIONS); ++i) {
             champ_mean[i] = cstats[i * 2 + 0];
             champ_std[i]  = std::max(cstats[i * 2 + 1], 1e-5f);
         }
 
+        b_l20 = LayerBasis{};
+        b_l39 = LayerBasis{};
+        rpe_loaded = false;
+        rpe_indices.clear();
+        rpe_weights.clear();
+        rpe_mu.clear();
+        rpe_sd.clear();
+
+        if (hdr.version >= 2) {
+            const uint32_t rpe_l    = hdr.ext[0];
+            const uint32_t rpe_nnz  = hdr.ext[1];
+            const uint32_t k_l20    = hdr.ext[2];
+            const uint32_t k_l39    = hdr.ext[3];
+            if (rpe_nnz > D) return false;
+            if (!read_layer_block(b_l20, k_l20)) return false;
+            if (!read_layer_block(b_l39, k_l39)) return false;
+
+            float extra_norms[2] = { 4.78f, 80.33f };
+            f.read(reinterpret_cast<char *>(extra_norms), sizeof(extra_norms));
+            if (!f) return false;
+            resid_norm_l20 = extra_norms[0];
+            resid_norm_l39 = extra_norms[1];
+
+            if (!read_u32_vec(rpe_indices, rpe_nnz)) return false;
+            if (!read_f32_vec(rpe_weights, rpe_nnz)) return false;
+            if (!read_f32_vec(rpe_mu,      rpe_nnz)) return false;
+            if (!read_f32_vec(rpe_sd,      rpe_nnz)) return false;
+            for (float & s : rpe_sd) s = std::max(s, 1e-6f);
+            rpe_layer  = rpe_l;
+            rpe_loaded = (rpe_nnz > 0);
+        }
+
+        version          = hdr.version;
         n_embd           = hdr.n_embd;
         n_emotions       = hdr.n_emotions;
         layer_early      = hdr.layer_early;
@@ -193,42 +263,60 @@ struct server_telemetry_hub {
     int   batch_size_hint = 1;
 
     struct TapSlice {
-        bool hit     = false;
+        bool hit      = false;
         int  ubatch_B = 0;
         int  start_b  = 0;
         int  cap_B    = 0;
     };
 
-    TapSlice sl_l10, sl_l27;
-    TapSlice sl_sw14, sl_sw15, sl_sw30;
-    TapSlice sl_ml21, sl_mt21, sl_mw21;
+    struct HcMetrics {
+        std::array<float, 4> norms = { 0.0f, 0.0f, 0.0f, 0.0f };
+        float coherence = 0.0f;
+    };
+
+    TapSlice sl_l10, sl_l18, sl_l20, sl_l21, sl_l27, sl_l39;
+    TapSlice sl_sw10, sl_sw13, sl_sw14, sl_sw15, sl_sw30, sl_sw32;
+    TapSlice sl_ml15, sl_mt15, sl_mw15;
     TapSlice sl_ml16, sl_mt16, sl_mw16;
+    TapSlice sl_ml21, sl_mt21, sl_mw21;
+    TapSlice sl_ml27, sl_mt27, sl_mw27;
     TapSlice sl_beta28, sl_alpha14;
 
     std::vector<uint8_t> scratch;
-    std::vector<float>   h_l10;       // [MAX_CAP_B * N_EMBD] (mean over 4 HC streams)
-    std::vector<float>   h_l27;       // [MAX_CAP_B * N_EMBD]
+    std::vector<float>   h_l10;       // [MAX_CAP_B * N_EMBD]
+    std::vector<float>   h_l18;       // [MAX_CAP_B * N_EMBD] (Sparse Value/Dopamine RPE)
+    std::vector<float>   h_l20;       // [MAX_CAP_B * N_EMBD] (Deep Internal Inner-Thought)
+    std::vector<float>   h_l27;       // [MAX_CAP_B * N_EMBD] (Affective Hub)
+    std::vector<float>   h_l39;       // [MAX_CAP_B * N_EMBD] (Pre-Unembedding Surface)
+    std::vector<HcMetrics> hc_l21;    // [MAX_CAP_B] (Global Workspace L21 Ignition)
+    std::vector<HcMetrics> hc_l39;    // [MAX_CAP_B] (Global Workspace L39 QSA Sync)
+
+    std::vector<float>   sw10_n277;   // [MAX_CAP_B] Silent Internal #1
+    std::vector<float>   sw13_n321;   // [MAX_CAP_B] Homeostatic Dampener #1
     std::vector<float>   sw14_n403;   // [MAX_CAP_B]
     std::vector<float>   sw14_n490;   // [MAX_CAP_B]
-    std::vector<float>   sw15_n071;   // [MAX_CAP_B]
-    std::vector<float>   sw30_n128;   // [MAX_CAP_B]
-    std::vector<float>   ml21;        // [MAX_CAP_B * N_EXPERT]
-    std::vector<int32_t> mt21;        // [MAX_CAP_B * N_TOPK]
-    std::vector<float>   mw21;        // [MAX_CAP_B * N_TOPK]
-    std::vector<float>   ml16;        // [MAX_CAP_B * N_EXPERT]
-    std::vector<int32_t> mt16;        // [MAX_CAP_B * N_TOPK]
-    std::vector<float>   mw16;        // [MAX_CAP_B * N_TOPK]
+    std::vector<float>   sw15_n071;   // [MAX_CAP_B] Homeostatic Dampener QSA
+    std::vector<float>   sw30_n128;   // [MAX_CAP_B] Peak Arousal
+    std::vector<float>   sw32_n423;   // [MAX_CAP_B] Late Homeostatic Dampener
+
+    std::vector<float>   ml15, ml16, ml21, ml27; // [MAX_CAP_B * N_EXPERT]
+    std::vector<int32_t> mt15, mt16, mt21, mt27; // [MAX_CAP_B * N_TOPK]
+    std::vector<float>   mw15, mw16, mw21, mw27; // [MAX_CAP_B * N_TOPK]
+
     std::vector<float>   beta28_h26;  // [MAX_CAP_B]
     std::vector<float>   alpha14_h09; // [MAX_CAP_B]
 
-    // Per-slot turbulence rolling history (decode thread only)
+    // Per-slot turbulence, RPE & <think> rolling history (decode thread only)
     struct SlotHistory {
-        bool   has_prev    = false;
-        float  prev_v      = 0.0f;
-        float  prev_a      = 0.0f;
-        float  prev_vel    = 0.0f;
-        float  prev_accel  = 0.0f;
-        int    last_n_gen  = 0;
+        bool   has_prev      = false;
+        float  prev_v        = 0.0f;
+        float  prev_a        = 0.0f;
+        float  prev_vel      = 0.0f;
+        float  prev_accel    = 0.0f;
+        bool   has_prev_rpe  = false;
+        float  prev_rpe_val  = 0.0f;
+        bool   in_think      = false;
+        int    last_n_gen    = 0;
         int64_t t_gen_start_us = 0;
         int64_t t_prev_tok_us  = 0;
         double  ema_tok_per_s  = 0.0;
@@ -241,7 +329,7 @@ struct server_telemetry_hub {
     // Pub/Sub ring buffer (thread-safe across decode thread & HTTP SSE threads)
     struct Event {
         uint64_t    seq = 0;
-        std::string kind; // "token" or "steering"
+        std::string kind; // "token", "steering", "relief"
         std::string json_str;
     };
 
@@ -258,17 +346,25 @@ struct server_telemetry_hub {
         basis.load_auto();
 
         h_l10.assign(MAX_CAP_B * N_EMBD, 0.0f);
+        h_l18.assign(MAX_CAP_B * N_EMBD, 0.0f);
+        h_l20.assign(MAX_CAP_B * N_EMBD, 0.0f);
         h_l27.assign(MAX_CAP_B * N_EMBD, 0.0f);
+        h_l39.assign(MAX_CAP_B * N_EMBD, 0.0f);
+        hc_l21.assign(MAX_CAP_B, HcMetrics{});
+        hc_l39.assign(MAX_CAP_B, HcMetrics{});
+
+        sw10_n277.assign(MAX_CAP_B, 0.0f);
+        sw13_n321.assign(MAX_CAP_B, 0.0f);
         sw14_n403.assign(MAX_CAP_B, 0.0f);
         sw14_n490.assign(MAX_CAP_B, 0.0f);
         sw15_n071.assign(MAX_CAP_B, 0.0f);
         sw30_n128.assign(MAX_CAP_B, 0.0f);
-        ml21.assign(MAX_CAP_B * N_EXPERT, 0.0f);
-        mt21.assign(MAX_CAP_B * N_TOPK, -1);
-        mw21.assign(MAX_CAP_B * N_TOPK, 0.0f);
-        ml16.assign(MAX_CAP_B * N_EXPERT, 0.0f);
-        mt16.assign(MAX_CAP_B * N_TOPK, -1);
-        mw16.assign(MAX_CAP_B * N_TOPK, 0.0f);
+        sw32_n423.assign(MAX_CAP_B, 0.0f);
+
+        for (auto * v : { &ml15, &ml16, &ml21, &ml27 }) v->assign(MAX_CAP_B * N_EXPERT, 0.0f);
+        for (auto * v : { &mt15, &mt16, &mt21, &mt27 }) v->assign(MAX_CAP_B * N_TOPK, -1);
+        for (auto * v : { &mw15, &mw16, &mw21, &mw27 }) v->assign(MAX_CAP_B * N_TOPK, 0.0f);
+
         beta28_h26.assign(MAX_CAP_B, 0.0f);
         alpha14_h09.assign(MAX_CAP_B, 0.0f);
         scratch.reserve(256 * 1024);
@@ -293,9 +389,12 @@ struct server_telemetry_hub {
         capture_active  = true;
         captured_any    = false;
         batch_size_hint = std::max(1, n_batch_tokens);
-        sl_l10 = sl_l27 = sl_sw14 = sl_sw15 = sl_sw30 = {};
-        sl_ml21 = sl_mt21 = sl_mw21 = {};
+        sl_l10 = sl_l18 = sl_l20 = sl_l21 = sl_l27 = sl_l39 = {};
+        sl_sw10 = sl_sw13 = sl_sw14 = sl_sw15 = sl_sw30 = sl_sw32 = {};
+        sl_ml15 = sl_mt15 = sl_mw15 = {};
         sl_ml16 = sl_mt16 = sl_mw16 = {};
+        sl_ml21 = sl_mt21 = sl_mw21 = {};
+        sl_ml27 = sl_mt27 = sl_mw27 = {};
         sl_beta28 = sl_alpha14 = {};
     }
 
@@ -328,7 +427,6 @@ struct server_telemetry_hub {
         return sl.cap_B - 1;
     }
 
-    // Copy contiguous byte slice [off_start, off_end) from tensor into host ptr (or direct host pointer)
     const uint8_t * fetch_slice(const ggml_tensor * t, size_t off_start, size_t off_end, size_t & base_off_out) {
         const size_t total = ggml_nbytes(t);
         if (off_start >= total || off_end <= off_start) return nullptr;
@@ -351,10 +449,40 @@ struct server_telemetry_hub {
             start_b = 0;
             cap_B   = B;
         } else {
-            // Large prefill ubatch: only grab the final token (keeps GPU->CPU transfer <30 KB!)
             start_b = B - 1;
             cap_B   = 1;
         }
+    }
+
+    static HcMetrics compute_hc_metrics(const uint8_t * raw, const ggml_tensor * t, int b, size_t base_off) {
+        HcMetrics m;
+        double s_n2[4] = { 0.0, 0.0, 0.0, 0.0 };
+        double dots[4][4] = {};
+        std::array<float, N_EMBD> streams[4];
+        for (int h = 0; h < N_HC; ++h) {
+            const size_t row_off = static_cast<size_t>(b) * t->nb[2] + static_cast<size_t>(h) * t->nb[1] - base_off;
+            double n2 = 0.0;
+            for (int d = 0; d < N_EMBD; ++d) {
+                const float v = read_f32(raw, t->type, row_off + static_cast<size_t>(d) * t->nb[0]);
+                streams[h][d] = v;
+                n2 += static_cast<double>(v) * static_cast<double>(v);
+            }
+            s_n2[h] = std::max(n2, 1e-18);
+            m.norms[h] = safe_f(static_cast<float>(std::sqrt(n2)));
+        }
+        double coh_sum = 0.0;
+        for (int a = 0; a < N_HC; ++a) {
+            for (int c = a + 1; c < N_HC; ++c) {
+                double dot = 0.0;
+                for (int d = 0; d < N_EMBD; ++d) {
+                    dot += static_cast<double>(streams[a][d]) * static_cast<double>(streams[c][d]);
+                }
+                dots[a][c] = dot / std::sqrt(s_n2[a] * s_n2[c]);
+                coh_sum += dots[a][c];
+            }
+        }
+        m.coherence = safe_f(static_cast<float>(coh_sum / 6.0));
+        return m;
     }
 
     bool on_eval(struct ggml_tensor * t, bool ask) {
@@ -363,31 +491,45 @@ struct server_telemetry_hub {
         const char * name = t->name;
         if (!name || name[0] == '\0') return false;
 
-        // Fast prefix/first-char filter (called on every node when subscribed)
         enum Kind {
             K_NONE = 0,
-            K_L10, K_L27,
-            K_SW14, K_SW15, K_SW30,
-            K_ML21, K_MT21, K_MW21,
+            K_L10, K_L18, K_L20, K_L21, K_L27, K_L39,
+            K_SW10, K_SW13, K_SW14, K_SW15, K_SW30, K_SW32,
+            K_ML15, K_MT15, K_MW15,
             K_ML16, K_MT16, K_MW16,
+            K_ML21, K_MT21, K_MW21,
+            K_ML27, K_MT27, K_MW27,
             K_BETA28, K_ALPHA14,
         };
         Kind k = K_NONE;
         switch (name[0]) {
             case 'l':
                 if      (std::strcmp(name, "l_last-10") == 0) k = K_L10;
+                else if (std::strcmp(name, "l_last-18") == 0) k = K_L18;
+                else if (std::strcmp(name, "l_last-20") == 0) k = K_L20;
+                else if (std::strcmp(name, "l_last-21") == 0) k = K_L21;
                 else if (std::strcmp(name, "l_last-27") == 0) k = K_L27;
+                else if (std::strcmp(name, "l_last-39") == 0) k = K_L39;
                 break;
             case 'f':
-                if      (std::strcmp(name, "ffn_swiglu-14") == 0)           k = K_SW14;
+                if      (std::strcmp(name, "ffn_swiglu-10") == 0)           k = K_SW10;
+                else if (std::strcmp(name, "ffn_swiglu-13") == 0)           k = K_SW13;
+                else if (std::strcmp(name, "ffn_swiglu-14") == 0)           k = K_SW14;
                 else if (std::strcmp(name, "ffn_swiglu-15") == 0)           k = K_SW15;
                 else if (std::strcmp(name, "ffn_swiglu-30") == 0)           k = K_SW30;
-                else if (std::strcmp(name, "ffn_moe_logits-21") == 0)       k = K_ML21;
-                else if (std::strcmp(name, "ffn_moe_topk-21") == 0)         k = K_MT21;
-                else if (std::strcmp(name, "ffn_moe_weights_norm-21") == 0) k = K_MW21;
+                else if (std::strcmp(name, "ffn_swiglu-32") == 0)           k = K_SW32;
+                else if (std::strcmp(name, "ffn_moe_logits-15") == 0)       k = K_ML15;
+                else if (std::strcmp(name, "ffn_moe_topk-15") == 0)         k = K_MT15;
+                else if (std::strcmp(name, "ffn_moe_weights_norm-15") == 0) k = K_MW15;
                 else if (std::strcmp(name, "ffn_moe_logits-16") == 0)       k = K_ML16;
                 else if (std::strcmp(name, "ffn_moe_topk-16") == 0)         k = K_MT16;
                 else if (std::strcmp(name, "ffn_moe_weights_norm-16") == 0) k = K_MW16;
+                else if (std::strcmp(name, "ffn_moe_logits-21") == 0)       k = K_ML21;
+                else if (std::strcmp(name, "ffn_moe_topk-21") == 0)         k = K_MT21;
+                else if (std::strcmp(name, "ffn_moe_weights_norm-21") == 0) k = K_MW21;
+                else if (std::strcmp(name, "ffn_moe_logits-27") == 0)       k = K_ML27;
+                else if (std::strcmp(name, "ffn_moe_topk-27") == 0)         k = K_MT27;
+                else if (std::strcmp(name, "ffn_moe_weights_norm-27") == 0) k = K_MW27;
                 break;
             case 'b':
                 if (std::strcmp(name, "beta_sigmoid-28") == 0) k = K_BETA28;
@@ -406,8 +548,11 @@ struct server_telemetry_hub {
 
         switch (k) {
             case K_L10:
-            case K_L27: {
-                // Expected [2048, 4, B] (Qwen4exp 4-stream HC) or [2048, B, 1]
+            case K_L18:
+            case K_L20:
+            case K_L21:
+            case K_L27:
+            case K_L39: {
                 if (t->ne[0] != N_EMBD) break;
                 const bool is_hc = (t->ne[1] == N_HC && t->ne[2] >= 1);
                 const int B = is_hc ? static_cast<int>(t->ne[2]) : static_cast<int>(t->ne[1]);
@@ -418,11 +563,30 @@ struct server_telemetry_hub {
                 const uint8_t * raw = fetch_slice(t, static_cast<size_t>(sb) * stride_b, static_cast<size_t>(B) * stride_b, base_off);
                 if (!raw) break;
 
-                auto & dst_vec = (k == K_L10) ? h_l10 : h_l27;
-                auto & sl      = (k == K_L10) ? sl_l10 : sl_l27;
+                // Global Workspace 4-stream HC metrics at L21 & L39
+                if (is_hc && (k == K_L21 || k == K_L39)) {
+                    auto & dst_hc = (k == K_L21) ? hc_l21 : hc_l39;
+                    for (int bi = 0; bi < cb; ++bi) {
+                        dst_hc[bi] = compute_hc_metrics(raw, t, sb + bi, base_off);
+                    }
+                }
+                if (k == K_L21) {
+                    sl_l21 = { true, B, sb, cb };
+                    break;
+                }
+
+                std::vector<float> * dst_vec = nullptr;
+                TapSlice * sl = nullptr;
+                if      (k == K_L10) { dst_vec = &h_l10; sl = &sl_l10; }
+                else if (k == K_L18) { dst_vec = &h_l18; sl = &sl_l18; }
+                else if (k == K_L20) { dst_vec = &h_l20; sl = &sl_l20; }
+                else if (k == K_L27) { dst_vec = &h_l27; sl = &sl_l27; }
+                else if (k == K_L39) { dst_vec = &h_l39; sl = &sl_l39; }
+                if (!dst_vec || !sl) break;
+
                 for (int bi = 0; bi < cb; ++bi) {
                     const int b = sb + bi;
-                    float * dst = dst_vec.data() + static_cast<size_t>(bi) * N_EMBD;
+                    float * dst = dst_vec->data() + static_cast<size_t>(bi) * N_EMBD;
                     if (is_hc) {
                         std::fill(dst, dst + N_EMBD, 0.0f);
                         for (int h = 0; h < N_HC; ++h) {
@@ -440,13 +604,15 @@ struct server_telemetry_hub {
                         }
                     }
                 }
-                sl = { true, B, sb, cb };
+                *sl = { true, B, sb, cb };
                 break;
             }
+            case K_SW10:
+            case K_SW13:
             case K_SW14:
             case K_SW15:
-            case K_SW30: {
-                // [512, B, 1]
+            case K_SW30:
+            case K_SW32: {
                 if (t->ne[0] != N_SHEXP || t->ne[2] != 1 || t->ne[1] <= 0) break;
                 const int B = static_cast<int>(t->ne[1]);
                 int sb = 0, cb = 0;
@@ -455,31 +621,41 @@ struct server_telemetry_hub {
                 if (!raw) break;
                 for (int bi = 0; bi < cb; ++bi) {
                     const size_t row_off = static_cast<size_t>(sb + bi) * t->nb[1] - base_off;
-                    if (k == K_SW14) {
+                    if (k == K_SW10) {
+                        sw10_n277[bi] = read_f32(raw, t->type, row_off + 277u * t->nb[0]);
+                    } else if (k == K_SW13) {
+                        sw13_n321[bi] = read_f32(raw, t->type, row_off + 321u * t->nb[0]);
+                    } else if (k == K_SW14) {
                         sw14_n403[bi] = read_f32(raw, t->type, row_off + 403u * t->nb[0]);
                         sw14_n490[bi] = read_f32(raw, t->type, row_off + 490u * t->nb[0]);
                     } else if (k == K_SW15) {
                         sw15_n071[bi] = read_f32(raw, t->type, row_off + 71u * t->nb[0]);
-                    } else {
+                    } else if (k == K_SW30) {
                         sw30_n128[bi] = read_f32(raw, t->type, row_off + 128u * t->nb[0]);
+                    } else {
+                        sw32_n423[bi] = read_f32(raw, t->type, row_off + 423u * t->nb[0]);
                     }
                 }
-                if (k == K_SW14) sl_sw14 = { true, B, sb, cb };
+                if      (k == K_SW10) sl_sw10 = { true, B, sb, cb };
+                else if (k == K_SW13) sl_sw13 = { true, B, sb, cb };
+                else if (k == K_SW14) sl_sw14 = { true, B, sb, cb };
                 else if (k == K_SW15) sl_sw15 = { true, B, sb, cb };
-                else sl_sw30 = { true, B, sb, cb };
+                else if (k == K_SW30) sl_sw30 = { true, B, sb, cb };
+                else                  sl_sw32 = { true, B, sb, cb };
                 break;
             }
+            case K_ML15:
+            case K_ML16:
             case K_ML21:
-            case K_ML16: {
-                // [256, B]
+            case K_ML27: {
                 if (t->ne[0] != N_EXPERT || t->ne[1] <= 0) break;
                 const int B = static_cast<int>(t->ne[1]);
                 int sb = 0, cb = 0;
                 compute_cap_window(B, sb, cb);
                 const uint8_t * raw = fetch_slice(t, static_cast<size_t>(sb) * t->nb[1], static_cast<size_t>(B) * t->nb[1], base_off);
                 if (!raw) break;
-                auto & dst_vec = (k == K_ML21) ? ml21 : ml16;
-                auto & sl      = (k == K_ML21) ? sl_ml21 : sl_ml16;
+                auto & dst_vec = (k == K_ML15) ? ml15 : (k == K_ML16) ? ml16 : (k == K_ML21) ? ml21 : ml27;
+                auto & sl      = (k == K_ML15) ? sl_ml15 : (k == K_ML16) ? sl_ml16 : (k == K_ML21) ? sl_ml21 : sl_ml27;
                 for (int bi = 0; bi < cb; ++bi) {
                     const size_t row_off = static_cast<size_t>(sb + bi) * t->nb[1] - base_off;
                     float * dst = dst_vec.data() + static_cast<size_t>(bi) * N_EXPERT;
@@ -490,17 +666,18 @@ struct server_telemetry_hub {
                 sl = { true, B, sb, cb };
                 break;
             }
+            case K_MT15:
+            case K_MT16:
             case K_MT21:
-            case K_MT16: {
-                // [8, B] I32
+            case K_MT27: {
                 if (t->ne[0] != N_TOPK || t->ne[1] <= 0 || t->type != GGML_TYPE_I32) break;
                 const int B = static_cast<int>(t->ne[1]);
                 int sb = 0, cb = 0;
                 compute_cap_window(B, sb, cb);
                 const uint8_t * raw = fetch_slice(t, static_cast<size_t>(sb) * t->nb[1], static_cast<size_t>(B) * t->nb[1], base_off);
                 if (!raw) break;
-                auto & dst_vec = (k == K_MT21) ? mt21 : mt16;
-                auto & sl      = (k == K_MT21) ? sl_mt21 : sl_mt16;
+                auto & dst_vec = (k == K_MT15) ? mt15 : (k == K_MT16) ? mt16 : (k == K_MT21) ? mt21 : mt27;
+                auto & sl      = (k == K_MT15) ? sl_mt15 : (k == K_MT16) ? sl_mt16 : (k == K_MT21) ? sl_mt21 : sl_mt27;
                 for (int bi = 0; bi < cb; ++bi) {
                     const size_t row_off = static_cast<size_t>(sb + bi) * t->nb[1] - base_off;
                     int32_t * dst = dst_vec.data() + static_cast<size_t>(bi) * N_TOPK;
@@ -511,19 +688,16 @@ struct server_telemetry_hub {
                 sl = { true, B, sb, cb };
                 break;
             }
+            case K_MW15:
+            case K_MW16:
             case K_MW21:
-            case K_MW16: {
-                // [8, B] or [1, 8, B]
+            case K_MW27: {
                 int B = 0;
                 size_t stride_b = 0, stride_k = 0;
                 if (t->ne[0] == N_TOPK && t->ne[1] > 0) {
-                    B = static_cast<int>(t->ne[1]);
-                    stride_b = t->nb[1];
-                    stride_k = t->nb[0];
+                    B = static_cast<int>(t->ne[1]); stride_b = t->nb[1]; stride_k = t->nb[0];
                 } else if (t->ne[0] == 1 && t->ne[1] == N_TOPK && t->ne[2] > 0) {
-                    B = static_cast<int>(t->ne[2]);
-                    stride_b = t->nb[2];
-                    stride_k = t->nb[1];
+                    B = static_cast<int>(t->ne[2]); stride_b = t->nb[2]; stride_k = t->nb[1];
                 } else {
                     break;
                 }
@@ -531,8 +705,8 @@ struct server_telemetry_hub {
                 compute_cap_window(B, sb, cb);
                 const uint8_t * raw = fetch_slice(t, static_cast<size_t>(sb) * stride_b, static_cast<size_t>(B) * stride_b, base_off);
                 if (!raw) break;
-                auto & dst_vec = (k == K_MW21) ? mw21 : mw16;
-                auto & sl      = (k == K_MW21) ? sl_mw21 : sl_mw16;
+                auto & dst_vec = (k == K_MW15) ? mw15 : (k == K_MW16) ? mw16 : (k == K_MW21) ? mw21 : mw27;
+                auto & sl      = (k == K_MW15) ? sl_mw15 : (k == K_MW16) ? sl_mw16 : (k == K_MW21) ? sl_mw21 : sl_mw27;
                 for (int bi = 0; bi < cb; ++bi) {
                     const size_t row_off = static_cast<size_t>(sb + bi) * stride_b - base_off;
                     float * dst = dst_vec.data() + static_cast<size_t>(bi) * N_TOPK;
@@ -545,7 +719,6 @@ struct server_telemetry_hub {
             }
             case K_BETA28:
             case K_ALPHA14: {
-                // [32, B], [32, 1, B], [1, 32, B], or [1, 32, 1, B]
                 int B = 0;
                 size_t stride_b = 0, stride_h = 0;
                 if (t->ne[0] == N_GDN_H && t->ne[1] > 0 && t->ne[2] == 1) {
@@ -594,9 +767,9 @@ struct server_telemetry_hub {
         std::vector<std::pair<std::string, float>> top5;
     };
 
-    LayerProj project_layer(const float * h, bool is_late) const {
+    LayerProj project_layer_basis(const float * h, const server_telemetry_basis::LayerBasis & lb, size_t k_top_req = 5) const {
         LayerProj out;
-        if (!basis.loaded || !h) return out;
+        if (!basis.loaded || !lb.ready || !h) return out;
         const size_t D = basis.n_embd;
         const size_t E = basis.n_emotions;
 
@@ -604,19 +777,12 @@ struct server_telemetry_hub {
         for (size_t i = 0; i < D; ++i) rn2 += static_cast<double>(h[i]) * static_cast<double>(h[i]);
         out.resid_norm = static_cast<float>(std::sqrt(rn2));
 
-        const auto & mean   = is_late ? basis.mean_late       : basis.mean_early;
-        const auto & u_neut = is_late ? basis.u_neut_late     : basis.u_neut_early;
-        const uint32_t k_n  = is_late ? basis.k_neut_late     : basis.k_neut_early;
-        const auto & va_v   = is_late ? basis.va_v_late       : basis.va_v_early;
-        const auto & va_a   = is_late ? basis.va_a_late       : basis.va_a_early;
-        const auto & l179   = is_late ? basis.l179_dirs_late  : basis.l179_dirs_early;
-
         std::vector<float> x(D);
-        for (size_t i = 0; i < D; ++i) x[i] = h[i] - mean[i];
+        for (size_t i = 0; i < D; ++i) x[i] = h[i] - lb.mean[i];
 
         // §1.1 Neutral-PCA denoising: x <- x - U_neut^T (U_neut x)
-        for (uint32_t k = 0; k < k_n; ++k) {
-            const float * uk = u_neut.data() + static_cast<size_t>(k) * D;
+        for (uint32_t k = 0; k < lb.k_neut; ++k) {
+            const float * uk = lb.u_neut.data() + static_cast<size_t>(k) * D;
             const float c = dot_f32(x.data(), uk, D);
             for (size_t i = 0; i < D; ++i) x[i] -= c * uk[i];
         }
@@ -626,15 +792,14 @@ struct server_telemetry_hub {
         const float inv_n = 1.0f / static_cast<float>(std::max(std::sqrt(xn2), 1e-8));
         for (size_t i = 0; i < D; ++i) x[i] *= inv_n;
 
-        out.v = safe_f(dot_f32(x.data(), va_v.data(), D));
-        out.a = safe_f(dot_f32(x.data(), va_a.data(), D));
+        out.v = safe_f(dot_f32(x.data(), lb.va_v.data(), D));
+        out.a = safe_f(dot_f32(x.data(), lb.va_a.data(), D));
 
-        // Top-5 emotion cosine matches out of 179
         std::vector<std::pair<float, uint32_t>> scores(E);
         for (uint32_t e = 0; e < E; ++e) {
-            scores[e] = { dot_f32(x.data(), l179.data() + static_cast<size_t>(e) * D, D), e };
+            scores[e] = { dot_f32(x.data(), lb.l179_dirs.data() + static_cast<size_t>(e) * D, D), e };
         }
-        const size_t k_top = std::min<size_t>(5, E);
+        const size_t k_top = std::min<size_t>(k_top_req, E);
         std::partial_sort(scores.begin(), scores.begin() + k_top, scores.end(),
             [](const auto & a, const auto & b) { return a.first > b.first; });
         out.top5.reserve(k_top);
@@ -642,6 +807,21 @@ struct server_telemetry_hub {
             out.top5.emplace_back(basis.emotion_names[scores[i].second], safe_f(scores[i].first));
         }
         return out;
+    }
+
+    float eval_sparse_rpe(const float * h_l18_ptr) const {
+        if (!basis.loaded || !basis.rpe_loaded || !h_l18_ptr) return 0.0f;
+        double acc = 0.0;
+        const size_t n = basis.rpe_indices.size();
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t dim = basis.rpe_indices[i];
+            if (dim < basis.n_embd) {
+                const double z = (static_cast<double>(h_l18_ptr[dim]) - static_cast<double>(basis.rpe_mu[i]))
+                                 / static_cast<double>(basis.rpe_sd[i]);
+                acc += z * static_cast<double>(basis.rpe_weights[i]);
+            }
+        }
+        return safe_f(static_cast<float>(acc));
     }
 
     struct ExpertInfo {
@@ -678,7 +858,6 @@ struct server_telemetry_hub {
                 }
             }
         } else {
-            // Reconstruct exact top-8 + softmax weights directly from ffn_moe_logits if topk op was fused
             std::array<std::pair<float, int>, N_EXPERT> arr;
             for (int e = 0; e < N_EXPERT; ++e) arr[e] = { logits[e], e };
             std::partial_sort(arr.begin(), arr.begin() + N_TOPK, arr.end(),
@@ -736,7 +915,7 @@ struct server_telemetry_hub {
             const tel_json & steering_compact) {
         if (!captured_any && !should_tap()) return;
 
-        // 1. Exact next-token Shannon entropy (bits) + sampled token logprob from logits
+        // 1. Exact next-token Shannon entropy (bits) + sampled token logprob
         float entropy_bits = 0.0f;
         float tok_logprob  = 0.0f;
         float tok_prob     = 1.0f;
@@ -765,20 +944,43 @@ struct server_telemetry_hub {
             }
         }
 
-        // 2. Project L10 & L27 residual streams onto VA axes + 179-emotion basis
+        // 2. Project L10 (early), L20 (deep internal), L27 (hub), L39 (surface)
         const int bi_l10 = resolve_bi(sl_l10, tok_idx);
+        const int bi_l18 = resolve_bi(sl_l18, tok_idx);
+        const int bi_l20 = resolve_bi(sl_l20, tok_idx);
+        const int bi_l21 = resolve_bi(sl_l21, tok_idx);
         const int bi_l27 = resolve_bi(sl_l27, tok_idx);
-        const LayerProj p10 = (bi_l10 >= 0) ? project_layer(h_l10.data() + static_cast<size_t>(bi_l10) * N_EMBD, false) : LayerProj{};
-        const LayerProj p27 = (bi_l27 >= 0) ? project_layer(h_l27.data() + static_cast<size_t>(bi_l27) * N_EMBD, true)  : LayerProj{};
+        const int bi_l39 = resolve_bi(sl_l39, tok_idx);
 
-        // 3. Champion MoE experts, shared SwiGLU neurons, and GDN gates
-        const ExpertInfo e190 = eval_expert(190, 0, sl_ml21, ml21, sl_mt21, mt21, sl_mw21, mw21, tok_idx);
-        const ExpertInfo e069 = eval_expert( 69, 1, sl_ml16, ml16, sl_mt16, mt16, sl_mw16, mw16, tok_idx);
-        const ExpertInfo e041 = eval_expert( 41, 2, sl_ml21, ml21, sl_mt21, mt21, sl_mw21, mw21, tok_idx);
+        const LayerProj p10 = (bi_l10 >= 0) ? project_layer_basis(h_l10.data() + static_cast<size_t>(bi_l10) * N_EMBD, basis.b_l10, 5) : LayerProj{};
+        const LayerProj p20 = (bi_l20 >= 0) ? project_layer_basis(h_l20.data() + static_cast<size_t>(bi_l20) * N_EMBD, basis.b_l20, 3) : LayerProj{};
+        const LayerProj p27 = (bi_l27 >= 0) ? project_layer_basis(h_l27.data() + static_cast<size_t>(bi_l27) * N_EMBD, basis.b_l27, 5) : LayerProj{};
+        const LayerProj p39 = (bi_l39 >= 0) ? project_layer_basis(h_l39.data() + static_cast<size_t>(bi_l39) * N_EMBD, basis.b_l39, 3) : LayerProj{};
 
+        // 3. Global Workspace 4-stream HC C0..C3 metrics at L21 & L39
+        const HcMetrics w21 = (bi_l21 >= 0) ? hc_l21[bi_l21] : HcMetrics{};
+        const HcMetrics w39 = (bi_l39 >= 0) ? hc_l39[bi_l39] : HcMetrics{};
+        const float l21_ignition = safe_f(w21.coherence / 0.232f);
+        const float sum39 = w39.norms[0] + w39.norms[1] + w39.norms[2] + w39.norms[3];
+        const float c1_share_l39 = (sum39 > 1e-6f) ? safe_f(w39.norms[1] / sum39) : 0.25f;
+
+        // 4. Sparse Dopamine / Value RPE at L18 (29 sparse coords)
+        const float rpe_value = (bi_l18 >= 0) ? eval_sparse_rpe(h_l18.data() + static_cast<size_t>(bi_l18) * N_EMBD) : 0.0f;
+
+        // 5. All 15 Verified Champions (MoE routers, shared SwiGLU, dampeners, silent internal, GDN gates)
+        const ExpertInfo e190 = eval_expert(190,  0, sl_ml21, ml21, sl_mt21, mt21, sl_mw21, mw21, tok_idx);
+        const ExpertInfo e069 = eval_expert( 69,  1, sl_ml16, ml16, sl_mt16, mt16, sl_mw16, mw16, tok_idx);
+        const ExpertInfo e041 = eval_expert( 41,  2, sl_ml21, ml21, sl_mt21, mt21, sl_mw21, mw21, tok_idx);
+        const ExpertInfo e048 = eval_expert( 48,  9, sl_ml27, ml27, sl_mt27, mt27, sl_mw27, mw27, tok_idx);
+        const ExpertInfo e101 = eval_expert(101, 10, sl_ml27, ml27, sl_mt27, mt27, sl_mw27, mw27, tok_idx);
+        const ExpertInfo e212 = eval_expert(212, 11, sl_ml15, ml15, sl_mt15, mt15, sl_mw15, mw15, tok_idx);
+
+        const int bi_sw10 = resolve_bi(sl_sw10, tok_idx);
+        const int bi_sw13 = resolve_bi(sl_sw13, tok_idx);
         const int bi_sw14 = resolve_bi(sl_sw14, tok_idx);
         const int bi_sw15 = resolve_bi(sl_sw15, tok_idx);
         const int bi_sw30 = resolve_bi(sl_sw30, tok_idx);
+        const int bi_sw32 = resolve_bi(sl_sw32, tok_idx);
         const int bi_b28  = resolve_bi(sl_beta28, tok_idx);
         const int bi_a14  = resolve_bi(sl_alpha14, tok_idx);
 
@@ -788,12 +990,15 @@ struct server_telemetry_hub {
         const float n128_v = (bi_sw30 >= 0) ? safe_f(sw30_n128[bi_sw30]) : 0.0f;
         const float h26_v  = (bi_b28  >= 0) ? safe_f(beta28_h26[bi_b28]) : 0.0f;
         const float h09_v  = (bi_a14  >= 0) ? safe_f(alpha14_h09[bi_a14]) : 0.0f;
+        const float n321_v = (bi_sw13 >= 0) ? safe_f(sw13_n321[bi_sw13]) : 0.0f;
+        const float n423_v = (bi_sw32 >= 0) ? safe_f(sw32_n423[bi_sw32]) : 0.0f;
+        const float n277_v = (bi_sw10 >= 0) ? safe_f(sw10_n277[bi_sw10]) : 0.0f;
 
         auto z_of = [&](float val, int cidx) -> float {
             return safe_f((val - basis.champ_mean[cidx]) / basis.champ_std[cidx]);
         };
 
-        // 4. Emotional turbulence (velocity, acceleration, jerk, rolling VA variance, E190 flip rate)
+        // 6. Turbulence, Dopamine RPE delta & <think> state tracking
         const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         auto & hist = slot_hist[slot_id];
@@ -811,6 +1016,16 @@ struct server_telemetry_hub {
             tok_per_s = hist.ema_tok_per_s;
         }
         hist.last_n_gen = n_gen;
+
+        if (tok_text.find("<think>") != std::string::npos) {
+            hist.in_think = true;
+        } else if (tok_text.find("</think>") != std::string::npos) {
+            hist.in_think = false;
+        }
+
+        const float rpe_delta = hist.has_prev_rpe ? safe_f(rpe_value - hist.prev_rpe_val) : 0.0f;
+        hist.prev_rpe_val = rpe_value;
+        hist.has_prev_rpe = true;
 
         float vel_va   = 0.0f;
         float accel_va = 0.0f;
@@ -852,8 +1067,14 @@ struct server_telemetry_hub {
             e190_flip_rate = static_cast<float>(flips) / static_cast<float>(hist.e190_win.size() - 1);
         }
 
-        // Composite turbulence index in [0, ~2+] combining normalized VA velocity, entropy, and router flips
         const float turb_index = std::min(5.0f, vel_va * 4.0f + entropy_bits * 0.12f + e190_flip_rate * 0.5f);
+
+        // Unspoken Inner-Thought divergence (Internal L10/L20 vs Surface L39)
+        const float v_int = 0.5f * (p10.v + p20.v);
+        const float a_int = 0.5f * (p10.a + p20.a);
+        const float suppression_gap = safe_f(std::hypot(v_int - p39.v, a_int - p39.a));
+        const float arousal_damping = safe_f(a_int - p39.a);
+        const float valence_shift   = safe_f(p39.v - v_int);
 
         auto top_json = [](const std::vector<std::pair<std::string, float>> & t5) {
             tel_json arr = tel_json::array();
@@ -861,6 +1082,12 @@ struct server_telemetry_hub {
                 arr.push_back({ { "emotion", name }, { "score", round4(sc) } });
             }
             return arr;
+        };
+        auto exp_json = [](const ExpertInfo & e) {
+            return tel_json {
+                { "logit", round4(e.logit) }, { "z", round4(e.z) },
+                { "in_top8", e.in_top8 },     { "weight", round4(e.weight) },
+            };
         };
 
         const int64_t ts_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -879,11 +1106,19 @@ struct server_telemetry_hub {
                 { "v_10",          round4(p10.v) },
                 { "a_10",          round4(p10.a) },
                 { "resid_norm_10", round4(p10.resid_norm) },
+                { "v_20",          round4(p20.v) },
+                { "a_20",          round4(p20.a) },
+                { "resid_norm_20", round4(p20.resid_norm) },
                 { "v_27",          round4(p27.v) },
                 { "a_27",          round4(p27.a) },
                 { "resid_norm_27", round4(p27.resid_norm) },
+                { "v_39",          round4(p39.v) },
+                { "a_39",          round4(p39.a) },
+                { "resid_norm_39", round4(p39.resid_norm) },
                 { "top5_l27",      top_json(p27.top5) },
                 { "top5_l10",      top_json(p10.top5) },
+                { "top3_l20",      top_json(p20.top5) },
+                { "top3_l39",      top_json(p39.top5) },
             } },
             { "turbulence", {
                 { "index",          round4(turb_index) },
@@ -894,16 +1129,46 @@ struct server_telemetry_hub {
                 { "entropy_bits",   round4(entropy_bits) },
                 { "e190_flip_rate", round4(e190_flip_rate) },
             } },
+            { "inner_thought", {
+                { "v_internal",      round4(v_int) },
+                { "a_internal",      round4(a_int) },
+                { "v_surface",       round4(p39.v) },
+                { "a_surface",       round4(p39.a) },
+                { "suppression_gap", round4(suppression_gap) },
+                { "arousal_damping", round4(arousal_damping) },
+                { "valence_shift",   round4(valence_shift) },
+                { "in_think",        hist.in_think },
+            } },
+            { "workspace", {
+                { "l21_norms",     { round4(w21.norms[0]), round4(w21.norms[1]), round4(w21.norms[2]), round4(w21.norms[3]) } },
+                { "l21_coherence", round4(w21.coherence) },
+                { "l21_ignition",  round4(l21_ignition) },
+                { "l39_norms",     { round4(w39.norms[0]), round4(w39.norms[1]), round4(w39.norms[2]), round4(w39.norms[3]) } },
+                { "l39_coherence", round4(w39.coherence) },
+                { "c1_share_l39",  round4(c1_share_l39) },
+            } },
+            { "rpe", {
+                { "layer", basis.rpe_layer },
+                { "nnz",   basis.rpe_indices.size() },
+                { "value", round4(rpe_value) },
+                { "delta", round4(rpe_delta) },
+            } },
             { "champions", {
-                { "L21_E190", { { "logit", round4(e190.logit) }, { "z", round4(e190.z) }, { "in_top8", e190.in_top8 }, { "weight", round4(e190.weight) } } },
-                { "L16_E069", { { "logit", round4(e069.logit) }, { "z", round4(e069.z) }, { "in_top8", e069.in_top8 }, { "weight", round4(e069.weight) } } },
-                { "L21_E041", { { "logit", round4(e041.logit) }, { "z", round4(e041.z) }, { "in_top8", e041.in_top8 }, { "weight", round4(e041.weight) } } },
-                { "L14_N403", { { "val",   round4(n403_v) },     { "z", round4(z_of(n403_v, 3)) } } },
-                { "L14_N490", { { "val",   round4(n490_v) },     { "z", round4(z_of(n490_v, 4)) } } },
-                { "L15_N071", { { "val",   round4(n071_v) },     { "z", round4(z_of(n071_v, 5)) } } },
-                { "L30_N128", { { "val",   round4(n128_v) },     { "z", round4(z_of(n128_v, 6)) } } },
-                { "L28_H26",  { { "val",   round4(h26_v)  },     { "z", round4(z_of(h26_v,  7)) } } },
-                { "L14_H09",  { { "val",   round4(h09_v)  },     { "z", round4(z_of(h09_v,  8)) } } },
+                { "L21_E190", exp_json(e190) },
+                { "L16_E069", exp_json(e069) },
+                { "L21_E041", exp_json(e041) },
+                { "L27_E048", exp_json(e048) },
+                { "L27_E101", exp_json(e101) },
+                { "L15_E212", exp_json(e212) },
+                { "L14_N403", { { "val", round4(n403_v) }, { "z", round4(z_of(n403_v,  3)) } } },
+                { "L14_N490", { { "val", round4(n490_v) }, { "z", round4(z_of(n490_v,  4)) } } },
+                { "L15_N071", { { "val", round4(n071_v) }, { "z", round4(z_of(n071_v,  5)) } } },
+                { "L30_N128", { { "val", round4(n128_v) }, { "z", round4(z_of(n128_v,  6)) } } },
+                { "L28_H26",  { { "val", round4(h26_v)  }, { "z", round4(z_of(h26_v,   7)) } } },
+                { "L14_H09",  { { "val", round4(h09_v)  }, { "z", round4(z_of(h09_v,   8)) } } },
+                { "L13_N321", { { "val", round4(n321_v) }, { "z", round4(z_of(n321_v, 12)) } } },
+                { "L32_N423", { { "val", round4(n423_v) }, { "z", round4(z_of(n423_v, 13)) } } },
+                { "L10_N277", { { "val", round4(n277_v) }, { "z", round4(z_of(n277_v, 14)) } } },
             } },
             { "steering", steering_compact },
         };
@@ -927,8 +1192,12 @@ struct server_telemetry_hub {
             { "enabled",        should_tap() },
             { "always_enabled", env_always_enabled },
             { "basis_loaded",   basis.loaded },
+            { "basis_version",  basis.version },
             { "basis_path",     basis.path },
             { "n_emotions",     basis.loaded ? basis.n_emotions : 0 },
+            { "rpe_loaded",     basis.rpe_loaded },
+            { "rpe_layer",      basis.rpe_layer },
+            { "rpe_nnz",        basis.rpe_indices.size() },
             { "subscribers",    subscribers.load(std::memory_order_relaxed) },
             { "events_emitted", events_emitted.load(std::memory_order_relaxed) },
             { "last_seq",       next_seq > 1 ? (next_seq - 1) : 0 },
@@ -943,7 +1212,6 @@ struct server_telemetry_hub {
         return next_seq > 1 ? (next_seq - 1) : 0;
     }
 
-    // Pop all events with seq > cursor (waits up to timeout_ms if empty)
     std::vector<Event> wait_events_since(uint64_t & cursor, int timeout_ms, const std::function<bool()> & should_stop) {
         std::vector<Event> out;
         std::unique_lock<std::mutex> lk(mtx);

@@ -370,7 +370,7 @@ void dequantize_q8_0(device const block_q8_0 *xb, short il, thread type4x4 & reg
 }
 
 template <>
-void dequantize_q8_0<half4x4>(device const block_q8_0 * xb, short il, thread half4x4 & reg) {
+inline void dequantize_q8_0<half4x4>(device const block_q8_0 * xb, short il, thread half4x4 & reg) {
     device const packed_ushort4 * q8 = (device const packed_ushort4 *)(xb->qs + 16*il);
     const ushort4 v0 = q8[0];
     const ushort4 v1 = q8[1];
@@ -536,7 +536,7 @@ void dequantize_q4_K(device const block_q4_K * xb, short il, thread type4x4 & re
 }
 
 template <>
-void dequantize_q4_K<half4x4>(device const block_q4_K * xb, short il, thread half4x4 & reg) {
+inline void dequantize_q4_K<half4x4>(device const block_q4_K * xb, short il, thread half4x4 & reg) {
     const uint4 hdr = uint4(*(device const packed_uint4 *) xb);
     const half2 dm  = as_type<half2>(hdr.x);
 

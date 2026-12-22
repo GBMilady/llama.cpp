@@ -3892,8 +3892,10 @@ static bool ggml_metal_op_mul_mat_bitplane_q8_0(ggml_metal_op_t ctx, int idx) {
         const char * env = getenv("GGML_METAL_BITPLANE_DRAFTER_FAST");
         return env == nullptr || env[0] == '\0' || strcmp(env, "0") != 0;
     }();
-    if (drafter_fast_en && feeds_topk && T >= 2 && T <= 8) {
-        auto p_fast = ggml_metal_library_get_pipeline_bp_stage1_mma_hi4_fast(lib);
+    if (drafter_fast_en && feeds_topk && T >= 2 && T <= 16) {
+        auto p_fast = (T <= 8)
+            ? ggml_metal_library_get_pipeline_bp_stage1_mma_hi4_fast(lib)
+            : ggml_metal_library_get_pipeline_bp_stage1_mma_hi4_fast_rt2(lib);
         ggml_metal_encoder_set_pipeline(enc, p_fast);
         ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
         ggml_metal_encoder_set_buffer  (enc, bp.hi4,   1);

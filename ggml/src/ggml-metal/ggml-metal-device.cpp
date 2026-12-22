@@ -830,6 +830,10 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage1_mma_hi
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_stage1_mma_hi4_fast");
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_stage1_mma_hi4_fast_rt2(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_stage1_mma_hi4_fast_rt2");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_bp_seed_exact(ggml_metal_library_t lib) {
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_bp_seed_exact");
 }

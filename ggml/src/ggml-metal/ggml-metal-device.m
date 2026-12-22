@@ -713,7 +713,13 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
             return ggml_metal_library_flatten_source(path_per_kind[kind], err);
         }, "source");
 
+    uint64_t h_src = 14695981039346656037ULL;
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
+        NSDictionary * attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path_per_kind[kind] error:nil];
+        uint64_t fsz = (uint64_t) [attrs fileSize];
+        uint64_t mtime = (uint64_t) [[attrs fileModificationDate] timeIntervalSince1970];
+        h_src = ggml_metal_fnv1a64(h_src, &fsz, sizeof(fsz));
+        h_src = ggml_metal_fnv1a64(h_src, &mtime, sizeof(mtime));
         [path_per_kind[kind] release];
     }
     free(path_per_kind);
@@ -723,13 +729,7 @@ ggml_metal_library_t ggml_metal_library_init(ggml_metal_device_t dev) {
         return NULL;
     }
 
-    {
-        uint64_t h = 14695981039346656037ULL;
-        for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
-            h = ggml_metal_fnv1a64(h, lib_start[kind], (size_t) (lib_end[kind] - lib_start[kind]));
-        }
-        ggml_metal_library_init_binarchive(res, device, h);
-    }
+    ggml_metal_library_init_binarchive(res, device, h_src);
 
     return res;
 #endif

@@ -1313,8 +1313,8 @@ static bool ggml_metal_fusion_check_mul_mat_id_gate_up_swiglu(
     if (w0->ne[3] != 1 || x->ne[3] != 1) {
         return false;
     }
-    // Decode / speculative verify regime (ne21 <= 11; >=12 uses grouped/MMA) with K >= 1024 (% 256 == 0)
-    if (w0->ne[0] < 1024 || (w0->ne[0] % 256) != 0 || ids->ne[1] > 11) {
+    // Decode / speculative verify regime (ne21 <= 16; >=17 uses grouped/MMA) with K >= 1024 (% 256 == 0)
+    if (w0->ne[0] < 1024 || (w0->ne[0] % 256) != 0 || ids->ne[1] > 16) {
         return false;
     }
     if (!ggml_is_contiguous(glu)) {

@@ -313,15 +313,36 @@ void server_prompt_cache::update() {
 
 static std::vector<const server_slot_info *> get_free_slot_infos(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) {
     std::vector<const server_slot_info *> free_slots;
+    int64_t t_max = 0;
     for (const auto & slot : slots) {
         if (!slot.is_processing && slot.id != exclude_id_slot) {
             free_slots.push_back(&slot);
+            if (slot.t_last_used > t_max) {
+                t_max = slot.t_last_used;
+            }
         }
     }
 
-    std::stable_sort(free_slots.begin(), free_slots.end(), [](const server_slot_info * a, const server_slot_info * b) {
+    // Patch 0082: Size-aware recency-decayed eviction so tiny side requests never clobber a
+    // huge warm session (e.g. 5-token ping evicting a 47K-token slot). Empty slots always go
+    // first; among non-empty slots, evict the lowest retention cost n_tokens / (1 + age_s / 600).
+    // Monotonic scalar key guarantees transitive strict weak ordering & reduces to pure LRU for equal sizes.
+    auto retention_cost = [t_max](const server_slot_info * s) -> double {
+        const double n_tok = (double) s->prompt->n_tokens();
+        const double age_s = (t_max > s->t_last_used && s->t_last_used >= 0)
+            ? (double) (t_max - s->t_last_used) * 1e-6
+            : 0.0;
+        return n_tok / (1.0 + age_s / 600.0);
+    };
+
+    std::stable_sort(free_slots.begin(), free_slots.end(), [&](const server_slot_info * a, const server_slot_info * b) {
         if ((a->prompt->n_tokens() == 0) != (b->prompt->n_tokens() == 0)) {
             return a->prompt->n_tokens() == 0;
+        }
+        const double ca = retention_cost(a);
+        const double cb = retention_cost(b);
+        if (ca != cb) {
+            return ca < cb;
         }
         return a->t_last_used < b->t_last_used;
     });

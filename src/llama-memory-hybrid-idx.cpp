@@ -529,9 +529,11 @@ struct llama_memory_hybrid_idx_context::kpool_state {
 namespace {
 
 // The last padded pool is always unused.
-// Scale padding quantum by n_seqs_ub (64 for 1 seq, 128 for 2 seqs) so n_pool stays 100% in phase with n_kv (256 tokens)!
+// Patch 0082: Keep kpool_pad in phase with llama_kv_cache::get_n_kv() (256-tok / 64-pool below 16K,
+// 2048-tok / 512-pool above 16K, scaled by n_seqs_ub).
 uint32_t kpool_pad(uint32_t n_pool, uint32_t n_seqs = 1u) {
-    const uint32_t step = 64u * std::max<uint32_t>(1u, n_seqs);
+    const uint32_t base = (n_pool > 4096u) ? 512u : 64u;
+    const uint32_t step = base * std::max<uint32_t>(1u, n_seqs);
     return std::max<uint32_t>(step, GGML_PAD(n_pool + 1, step));
 }
 

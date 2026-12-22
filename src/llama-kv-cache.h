@@ -173,7 +173,7 @@ public:
 
     // Compact pooled-only QSA indexer storage (Patch 0023)
     static constexpr uint32_t COMPACT_RAW_RING = 4096;
-    static constexpr uint32_t COMPACT_POOL_PAD = 128;
+    static constexpr uint32_t COMPACT_POOL_PAD = 512;
     bool     is_compact_idx()        const { return compact_idx; }
     uint32_t get_compact_pool_size() const { return compact_pool_size; }
 

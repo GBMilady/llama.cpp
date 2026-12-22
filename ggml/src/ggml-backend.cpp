@@ -1250,6 +1250,7 @@ struct ggml_backend_sched {
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
     bool callback_eval_deferred;
+    bool callback_eval_deferred_active;
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
@@ -2440,7 +2441,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        if (!sched->callback_eval || sched->callback_eval_deferred) {
+        if (!sched->callback_eval || sched->callback_eval_deferred_active) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
@@ -2487,7 +2488,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         prev_backend_id = split_backend_id;
     }
 
-    if (sched->callback_eval && sched->callback_eval_deferred) {
+    if (sched->callback_eval && sched->callback_eval_deferred_active) {
         // Patch 0080: Single post-graph synchronization + batch readout of all tapped tensors
         // (eliminates per-tap mid-graph Metal command-buffer splits & waitUntilCompleted stalls).
         for (int i = 0; i < sched->n_backends; i++) {
@@ -2669,18 +2670,34 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    sched->callback_eval_deferred_active = false;
     if (sched->callback_eval && sched->callback_eval_deferred) {
-        // Patch 0080: Pin every tapped tensor (and its view_src root) as OUTPUT before gallocr
-        // allocates scratchpad buffers so intermediate tensors survive through the full single-pass
-        // GPU compute and Metal fusion never elides writing them.
+        // Patch 0080 + 0082: Only pin tapped tensors as OUTPUT when total pinned bytes <= 32 MiB
+        // (covers all decode / DFlash2 batches T <= 32 at ~0.4-12 MiB while preventing large T=512
+        // prefill graphs from permanently inflating compute buffers by 150-200 MiB).
+        constexpr size_t kMaxDeferredBytes = 32u * 1024u * 1024u;
+        size_t total_tapped_bytes = 0;
         for (int i = 0; i < graph->n_nodes; i++) {
             struct ggml_tensor * t = graph->nodes[i];
             if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
-                ggml_set_output(t);
-                struct ggml_tensor * root = t->view_src;
-                while (root != NULL) {
-                    ggml_set_output(root);
+                struct ggml_tensor * root = t;
+                while (root->view_src != NULL) {
                     root = root->view_src;
+                }
+                total_tapped_bytes += ggml_nbytes(root);
+            }
+        }
+        if (total_tapped_bytes <= kMaxDeferredBytes) {
+            sched->callback_eval_deferred_active = true;
+            for (int i = 0; i < graph->n_nodes; i++) {
+                struct ggml_tensor * t = graph->nodes[i];
+                if (sched->callback_eval(t, true, sched->callback_eval_user_data)) {
+                    ggml_set_output(t);
+                    struct ggml_tensor * root = t->view_src;
+                    while (root != NULL) {
+                        ggml_set_output(root);
+                        root = root->view_src;
+                    }
                 }
             }
         }

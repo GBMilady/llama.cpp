@@ -775,25 +775,33 @@ struct llama_mmap::impl {
                     std::vector<std::thread> workers;
                     workers.reserve(n_workers);
                     const volatile uint8_t * base = static_cast<const volatile uint8_t *>(addr);
-                    for (size_t w = 0; w < n_workers; ++w) {
-                        workers.emplace_back([&]() {
-                            uint64_t local_acc = 0;
-                            for (;;) {
-                                const size_t ci = next_idx.fetch_add(1, std::memory_order_relaxed);
-                                if (ci >= chunks.size()) { break; }
-                                const size_t beg = chunks[ci].first;
-                                const size_t len = chunks[ci].second;
-                                struct radvisory ra;
-                                ra.ra_offset = (off_t) beg;
-                                ra.ra_count  = (int) len;
-                                (void) fcntl(fd, F_RDADVISE, &ra);
-                                const size_t end = beg + len;
-                                for (size_t off = beg; off < end; off += page_size) {
-                                    local_acc += base[off];
-                                }
+                    auto run_worker = [&]() {
+                        uint64_t local_acc = 0;
+                        for (;;) {
+                            const size_t ci = next_idx.fetch_add(1, std::memory_order_relaxed);
+                            if (ci >= chunks.size()) { break; }
+                            const size_t beg = chunks[ci].first;
+                            const size_t len = chunks[ci].second;
+                            struct radvisory ra;
+                            ra.ra_offset = (off_t) beg;
+                            ra.ra_count  = (int) len;
+                            (void) fcntl(fd, F_RDADVISE, &ra);
+                            const size_t end = beg + len;
+                            for (size_t off = beg; off < end; off += page_size) {
+                                local_acc += base[off];
                             }
-                            sink.fetch_xor(local_acc, std::memory_order_relaxed);
-                        });
+                        }
+                        sink.fetch_xor(local_acc, std::memory_order_relaxed);
+                    };
+                    for (size_t w = 0; w < n_workers; ++w) {
+                        try {
+                            workers.emplace_back(run_worker);
+                        } catch (const std::system_error &) {
+                            break;
+                        }
+                    }
+                    if (workers.empty()) {
+                        run_worker();
                     }
                     for (auto & th : workers) { th.join(); }
                     const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();

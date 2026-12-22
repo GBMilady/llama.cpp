@@ -3754,7 +3754,7 @@ private:
                 ckpt->update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                 common_speculative_get_state(spec.get(), slot.id, ckpt->data_spec);
                 while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-                    slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+                    evict_one_checkpoint(slot);
                 }
                 slot.prompt.checkpoints.push_back(std::move(ckpt));
             }
@@ -3775,6 +3775,34 @@ private:
             }
         }
         return false;
+    }
+
+    // Patch 0078 + 0082: Multi-scale checkpoint thinning shared by create_checkpoint() AND
+    // step_idle_think_compact() — protects the oldest anchor (front) and newest tail (back),
+    // evicting the interior checkpoint with the smallest combined neighbor gap.
+    void evict_one_checkpoint(server_slot & slot) {
+        if (slot.prompt.checkpoints.empty()) {
+            return;
+        }
+        auto victim = slot.prompt.checkpoints.begin();
+        if (slot.prompt.checkpoints.size() >= 3) {
+            int64_t best_gap = INT64_MAX;
+            auto it = std::next(slot.prompt.checkpoints.begin());
+            const auto last = std::prev(slot.prompt.checkpoints.end());
+            for (; it != last; ++it) {
+                const int64_t prev_tok = (*std::prev(it))->n_tokens;
+                const int64_t next_tok = (*std::next(it))->n_tokens;
+                const int64_t gap = next_tok - prev_tok;
+                if (gap < best_gap) {
+                    best_gap = gap;
+                    victim = it;
+                }
+            }
+        }
+        const auto & cur = **victim;
+        SLT_WRN(slot, "erasing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
+        slot.prompt.checkpoints.erase(victim);
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
@@ -3810,31 +3838,7 @@ private:
         }
 
         while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
-            // Patch 0078: Multi-scale checkpoint thinning — keep the oldest anchor (front)
-            // and newest tail (back), evicting the interior checkpoint with the smallest
-            // combined neighbor gap (next->n_tokens - prev->n_tokens) so mid-history edits
-            // never lose early anchors and force a full cold re-prefill.
-            auto victim = slot.prompt.checkpoints.begin();
-            if (slot.prompt.checkpoints.size() >= 3) {
-                int64_t best_gap = INT64_MAX;
-                auto it = std::next(slot.prompt.checkpoints.begin());
-                const auto last = std::prev(slot.prompt.checkpoints.end());
-                for (; it != last; ++it) {
-                    const int64_t prev_tok = (*std::prev(it))->n_tokens;
-                    const int64_t next_tok = (*std::next(it))->n_tokens;
-                    const int64_t gap = next_tok - prev_tok;
-                    if (gap < best_gap) {
-                        best_gap = gap;
-                        victim = it;
-                    }
-                }
-            }
-            const auto & cur = **victim;
-
-            SLT_WRN(slot, "erasing context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
-                    cur.pos_min, cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024);
-
-            slot.prompt.checkpoints.erase(victim);
+            evict_one_checkpoint(slot);
         }
 
         // replace an existing checkpoint at the same n_tokens instead of appending a duplicate

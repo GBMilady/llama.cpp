@@ -338,6 +338,7 @@ struct server_telemetry_hub {
         int64_t t_gen_start_us = 0;
         int64_t t_prev_tok_us  = 0;
         double  ema_tok_per_s  = 0.0;
+        std::deque<int64_t> tok_ts_us;
         std::deque<float> v_win;
         std::deque<float> a_win;
         std::deque<int>   e190_win;
@@ -1260,10 +1261,19 @@ struct server_telemetry_hub {
             hist = SlotHistory{};
             hist.t_gen_start_us = now_us;
             hist.t_prev_tok_us  = now_us;
+            hist.tok_ts_us.push_back(now_us);
         } else {
-            const int64_t dt_us = std::max<int64_t>(1, now_us - hist.t_prev_tok_us);
-            const double inst_tps = 1e6 / static_cast<double>(dt_us);
-            hist.ema_tok_per_s = (hist.ema_tok_per_s <= 0.0) ? inst_tps : (0.75 * hist.ema_tok_per_s + 0.25 * inst_tps);
+            // Patch 0080b: 2-second sliding timestamp window (exact harmonic rate, immune to
+            // DFlash2 multi-token speculative burst spikes that inflated EMA(1/dt) 2-4x).
+            hist.tok_ts_us.push_back(now_us);
+            constexpr int64_t kWinUs = 2000000; // 2.0 s
+            while (hist.tok_ts_us.size() > 2 && (now_us - hist.tok_ts_us.front()) > kWinUs) {
+                hist.tok_ts_us.pop_front();
+            }
+            const int64_t span_us = now_us - hist.tok_ts_us.front();
+            if (hist.tok_ts_us.size() >= 2 && span_us >= 10000) {
+                hist.ema_tok_per_s = static_cast<double>(hist.tok_ts_us.size() - 1) * 1e6 / static_cast<double>(span_us);
+            }
             hist.t_prev_tok_us = now_us;
         }
         if (tok_per_s <= 0.0) {

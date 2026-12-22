@@ -5871,6 +5871,49 @@ int ggml_metal_op_flash_attn_ext(ggml_metal_op_t ctx, int idx) {
             /*.n_kv_max_padded =*/ n_kv_max_padded,
         };
 
+        // Patch 0086: Grouped-Row 8:1 GQA MMA kernel for Q4_0 KV prefill (DK=DV=256, ne01=1, nwg=1).
+        // Packs all 8 GQA query heads sharing 1 KV head into a single 8x256 Q tile -> 8x fewer Q4_0 K/V
+        // loads/dequants + 8x8 simdgroup_matrix MMA + O kept 100% in registers (9,312 B TG SRAM).
+        static const bool fa_gqa8_en = []() {
+            const char * e = getenv("GGML_METAL_FA_GQA8");
+            return e == nullptr || e[0] == '\0' || strcmp(e, "0") != 0;
+        }();
+        const bool use_gqa8 = fa_gqa8_en &&
+            nwg == 1 &&
+            !use_sparse &&
+            !has_kvpad &&
+            !has_bias &&
+            !has_scap &&
+            kv_type == GGML_TYPE_Q4_0 &&
+            ne00 == 256 && ne10 == 256 && ne20 == 256 &&
+            ne01 == 1 &&
+            ne12 > 0 && ne02 == ne12 * 8 &&
+            (!has_mask || ne32 == 1) &&
+            (ne11_attn % 32 == 0);
+
+        if (use_gqa8) {
+            auto pipeline_gqa8 = ggml_metal_library_get_pipeline_flash_attn_ext_gqa8(lib, op, has_mask, has_sinks, has_rows);
+
+            GGML_ASSERT(pipeline_gqa8.nsg * 32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline_gqa8));
+            GGML_ASSERT(pipeline_gqa8.smem <= props_dev->max_theadgroup_memory_size);
+
+            ggml_metal_encoder_set_pipeline(enc, pipeline_gqa8);
+            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
+            ggml_metal_encoder_set_buffer  (enc, bid_k,    2);
+            ggml_metal_encoder_set_buffer  (enc, bid_v,    3);
+            ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
+            ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+            ggml_metal_encoder_set_buffer  (enc, bid_pad,  6);
+            ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
+            ggml_metal_encoder_set_buffer  (enc, has_rows ? ggml_metal_get_buffer_id(kv_rows) : bid_src0, 8);
+
+            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline_gqa8.smem, 0);
+            ggml_metal_encoder_dispatch_threadgroups(enc, 1, ne12, ne03, 32, pipeline_gqa8.nsg, 1);
+
+            return 1;
+        }
+
         auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_vec(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad, use_sparse, has_rows, nqptg, cfg.NE, nsg, nwg, kv_type, ns10, ns20);
 
         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));

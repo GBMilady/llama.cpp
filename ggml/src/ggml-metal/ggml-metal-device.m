@@ -191,6 +191,7 @@ struct ggml_metal_library {
     id<MTLBinaryArchive> binarchive;
     NSString * binarchive_path;
     NSString * binarchive_sig;
+    NSMutableSet<NSString *> * binarchive_bases;
     bool binarchive_dirty;
     dispatch_queue_t binarchive_q;
     dispatch_source_t binarchive_timer;
@@ -226,6 +227,11 @@ static void ggml_metal_library_flush_binarchive_locked(ggml_metal_library_t lib)
             if (rename([tmp_path UTF8String], [lib->binarchive_path UTF8String]) == 0) {
                 NSString * sig_path = [lib->binarchive_path stringByAppendingString:@".sig"];
                 [lib->binarchive_sig writeToFile:sig_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                if (lib->binarchive_bases) {
+                    NSString * bases_path = [lib->binarchive_path stringByAppendingString:@".bases"];
+                    NSString * bases_str = [[lib->binarchive_bases allObjects] componentsJoinedByString:@"\n"];
+                    [bases_str writeToFile:bases_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                }
                 lib->binarchive_dirty = false;
                 GGML_LOG_INFO("%s: persisted MTLBinaryArchive to %s\n", __func__, [lib->binarchive_path UTF8String]);
             } else {
@@ -251,13 +257,14 @@ static void ggml_metal_library_init_binarchive(ggml_metal_library_t lib, id<MTLD
 
         const struct ggml_metal_device_props * props = ggml_metal_device_get_props(lib->dev);
         NSString * path = [[NSString stringWithUTF8String:env_path] stringByExpandingTildeInPath];
-        NSString * sig  = [NSString stringWithFormat:@"%s|%s|bf16=%d|tensor=%d|h=%016llx",
+        NSString * sig  = [NSString stringWithFormat:@"%s|%s|bf16=%d|tensor=%d|h=%016llx|v2",
                 [[device name] UTF8String], osver,
                 props->has_bfloat ? 1 : 0, props->has_tensor ? 1 : 0,
                 (unsigned long long) src_hash];
 
         lib->binarchive_path = [path retain];
         lib->binarchive_sig  = [sig retain];
+        lib->binarchive_bases = [NSMutableSet new];
         lib->binarchive_dirty = false;
         lib->binarchive_q = dispatch_queue_create("ggml-metal-binarchive", DISPATCH_QUEUE_SERIAL);
         lib->binarchive_timer = nil;
@@ -273,6 +280,15 @@ static void ggml_metal_library_init_binarchive(ggml_metal_library_t lib, id<MTLD
             ad.url = [NSURL fileURLWithPath:path];
             lib->binarchive = [device newBinaryArchiveWithDescriptor:ad error:&err];
             if (lib->binarchive) {
+                NSString * bases_path = [path stringByAppendingString:@".bases"];
+                NSString * bases_str = [NSString stringWithContentsOfFile:bases_path encoding:NSUTF8StringEncoding error:nil];
+                if (bases_str.length > 0) {
+                    for (NSString * b in [bases_str componentsSeparatedByString:@"\n"]) {
+                        if (b.length > 0) {
+                            [lib->binarchive_bases addObject:b];
+                        }
+                    }
+                }
                 GGML_LOG_INFO("%s: loaded persistent MTLBinaryArchive from %s\n", __func__, [path UTF8String]);
             } else {
                 GGML_LOG_WARN("%s: stale/corrupt MTLBinaryArchive (%s), rebuilding\n",
@@ -835,6 +851,10 @@ void ggml_metal_library_free(ggml_metal_library_t lib) {
         [lib->binarchive_sig release];
         lib->binarchive_sig = nil;
     }
+    if (lib->binarchive_bases) {
+        [lib->binarchive_bases release];
+        lib->binarchive_bases = nil;
+    }
     [lib->lock unlock];
 
     for (int kind = 0; kind < GGML_METAL_LIB_COUNT; ++kind) {
@@ -956,15 +976,24 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
                                                         options:MTLPipelineOptionFailOnBinaryArchiveMiss
                                                      reflection:nil
                                                           error:&miss_err];
-            if (!obj) {
+            if (obj) {
+                if (lib->binarchive_bases) {
+                    [lib->binarchive_bases addObject:base_func];
+                }
+            } else {
                 desc.binaryArchives = nil;
                 obj = [device newComputePipelineStateWithDescriptor:desc
                                                             options:MTLPipelineOptionNone
                                                          reflection:nil
                                                               error:&error];
-                if (obj) {
+                // macOS 14 gpuarchiver rejects serializing two FC specializations of the same base function name
+                // ("symbol __<base>_agc.main is already defined"); guard by base_func so every unique kernel persists!
+                if (obj && (!lib->binarchive_bases || ![lib->binarchive_bases containsObject:base_func])) {
                     NSError * add_err = nil;
                     if ([lib->binarchive addComputePipelineFunctionsWithDescriptor:desc error:&add_err]) {
+                        if (lib->binarchive_bases) {
+                            [lib->binarchive_bases addObject:base_func];
+                        }
                         lib->binarchive_dirty = true;
                         if (lib->binarchive_q) {
                             dispatch_async(lib->binarchive_q, ^{

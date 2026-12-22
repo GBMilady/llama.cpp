@@ -118,6 +118,9 @@ kernel void kernel_mul_mm(
         mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
     }
 
+    constexpr bool use_vec_sa = (sizeof(S0) == 2);
+    const bool sa_t = use_vec_sa && !FC_mul_mm_bc_inp;
+
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // load data and store to threadgroup memory
         if (is_same<T0_4x4, block_q>::value && FC_mul_mm_bc_inp) {
@@ -143,21 +146,27 @@ kernel void kernel_mul_mm(
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            FOR_UNROLL (short i = 0; i < 16; i++) {
-                const short sx = 2*il0 + i/8;
-                const short sy = (tiitg/NL0)/8;
+            if (sa_t) {
+                // Patch 0084: Vectorized 2x S0_2x4 (64-bit) transposed TG stores + hardware simdgroup_load transpose
+                // (replaces 16x scalar tg_store.u16 + 16x address math across all dense Q8_0/Q4_K/BF16 prefill matmuls!)
+                const short sy  = (tiitg/NL0)/8;
+                const short lx  = (tiitg/NL0)%8;
+                const short ib0 = 8*(2*il0 + 0) + sy;
+                const short ib1 = 8*(2*il0 + 1) + sy;
+                *(threadgroup S0_2x4 *)(sa + 64*ib0 + 8*lx) = S0_2x4(temp_a[0], temp_a[1]);
+                *(threadgroup S0_2x4 *)(sa + 64*ib1 + 8*lx) = S0_2x4(temp_a[2], temp_a[3]);
+            } else {
+                FOR_UNROLL (short i = 0; i < 16; i++) {
+                    const short sx = 2*il0 + i/8;
+                    const short sy = (tiitg/NL0)/8;
 
-              //const short lx = i%8;
-              //const short ly = (tiitg/NL0)%8;
-                const short lx = (tiitg/NL0)%8;
-                const short ly = i%8;
+                    const short lx = (tiitg/NL0)%8;
+                    const short ly = i%8;
 
-                const short ib = 8*sx + sy;
+                    const short ib = 8*sx + sy;
 
-                // NOTE: this is massively slower.. WTF?
-                //sa[64*ib + 8*ly + lx] = temp_a[i/4][i%4];
-
-                *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+                    *(sa + 64*ib + 8*ly + lx) = temp_a[i/4][i%4];
+                }
             }
         }
 
@@ -202,7 +211,7 @@ kernel void kernel_mul_mm(
 
         FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
             FOR_UNROLL (short i = 0; i < 4; i++) {
-                simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+                simdgroup_load(ma[i], lsma + 64*i, 8, 0, sa_t);
             }
 
             FOR_UNROLL (short i = 0; i < 2; i++) {
@@ -544,7 +553,8 @@ kernel void kernel_mul_mm_id(
     const bool has_mid   = nr1 > 8;
     const bool sg_active = has_hi || sgitg < 2;
     const bool need_sb   = has_hi || (has_mid ? (tiitg < 64) : (tiitg < 32));
-    constexpr bool use_vec_sa_f16 = is_same<S0, half>::value;
+    constexpr bool use_vec_sa = (sizeof(S0) == 2);
+    const bool sa_t_id = use_vec_sa && !FC_mul_mm_bc_inp;
 
     for (int loop_k = 0; loop_k < args.ne00; loop_k += NK) {
         // load data and store to threadgroup memory
@@ -571,7 +581,8 @@ kernel void kernel_mul_mm_id(
 
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            if (use_vec_sa_f16 && !FC_mul_mm_bc_inp && !has_mid) {
+            if (sa_t_id) {
+                // Patch 0084: Vectorized 2x S0_2x4 TG stores for ALL nr1 (not just nr1 <= 8!)
                 const short sy  = (tiitg/NL0)/8;
                 const short lx  = (tiitg/NL0)%8;
                 const short ib0 = 8*(2*il0 + 0) + sy;
@@ -627,13 +638,12 @@ kernel void kernel_mul_mm_id(
 
         if (!has_mid) {
             // nr1 <= 8: all 4 SGs split M=64 as 4x16 (2x ma, 1x mb, 2x MMA per ik)
-            const bool sa_t = use_vec_sa_f16 && !FC_mul_mm_bc_inp;
             threadgroup const S0 * lsma = sa + 2*64*sgitg;
             threadgroup const S1 * lsmb = sb;
 
             FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
-                simdgroup_load(ma[0], lsma + 0,  8, 0, sa_t);
-                simdgroup_load(ma[1], lsma + 64, 8, 0, sa_t);
+                simdgroup_load(ma[0], lsma + 0,  8, 0, sa_t_id);
+                simdgroup_load(ma[1], lsma + 64, 8, 0, sa_t_id);
                 simdgroup_load(mb[0], lsmb + 0,  8, 0, false);
 
                 simdgroup_multiply_accumulate(mc[0], mb[0], ma[0], mc[0]);
@@ -649,7 +659,7 @@ kernel void kernel_mul_mm_id(
 
             FOR_UNROLL (short ik = 0; ik < NK/8; ik++) {
                 FOR_UNROLL (short i = 0; i < 4; i++) {
-                    simdgroup_load(ma[i], lsma + 64*i, 8, 0, false);
+                    simdgroup_load(ma[i], lsma + 64*i, 8, 0, sa_t_id);
                 }
 
                 FOR_UNROLL (short i = 0; i < 2; i++) {

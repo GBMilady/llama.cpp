@@ -9,6 +9,9 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -739,9 +742,68 @@ struct llama_mmap::impl {
         };
 
         if (prefetch > 0) {
-            for (const auto & range : ranges_complement(lazy_ranges, std::min(file->size(), prefetch))) {
+            const auto eager_ranges = ranges_complement(lazy_ranges, std::min(file->size(), prefetch));
+            for (const auto & range : eager_ranges) {
                 advise(range.first, range.second, POSIX_MADV_WILLNEED, "POSIX_MADV_WILLNEED");
             }
+#if defined(__APPLE__) && defined(F_RDADVISE)
+            // Patch 0081: Parallel Apple-NVMe F_RDADVISE + 16 KiB PTE prefault strictly over eager
+            // (non-lazy) ranges — excludes lazy PLE tables (e.g. 11.5 GiB per_layer_token_embd) while
+            // saturating full PCIe NVMe bandwidth (~3+ GB/s) on stone-cold wakes (~0.04s when warm).
+            const char * pf_env = std::getenv("LLAMA_MMAP_PREFAULT_THREADS");
+            int pf_threads = (pf_env && pf_env[0] != '\0') ? std::atoi(pf_env) : 0;
+            if (pf_threads > 16) { pf_threads = 16; }
+            if (pf_threads > 0) {
+                const size_t page_size = (size_t) sysconf(_SC_PAGESIZE);
+                constexpr size_t kChunkBytes = 16u * 1024u * 1024u; // 16 MiB stripes (fits radvisory.ra_count int)
+                std::vector<std::pair<size_t, size_t>> chunks;
+                size_t total_eager = 0;
+                for (const auto & range : eager_ranges) {
+                    const size_t r_beg = range.first & ~(page_size - 1);
+                    const size_t r_end = std::min((range.second + page_size - 1) & ~(page_size - 1), file->size());
+                    for (size_t pos = r_beg; pos < r_end; pos += kChunkBytes) {
+                        const size_t len = std::min(kChunkBytes, r_end - pos);
+                        chunks.emplace_back(pos, len);
+                        total_eager += len;
+                    }
+                }
+                if (total_eager >= 32u * 1024u * 1024u && !chunks.empty()) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    const size_t n_workers = std::min<size_t>((size_t) pf_threads, chunks.size());
+                    std::atomic<size_t> next_idx{0};
+                    std::atomic<uint64_t> sink{0};
+                    std::vector<std::thread> workers;
+                    workers.reserve(n_workers);
+                    const volatile uint8_t * base = static_cast<const volatile uint8_t *>(addr);
+                    for (size_t w = 0; w < n_workers; ++w) {
+                        workers.emplace_back([&]() {
+                            uint64_t local_acc = 0;
+                            for (;;) {
+                                const size_t ci = next_idx.fetch_add(1, std::memory_order_relaxed);
+                                if (ci >= chunks.size()) { break; }
+                                const size_t beg = chunks[ci].first;
+                                const size_t len = chunks[ci].second;
+                                struct radvisory ra;
+                                ra.ra_offset = (off_t) beg;
+                                ra.ra_count  = (int) len;
+                                (void) fcntl(fd, F_RDADVISE, &ra);
+                                const size_t end = beg + len;
+                                for (size_t off = beg; off < end; off += page_size) {
+                                    local_acc += base[off];
+                                }
+                            }
+                            sink.fetch_xor(local_acc, std::memory_order_relaxed);
+                        });
+                    }
+                    for (auto & th : workers) { th.join(); }
+                    const double dt_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                    const double gib  = (double) total_eager / (1024.0 * 1024.0 * 1024.0);
+                    LLAMA_LOG_INFO("llama_mmap: parallel prefault %.2f GiB (%zu eager ranges, %zu threads, sink=%llu) in %.3f s (%.2f GiB/s)\n",
+                            gib, eager_ranges.size(), n_workers, (unsigned long long) (sink.load() & 0xffu),
+                            dt_s, dt_s > 1e-6 ? (gib / dt_s) : 0.0);
+                }
+            }
+#endif
         }
         for (const auto & range : lazy_ranges) {
             advise(range.first, range.second, POSIX_MADV_RANDOM, "POSIX_MADV_RANDOM");

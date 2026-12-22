@@ -2757,7 +2757,29 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     GGML_TENSOR_LOCALS( int32_t, ne,  op,         ne);
     GGML_TENSOR_LOCALS(uint64_t, nb,  op,         nb);
 
-    auto pipeline = ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
+    // Patch 0085: Dispatch Chunked WY-Form FP32 8x8 MMA Gated Delta Net for prefill (ne22 >= 32, S_v=128, G=1, K=1)!
+    static const bool gdn_chunked_en = []() {
+        const char * e = getenv("GGML_METAL_GDN_CHUNKED");
+        return e == nullptr || e[0] == '\0' || strcmp(e, "0") != 0;
+    }();
+    const int gdn_K    = ggml_get_op_params_i32(op, 0);
+    const int gdn_keep = op->src[6] ? ggml_get_op_params_i32(op, 2) : 0;
+    const bool use_chunked = gdn_chunked_en &&
+        op->src[0]->type == GGML_TYPE_F32 &&
+        op->src[1]->type == GGML_TYPE_F32 &&
+        op->src[2]->type == GGML_TYPE_F32 &&
+        op->src[3]->type == GGML_TYPE_F32 &&
+        op->src[4]->type == GGML_TYPE_F32 &&
+        op->src[5]->type == GGML_TYPE_F32 &&
+        ne00 == 128 && ne10 == 128 && ne20 == 128 &&
+        op->src[3]->ne[0] == 1 &&
+        gdn_K == 1 &&
+        !gdn_keep &&
+        ne22 >= 32;
+
+    auto pipeline = use_chunked
+        ? ggml_metal_library_get_pipeline_gated_delta_net_chunked(lib, op)
+        : ggml_metal_library_get_pipeline_gated_delta_net(lib, op);
 
     // when fused with the trailing cache cpy, the snapshots are written straight into the
     // recurrent cache and the cpy is skipped (see GGML_METAL_FUSION_GDN_CACHE)
@@ -2859,7 +2881,13 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
 
     const int nsg = pipeline.nsg;
 
-    ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    if (use_chunked) {
+        ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+        // 4 threadgroups per head, each covering RV=32 rows of state_v (4 * 32 = 128 = S_v)
+        ggml_metal_encoder_dispatch_threadgroups(enc, 4, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    } else {
+        ggml_metal_encoder_dispatch_threadgroups(enc, op->src[2]->ne[0]/nsg, op->src[2]->ne[1], op->src[2]->ne[3], 32, nsg, 1);
+    }
 
     return n_fuse;
 }

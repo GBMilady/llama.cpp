@@ -71,9 +71,15 @@ struct server_telemetry_basis {
     };
 
     LayerBasis b_l10;
+    LayerBasis b_l18;
     LayerBasis b_l20;
+    LayerBasis b_l21;
     LayerBasis b_l27;
+    LayerBasis b_l31;
     LayerBasis b_l39;
+    float      resid_norm_l18 = 4.46f;
+    float      resid_norm_l21 = 5.87f;
+    float      resid_norm_l31 = 27.09f;
 
     // Sparse Value / Dopamine RPE (arXiv:2602.00986)
     bool                  rpe_loaded = false;
@@ -115,7 +121,7 @@ struct server_telemetry_basis {
         } hdr {};
 
         f.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
-        if (!f || std::memcmp(hdr.magic, "QW4T", 4) != 0 || (hdr.version != 1 && hdr.version != 2)) {
+        if (!f || std::memcmp(hdr.magic, "QW4T", 4) != 0 || (hdr.version < 1 || hdr.version > 3)) {
             return false;
         }
         if (hdr.n_embd == 0 || hdr.n_embd > 16384 || hdr.n_emotions == 0 || hdr.n_emotions > 4096 ||
@@ -177,7 +183,10 @@ struct server_telemetry_basis {
             champ_std[i]  = std::max(cstats[i * 2 + 1], 1e-5f);
         }
 
+        b_l18 = LayerBasis{};
         b_l20 = LayerBasis{};
+        b_l21 = LayerBasis{};
+        b_l31 = LayerBasis{};
         b_l39 = LayerBasis{};
         rpe_loaded = false;
         rpe_indices.clear();
@@ -207,6 +216,31 @@ struct server_telemetry_basis {
             for (float & s : rpe_sd) s = std::max(s, 1e-6f);
             rpe_layer  = rpe_l;
             rpe_loaded = (rpe_nnz > 0);
+        }
+
+        // QW4T v3 trailer: optional VA-only intermediate layers (L18, L21, L31) — no 179-emotion matrices
+        if (hdr.version >= 3) {
+            uint32_t n_extra_va = 0;
+            f.read(reinterpret_cast<char *>(&n_extra_va), sizeof(n_extra_va));
+            if (!f || n_extra_va > 16) return false;
+            for (uint32_t ei = 0; ei < n_extra_va; ++ei) {
+                uint32_t lid = 0, kn = 0;
+                float rn = 1.0f;
+                f.read(reinterpret_cast<char *>(&lid), sizeof(lid));
+                f.read(reinterpret_cast<char *>(&kn),  sizeof(kn));
+                f.read(reinterpret_cast<char *>(&rn),  sizeof(rn));
+                if (!f || kn > 128) return false;
+                LayerBasis lb;
+                lb.k_neut = kn;
+                if (!read_f32_vec(lb.va_v,   D)) return false;
+                if (!read_f32_vec(lb.va_a,   D)) return false;
+                if (!read_f32_vec(lb.mean,   D)) return false;
+                if (!read_f32_vec(lb.u_neut, static_cast<size_t>(kn) * D)) return false;
+                lb.ready = true;
+                if      (lid == 18) { b_l18 = std::move(lb); resid_norm_l18 = rn; }
+                else if (lid == 21) { b_l21 = std::move(lb); resid_norm_l21 = rn; }
+                else if (lid == 31) { b_l31 = std::move(lb); resid_norm_l31 = rn; }
+            }
         }
 
         version          = hdr.version;
@@ -277,7 +311,7 @@ struct server_telemetry_hub {
         float coherence = 0.0f;
     };
 
-    TapSlice sl_l10, sl_l18, sl_l20, sl_l21, sl_l27, sl_l39;
+    TapSlice sl_l10, sl_l18, sl_l20, sl_l21, sl_l27, sl_l31, sl_l39;
     TapSlice sl_sw10, sl_sw13, sl_sw14, sl_sw15, sl_sw30, sl_sw32, sl_sw39;
     TapSlice sl_ml15, sl_mt15, sl_mw15;
     TapSlice sl_ml16, sl_mt16, sl_mw16;
@@ -291,9 +325,11 @@ struct server_telemetry_hub {
 
     std::vector<uint8_t> scratch;
     std::vector<float>   h_l10;       // [MAX_CAP_B * N_EMBD]
-    std::vector<float>   h_l18;       // [MAX_CAP_B * N_EMBD] (Sparse Value/Dopamine RPE)
+    std::vector<float>   h_l18;       // [MAX_CAP_B * N_EMBD] (Sparse Value/Dopamine RPE + mid-VA)
     std::vector<float>   h_l20;       // [MAX_CAP_B * N_EMBD] (Deep Internal Inner-Thought)
+    std::vector<float>   h_l21;       // [MAX_CAP_B * N_EMBD] (Mid-VA @ Ignition layer)
     std::vector<float>   h_l27;       // [MAX_CAP_B * N_EMBD] (Affective Hub)
+    std::vector<float>   h_l31;       // [MAX_CAP_B * N_EMBD] (Mid-VA @ L31 post-hub sweep)
     std::vector<float>   h_l39;       // [MAX_CAP_B * N_EMBD] (Pre-Unembedding Surface)
     std::vector<HcMetrics> hc_l21;    // [MAX_CAP_B] (Global Workspace L21 Ignition)
     std::vector<HcMetrics> hc_l39;    // [MAX_CAP_B] (Global Workspace L39 QSA Sync)
@@ -367,7 +403,9 @@ struct server_telemetry_hub {
         h_l10.assign(MAX_CAP_B * N_EMBD, 0.0f);
         h_l18.assign(MAX_CAP_B * N_EMBD, 0.0f);
         h_l20.assign(MAX_CAP_B * N_EMBD, 0.0f);
+        h_l21.assign(MAX_CAP_B * N_EMBD, 0.0f);
         h_l27.assign(MAX_CAP_B * N_EMBD, 0.0f);
+        h_l31.assign(MAX_CAP_B * N_EMBD, 0.0f);
         h_l39.assign(MAX_CAP_B * N_EMBD, 0.0f);
         hc_l21.assign(MAX_CAP_B, HcMetrics{});
         hc_l39.assign(MAX_CAP_B, HcMetrics{});
@@ -418,7 +456,7 @@ struct server_telemetry_hub {
         capture_active  = true;
         captured_any    = false;
         batch_size_hint = std::max(1, n_batch_tokens);
-        sl_l10 = sl_l18 = sl_l20 = sl_l21 = sl_l27 = sl_l39 = {};
+        sl_l10 = sl_l18 = sl_l20 = sl_l21 = sl_l27 = sl_l31 = sl_l39 = {};
         sl_sw10 = sl_sw13 = sl_sw14 = sl_sw15 = sl_sw30 = sl_sw32 = sl_sw39 = {};
         sl_ml15 = sl_mt15 = sl_mw15 = {};
         sl_ml16 = sl_mt16 = sl_mw16 = {};
@@ -526,7 +564,7 @@ struct server_telemetry_hub {
 
         enum Kind {
             K_NONE = 0,
-            K_L10, K_L18, K_L20, K_L21, K_L27, K_L39,
+            K_L10, K_L18, K_L20, K_L21, K_L27, K_L31, K_L39,
             K_SW10, K_SW13, K_SW14, K_SW15, K_SW30, K_SW32, K_SW39,
             K_ML15, K_MT15, K_MW15,
             K_ML16, K_MT16, K_MW16,
@@ -546,6 +584,7 @@ struct server_telemetry_hub {
                 else if (std::strcmp(name, "l_last-20") == 0) k = K_L20;
                 else if (std::strcmp(name, "l_last-21") == 0) k = K_L21;
                 else if (std::strcmp(name, "l_last-27") == 0) k = K_L27;
+                else if (std::strcmp(name, "l_last-31") == 0) k = K_L31;
                 else if (std::strcmp(name, "l_last-39") == 0) k = K_L39;
                 break;
             case 'f':
@@ -610,6 +649,7 @@ struct server_telemetry_hub {
             case K_L20:
             case K_L21:
             case K_L27:
+            case K_L31:
             case K_L39: {
                 if (t->ne[0] != N_EMBD) break;
                 const bool is_hc = (t->ne[1] == N_HC && t->ne[2] >= 1);
@@ -628,17 +668,15 @@ struct server_telemetry_hub {
                         dst_hc[bi] = compute_hc_metrics(raw, t, sb + bi, base_off);
                     }
                 }
-                if (k == K_L21) {
-                    sl_l21 = { true, B, sb, cb };
-                    break;
-                }
 
                 std::vector<float> * dst_vec = nullptr;
                 TapSlice * sl = nullptr;
                 if      (k == K_L10) { dst_vec = &h_l10; sl = &sl_l10; }
                 else if (k == K_L18) { dst_vec = &h_l18; sl = &sl_l18; }
                 else if (k == K_L20) { dst_vec = &h_l20; sl = &sl_l20; }
+                else if (k == K_L21) { dst_vec = &h_l21; sl = &sl_l21; }
                 else if (k == K_L27) { dst_vec = &h_l27; sl = &sl_l27; }
+                else if (k == K_L31) { dst_vec = &h_l31; sl = &sl_l31; }
                 else if (k == K_L39) { dst_vec = &h_l39; sl = &sl_l39; }
                 if (!dst_vec || !sl) break;
 
@@ -1014,6 +1052,35 @@ struct server_telemetry_hub {
         return out;
     }
 
+    // Lightweight VA-only projection (skips 179-emotion scoring; ~0.004 ms/tok)
+    LayerProj project_va_only(const float * h, const server_telemetry_basis::LayerBasis & lb) const {
+        LayerProj out;
+        if (!basis.loaded || !lb.ready || !h) return out;
+        const size_t D = basis.n_embd;
+
+        double rn2 = 0.0;
+        for (size_t i = 0; i < D; ++i) rn2 += static_cast<double>(h[i]) * static_cast<double>(h[i]);
+        out.resid_norm = static_cast<float>(std::sqrt(rn2));
+
+        std::vector<float> x(D);
+        for (size_t i = 0; i < D; ++i) x[i] = h[i] - lb.mean[i];
+
+        for (uint32_t k = 0; k < lb.k_neut; ++k) {
+            const float * uk = lb.u_neut.data() + static_cast<size_t>(k) * D;
+            const float c = dot_f32(x.data(), uk, D);
+            for (size_t i = 0; i < D; ++i) x[i] -= c * uk[i];
+        }
+
+        double xn2 = 0.0;
+        for (size_t i = 0; i < D; ++i) xn2 += static_cast<double>(x[i]) * static_cast<double>(x[i]);
+        const float inv_n = 1.0f / static_cast<float>(std::max(std::sqrt(xn2), 1e-8));
+        for (size_t i = 0; i < D; ++i) x[i] *= inv_n;
+
+        out.v = safe_f(dot_f32(x.data(), lb.va_v.data(), D));
+        out.a = safe_f(dot_f32(x.data(), lb.va_a.data(), D));
+        return out;
+    }
+
     float eval_sparse_rpe(const float * h_l18_ptr) const {
         if (!basis.loaded || !basis.rpe_loaded || !h_l18_ptr) return 0.0f;
         double acc = 0.0;
@@ -1133,8 +1200,9 @@ struct server_telemetry_hub {
             const std::string & tok_text,
             int tok_idx,
             double tok_per_s,
-            const J & steering_compact_any) {
-        emit_token_impl(ctx, vocab, slot_id, n_gen, tok_id, tok_text, tok_idx, tok_per_s, to_tel_json(steering_compact_any));
+            const J & steering_compact_any,
+            const char * phase = nullptr) {
+        emit_token_impl(ctx, vocab, slot_id, n_gen, tok_id, tok_text, tok_idx, tok_per_s, to_tel_json(steering_compact_any), phase);
     }
 
     void emit_token_impl(
@@ -1146,8 +1214,11 @@ struct server_telemetry_hub {
             const std::string & tok_text,
             int tok_idx,
             double tok_per_s,
-            const tel_json & steering_compact) {
+            const tel_json & steering_compact,
+            const char * phase_in = nullptr) {
         if (!captured_any && !should_tap()) return;
+        const bool is_prefill_last = (n_gen == 0) || (phase_in && std::strcmp(phase_in, "prefill_last") == 0);
+        const char * phase_str = (phase_in && phase_in[0] != '\0') ? phase_in : (is_prefill_last ? "prefill_last" : "decode");
 
         // 1. Exact next-token Shannon entropy (bits) + sampled token logprob (fast cutoff dx > -22 -> 50x faster!)
         float entropy_bits = 0.0f;
@@ -1175,24 +1246,32 @@ struct server_telemetry_hub {
             const double h_nats = std::max(0.0, log_z - (sum_dx_exp / std::max(sum_exp, 1e-30)));
             entropy_bits = static_cast<float>(h_nats / 0.6931471805599453);
             last_entropy_bits.store(entropy_bits, std::memory_order_relaxed);
-            if (tok_id >= 0 && tok_id < n_vocab) {
+            if (!is_prefill_last && tok_id >= 0 && tok_id < n_vocab) {
                 const double lp = static_cast<double>(logits[tok_id] - max_l) - log_z;
                 tok_logprob = static_cast<float>(lp);
                 tok_prob    = static_cast<float>(std::exp(lp));
             }
         }
 
-        // 2. Project L10 (early), L20 (deep internal), L27 (hub), L39 (surface)
+        // 2. Project L10, L18, L20, L21, L27, L31, L39 (L18/L21/L31 use native QW4T v3 basis if loaded, else nearest v2 basis)
         const int bi_l10 = resolve_bi(sl_l10, tok_idx);
         const int bi_l18 = resolve_bi(sl_l18, tok_idx);
         const int bi_l20 = resolve_bi(sl_l20, tok_idx);
         const int bi_l21 = resolve_bi(sl_l21, tok_idx);
         const int bi_l27 = resolve_bi(sl_l27, tok_idx);
+        const int bi_l31 = resolve_bi(sl_l31, tok_idx);
         const int bi_l39 = resolve_bi(sl_l39, tok_idx);
 
+        const auto & lb18 = basis.b_l18.ready ? basis.b_l18 : basis.b_l20;
+        const auto & lb21 = basis.b_l21.ready ? basis.b_l21 : basis.b_l20;
+        const auto & lb31 = basis.b_l31.ready ? basis.b_l31 : basis.b_l27;
+
         const LayerProj p10 = (bi_l10 >= 0) ? project_layer_basis(h_l10.data() + static_cast<size_t>(bi_l10) * N_EMBD, basis.b_l10, 5) : LayerProj{};
+        const LayerProj p18 = (bi_l18 >= 0) ? project_va_only    (h_l18.data() + static_cast<size_t>(bi_l18) * N_EMBD, lb18)           : LayerProj{};
         const LayerProj p20 = (bi_l20 >= 0) ? project_layer_basis(h_l20.data() + static_cast<size_t>(bi_l20) * N_EMBD, basis.b_l20, 3) : LayerProj{};
+        const LayerProj p21 = (bi_l21 >= 0) ? project_va_only    (h_l21.data() + static_cast<size_t>(bi_l21) * N_EMBD, lb21)           : LayerProj{};
         const LayerProj p27 = (bi_l27 >= 0) ? project_layer_basis(h_l27.data() + static_cast<size_t>(bi_l27) * N_EMBD, basis.b_l27, 5) : LayerProj{};
+        const LayerProj p31 = (bi_l31 >= 0) ? project_va_only    (h_l31.data() + static_cast<size_t>(bi_l31) * N_EMBD, lb31)           : LayerProj{};
         const LayerProj p39 = (bi_l39 >= 0) ? project_layer_basis(h_l39.data() + static_cast<size_t>(bi_l39) * N_EMBD, basis.b_l39, 3) : LayerProj{};
 
         // 3. Global Workspace 4-stream HC C0..C3 metrics at L21 & L39
@@ -1257,81 +1336,94 @@ struct server_telemetry_hub {
         const int64_t now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
         auto & hist = slot_hist[slot_id];
-        if (n_gen <= 1 || n_gen < hist.last_n_gen) {
-            hist = SlotHistory{};
-            hist.t_gen_start_us = now_us;
-            hist.t_prev_tok_us  = now_us;
-            hist.tok_ts_us.push_back(now_us);
-        } else {
-            // Patch 0080b: 2-second sliding timestamp window (exact harmonic rate, immune to
-            // DFlash2 multi-token speculative burst spikes that inflated EMA(1/dt) 2-4x).
-            hist.tok_ts_us.push_back(now_us);
-            constexpr int64_t kWinUs = 2000000; // 2.0 s
-            while (hist.tok_ts_us.size() > 2 && (now_us - hist.tok_ts_us.front()) > kWinUs) {
-                hist.tok_ts_us.pop_front();
-            }
-            const int64_t span_us = now_us - hist.tok_ts_us.front();
-            if (hist.tok_ts_us.size() >= 2 && span_us >= 10000) {
-                hist.ema_tok_per_s = static_cast<double>(hist.tok_ts_us.size() - 1) * 1e6 / static_cast<double>(span_us);
-            }
-            hist.t_prev_tok_us = now_us;
-        }
-        if (tok_per_s <= 0.0) {
-            tok_per_s = hist.ema_tok_per_s;
-        }
-        hist.last_n_gen = n_gen;
 
-        if (tok_text.find("<think>") != std::string::npos) {
-            hist.in_think = true;
-        } else if (tok_text.find("</think>") != std::string::npos) {
-            hist.in_think = false;
-        }
-
-        const float rpe_delta = hist.has_prev_rpe ? safe_f(rpe_value - hist.prev_rpe_val) : 0.0f;
-        hist.prev_rpe_val = rpe_value;
-        hist.has_prev_rpe = true;
-
-        float vel_va   = 0.0f;
-        float accel_va = 0.0f;
-        float jerk_va  = 0.0f;
-        if (hist.has_prev) {
-            vel_va   = std::hypot(p27.v - hist.prev_v, p27.a - hist.prev_a);
-            accel_va = vel_va - hist.prev_vel;
-            jerk_va  = std::fabs(accel_va - hist.prev_accel);
-        }
-        hist.prev_v     = p27.v;
-        hist.prev_a     = p27.a;
-        hist.prev_vel   = vel_va;
-        hist.prev_accel = accel_va;
-        hist.has_prev   = true;
-
-        hist.v_win.push_back(p27.v);
-        hist.a_win.push_back(p27.a);
-        hist.e190_win.push_back(e190.in_top8 ? 1 : 0);
-        while (hist.v_win.size() > TURB_WIN)    hist.v_win.pop_front();
-        while (hist.a_win.size() > TURB_WIN)    hist.a_win.pop_front();
-        while (hist.e190_win.size() > TURB_WIN) hist.e190_win.pop_front();
-
-        auto calc_var = [](const std::deque<float> & q) -> float {
-            if (q.size() < 2) return 0.0f;
-            double m = 0.0;
-            for (float x : q) m += x;
-            m /= static_cast<double>(q.size());
-            double v = 0.0;
-            for (float x : q) { const double d = x - m; v += d * d; }
-            return static_cast<float>(v / static_cast<double>(q.size()));
-        };
-        const float rolling_var_va = calc_var(hist.v_win) + calc_var(hist.a_win);
+        float rpe_delta      = 0.0f;
+        float vel_va         = 0.0f;
+        float accel_va       = 0.0f;
+        float jerk_va        = 0.0f;
+        float rolling_var_va = 0.0f;
         float e190_flip_rate = 0.0f;
-        if (hist.e190_win.size() >= 2) {
-            int flips = 0;
-            for (size_t i = 1; i < hist.e190_win.size(); ++i) {
-                if (hist.e190_win[i] != hist.e190_win[i - 1]) ++flips;
+        bool  in_think_now   = false;
+
+        if (is_prefill_last) {
+            // Pure single-forward-pass prefill readout (n_gen == 0): reset turn history without polluting decode windows
+            hist = SlotHistory{};
+            tok_per_s = 0.0;
+        } else {
+            if (n_gen <= 1 || n_gen < hist.last_n_gen) {
+                hist = SlotHistory{};
+                hist.t_gen_start_us = now_us;
+                hist.t_prev_tok_us  = now_us;
+                hist.tok_ts_us.push_back(now_us);
+            } else {
+                // Patch 0080b: 2-second sliding timestamp window (exact harmonic rate, immune to
+                // DFlash2 multi-token speculative burst spikes that inflated EMA(1/dt) 2-4x).
+                hist.tok_ts_us.push_back(now_us);
+                constexpr int64_t kWinUs = 2000000; // 2.0 s
+                while (hist.tok_ts_us.size() > 2 && (now_us - hist.tok_ts_us.front()) > kWinUs) {
+                    hist.tok_ts_us.pop_front();
+                }
+                const int64_t span_us = now_us - hist.tok_ts_us.front();
+                if (hist.tok_ts_us.size() >= 2 && span_us >= 10000) {
+                    hist.ema_tok_per_s = static_cast<double>(hist.tok_ts_us.size() - 1) * 1e6 / static_cast<double>(span_us);
+                }
+                hist.t_prev_tok_us = now_us;
             }
-            e190_flip_rate = static_cast<float>(flips) / static_cast<float>(hist.e190_win.size() - 1);
+            if (tok_per_s <= 0.0) {
+                tok_per_s = hist.ema_tok_per_s;
+            }
+            hist.last_n_gen = n_gen;
+
+            if (tok_text.find("<think>") != std::string::npos) {
+                hist.in_think = true;
+            } else if (tok_text.find("</think>") != std::string::npos) {
+                hist.in_think = false;
+            }
+            in_think_now = hist.in_think;
+
+            rpe_delta = hist.has_prev_rpe ? safe_f(rpe_value - hist.prev_rpe_val) : 0.0f;
+            hist.prev_rpe_val = rpe_value;
+            hist.has_prev_rpe = true;
+
+            if (hist.has_prev) {
+                vel_va   = std::hypot(p27.v - hist.prev_v, p27.a - hist.prev_a);
+                accel_va = vel_va - hist.prev_vel;
+                jerk_va  = std::fabs(accel_va - hist.prev_accel);
+            }
+            hist.prev_v     = p27.v;
+            hist.prev_a     = p27.a;
+            hist.prev_vel   = vel_va;
+            hist.prev_accel = accel_va;
+            hist.has_prev   = true;
+
+            hist.v_win.push_back(p27.v);
+            hist.a_win.push_back(p27.a);
+            hist.e190_win.push_back(e190.in_top8 ? 1 : 0);
+            while (hist.v_win.size() > TURB_WIN)    hist.v_win.pop_front();
+            while (hist.a_win.size() > TURB_WIN)    hist.a_win.pop_front();
+            while (hist.e190_win.size() > TURB_WIN) hist.e190_win.pop_front();
+
+            auto calc_var = [](const std::deque<float> & q) -> float {
+                if (q.size() < 2) return 0.0f;
+                double m = 0.0;
+                for (float x : q) m += x;
+                m /= static_cast<double>(q.size());
+                double v = 0.0;
+                for (float x : q) { const double d = x - m; v += d * d; }
+                return static_cast<float>(v / static_cast<double>(q.size()));
+            };
+            rolling_var_va = calc_var(hist.v_win) + calc_var(hist.a_win);
+            if (hist.e190_win.size() >= 2) {
+                int flips = 0;
+                for (size_t i = 1; i < hist.e190_win.size(); ++i) {
+                    if (hist.e190_win[i] != hist.e190_win[i - 1]) ++flips;
+                }
+                e190_flip_rate = static_cast<float>(flips) / static_cast<float>(hist.e190_win.size() - 1);
+            }
         }
 
-        const float turb_index = std::min(5.0f, vel_va * 4.0f + entropy_bits * 0.12f + e190_flip_rate * 0.5f);
+        const float turb_va_entropy = std::min(5.0f, vel_va * 4.0f + entropy_bits * 0.12f);
+        const float turb_index      = std::min(5.0f, vel_va * 4.0f + entropy_bits * 0.12f + e190_flip_rate * 0.5f);
 
         // Unspoken Inner-Thought divergence (Internal L10/L20 vs Surface L39)
         const float v_int = 0.5f * (p10.v + p20.v);
@@ -1359,6 +1451,7 @@ struct server_telemetry_hub {
 
         tel_json ev = {
             { "ts_ms",      ts_ms },
+            { "phase",      phase_str },
             { "slot_id",    slot_id },
             { "n_gen",      n_gen },
             { "token_id",   tok_id },
@@ -1370,12 +1463,21 @@ struct server_telemetry_hub {
                 { "v_10",          round4(p10.v) },
                 { "a_10",          round4(p10.a) },
                 { "resid_norm_10", round4(p10.resid_norm) },
+                { "v_18",          round4(p18.v) },
+                { "a_18",          round4(p18.a) },
+                { "resid_norm_18", round4(p18.resid_norm) },
                 { "v_20",          round4(p20.v) },
                 { "a_20",          round4(p20.a) },
                 { "resid_norm_20", round4(p20.resid_norm) },
+                { "v_21",          round4(p21.v) },
+                { "a_21",          round4(p21.a) },
+                { "resid_norm_21", round4(p21.resid_norm) },
                 { "v_27",          round4(p27.v) },
                 { "a_27",          round4(p27.a) },
                 { "resid_norm_27", round4(p27.resid_norm) },
+                { "v_31",          round4(p31.v) },
+                { "a_31",          round4(p31.a) },
+                { "resid_norm_31", round4(p31.resid_norm) },
                 { "v_39",          round4(p39.v) },
                 { "a_39",          round4(p39.a) },
                 { "resid_norm_39", round4(p39.resid_norm) },
@@ -1385,13 +1487,14 @@ struct server_telemetry_hub {
                 { "top3_l39",      top_json(p39.top5) },
             } },
             { "turbulence", {
-                { "index",          round4(turb_index) },
-                { "vel_va",         round4(vel_va) },
-                { "accel_va",       round4(accel_va) },
-                { "jerk_va",        round4(jerk_va) },
-                { "rolling_var_va", round4(rolling_var_va) },
-                { "entropy_bits",   round4(entropy_bits) },
-                { "e190_flip_rate", round4(e190_flip_rate) },
+                { "index",           round4(turb_index) },
+                { "turb_va_entropy", round4(turb_va_entropy) },
+                { "vel_va",          round4(vel_va) },
+                { "accel_va",        round4(accel_va) },
+                { "jerk_va",         round4(jerk_va) },
+                { "rolling_var_va",  round4(rolling_var_va) },
+                { "entropy_bits",    round4(entropy_bits) },
+                { "e190_flip_rate",  round4(e190_flip_rate) },
             } },
             { "inner_thought", {
                 { "v_internal",      round4(v_int) },
@@ -1401,7 +1504,7 @@ struct server_telemetry_hub {
                 { "suppression_gap", round4(suppression_gap) },
                 { "arousal_damping", round4(arousal_damping) },
                 { "valence_shift",   round4(valence_shift) },
-                { "in_think",        hist.in_think },
+                { "in_think",        in_think_now },
             } },
             { "workspace", {
                 { "l21_norms",     { round4(w21.norms[0]), round4(w21.norms[1]), round4(w21.norms[2]), round4(w21.norms[3]) } },
@@ -1487,6 +1590,7 @@ struct server_telemetry_hub {
             { "always_enabled", env_always_enabled },
             { "basis_loaded",   basis.loaded },
             { "basis_version",  basis.version },
+            { "va_mid_native",  (basis.b_l18.ready && basis.b_l21.ready && basis.b_l31.ready) },
             { "basis_path",     basis.path },
             { "n_emotions",     basis.loaded ? basis.n_emotions : 0 },
             { "rpe_loaded",     basis.rpe_loaded },

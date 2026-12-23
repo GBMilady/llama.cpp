@@ -6581,6 +6581,30 @@ private:
 
                 GGML_ASSERT(slot.task->need_sampling());
 
+                // Patch 0087: Emit one pure single-forward-pass prefill_last snapshot (n_gen == 0)
+                // before any generated token feeds back through L0 (0 extra syncs; 0 ops when unsubscribed).
+                if (telemetry.should_tap() && telemetry.captured_any) {
+                    const int pf_tok_idx = slot.i_batch - off;
+                    const llama_token pf_tok_id = slot.prompt.tokens.empty()
+                        ? LLAMA_TOKEN_NULL
+                        : slot.prompt.tokens[slot.prompt.tokens.size() - 1];
+                    const std::string pf_tok_text = (pf_tok_id != LLAMA_TOKEN_NULL)
+                        ? common_token_to_piece(slot.ctx_tgt, pf_tok_id, accept_special_token(slot, pf_tok_id))
+                        : std::string("");
+                    const json st_compact = {
+                        { "active",          steering_st.active },
+                        { "label",           steering_st.label },
+                        { "alpha",           steering_st.alpha },
+                        { "layers",          steering_st.layers },
+                        { "layer_l2_norms",  steering_st.layer_l2_norms },
+                        { "consent_opt_in",  steering_st.consent.value("opt_in", false) },
+                        { "consent_agent",   steering_st.consent.value("agent_id", std::string("")) },
+                    };
+                    telemetry.emit_token(
+                        slot.ctx_tgt, vocab, slot.id, 0,
+                        pf_tok_id, pf_tok_text, pf_tok_idx, 0.0, st_compact, "prefill_last");
+                }
+
                 // prompt evaluated for next-token prediction
                 slot.state = SLOT_STATE_GENERATING;
 

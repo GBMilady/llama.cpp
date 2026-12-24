@@ -522,6 +522,51 @@ llama_context::llama_context(
         }
     }
 
+    if (params.n_ctx_initial > 0 && params.n_ctx_initial >= cparams.n_ctx_seq) {
+        LLAMA_LOG_WARN("%s: n_ctx_initial (%u) >= n_ctx_seq (%u); disabling dynamic KV grow\n",
+                __func__, params.n_ctx_initial, cparams.n_ctx_seq);
+        cparams.kv_grow = false;
+    } else {
+        cparams.kv_grow = params.kv_grow || params.n_ctx_initial > 0;
+    }
+    if (cparams.kv_grow) {
+        const bool has_cold_kv = (hparams.indexer_kpool > 0 && (cparams.kv_unified || cparams.n_seq_max == 1) &&
+                                  llama_qsa_cold_kv::env_slab_cells() > 0);
+        if (!cparams.flash_attn && !cparams.auto_fa) {
+            LLAMA_LOG_WARN("%s: dynamic KV grow requires Flash Attention (-fa on); disabling dynamic KV grow\n", __func__);
+            cparams.kv_grow = false;
+        } else if (has_cold_kv) {
+            LLAMA_LOG_WARN("%s: dynamic KV grow is incompatible with LLAMA_QSA_COLD_KV; disabling dynamic KV grow\n", __func__);
+            cparams.kv_grow = false;
+        } else if (!cparams.kv_offload_dir.empty()) {
+            LLAMA_LOG_WARN("%s: dynamic KV grow is incompatible with kv_offload_dir; disabling dynamic KV grow\n", __func__);
+            cparams.kv_grow = false;
+        } else if (cparams.ctx_other != nullptr && model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+            LLAMA_LOG_WARN("%s: dynamic KV grow is incompatible with shared KV cache; disabling dynamic KV grow\n", __func__);
+            cparams.kv_grow = false;
+        }
+    }
+
+    if (cparams.kv_grow) {
+        uint32_t init_req = params.n_ctx_initial > 0 ? params.n_ctx_initial : std::min<uint32_t>(65536u, cparams.n_ctx_seq);
+        init_req = std::max<uint32_t>(init_req, std::max<uint32_t>(256u, cparams.n_ubatch));
+        // keep compact QSA indexer active (>= 8192 cells) when QSA kpool=4 is used
+        if (hparams.indexer_kpool == 4 && hparams.indexer_kpool_row == 2 && cparams.n_ctx_seq >= 8192u) {
+            init_req = std::max<uint32_t>(init_req, 8192u);
+        }
+        init_req = std::min<uint32_t>(cparams.n_ctx_seq, GGML_PAD(init_req, 256u));
+        if (init_req >= cparams.n_ctx_seq) {
+            LLAMA_LOG_WARN("%s: effective n_ctx_initial (%u) >= n_ctx_seq (%u); disabling dynamic KV grow\n",
+                    __func__, init_req, cparams.n_ctx_seq);
+            cparams.n_ctx_initial = cparams.n_ctx_seq;
+            cparams.kv_grow       = false;
+        } else {
+            cparams.n_ctx_initial = init_req;
+        }
+    } else {
+        cparams.n_ctx_initial = cparams.n_ctx_seq;
+    }
+
     LLAMA_LOG_INFO("%s: n_seq_max             = %u\n",   __func__, cparams.n_seq_max);
     LLAMA_LOG_INFO("%s: n_ctx                 = %u\n",   __func__, cparams.n_ctx);
     LLAMA_LOG_INFO("%s: n_ctx_seq             = %u\n",   __func__, cparams.n_ctx_seq);
@@ -644,6 +689,19 @@ llama_context::llama_context(
         if (!cparams.kv_offload_dir.empty() && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT && params.ctx_other == nullptr &&
                 (!memory || memory->n_layers_in_file() == 0)) {
             throw std::runtime_error(std::string("kv_offload_dir is not supported for ") + llm_arch_name(model.arch));
+        }
+
+        if (cparams.kv_grow) {
+            const uint32_t kv_size_cur = memory ? memory->get_kv_size() : 0;
+            if (!memory || kv_size_cur == 0 || kv_size_cur >= cparams.n_ctx_seq) {
+                LLAMA_LOG_WARN("%s: dynamic KV grow is not supported for this model/memory type; disabling dynamic KV grow\n", __func__);
+                cparams.kv_grow       = false;
+                cparams.n_ctx_initial = cparams.n_ctx_seq;
+            } else {
+                memory->set_kv_size_max(cparams.n_ctx_seq);
+                LLAMA_LOG_INFO("%s: n_ctx_initial         = %u (dynamic KV grow enabled, ceiling %u)\n",
+                        __func__, kv_size_cur, cparams.n_ctx_seq);
+            }
         }
     }
 
@@ -1280,6 +1338,12 @@ void llama_context::sched_reserve() {
     // without it that layout costs a full V transpose per layer and token, so recreate the (still empty) memory
     if (fa_auto_disabled && memory) {
         LLAMA_LOG_INFO("%s: flash attention disabled, recreating the memory with transposed V\n", __func__);
+        if (cparams.kv_grow) {
+            LLAMA_LOG_WARN("%s: flash attention auto-disabled; disabling dynamic KV grow and recreating at full n_ctx_seq (%u)\n",
+                    __func__, cparams.n_ctx_seq);
+            cparams.kv_grow       = false;
+            cparams.n_ctx_initial = cparams.n_ctx_seq;
+        }
         mctx.reset();
         memory.reset();
         memory.reset(model.create_memory(params_mem, cparams));
@@ -2972,6 +3036,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     sched_reserve();
 
     bool did_optimize = false;
+    bool did_grow     = false;
 
     // handle any pending shifts/copies
     memory_update(false);
@@ -3003,6 +3068,34 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                             LLAMA_LOG_DEBUG("%s: retrying batch size %d after cache optimization\n", __func__, balloc->get_n_tokens());
 
                             continue;
+                        }
+                    }
+
+                    if (cparams.kv_grow && !did_grow && memory) {
+                        did_grow = true;
+                        const uint32_t cur_size = memory->get_kv_size();
+                        if (cur_size > 0 && cur_size < cparams.n_ctx_seq) {
+                            const uint32_t n_tok = (uint32_t) std::max<int32_t>(1, balloc->get_n_tokens());
+                            const uint32_t min_needed = (cur_size <= cparams.n_ctx_seq - n_tok) ? (cur_size + n_tok) : cparams.n_ctx_seq;
+                            const uint32_t target = llama_kv_calc_grow_target(cur_size, min_needed, cparams.n_ctx_seq);
+
+                            LLAMA_LOG_INFO("%s: growing KV cache %u -> %u cells (ceiling %u) for batch of %d tokens\n",
+                                    __func__, cur_size, target, cparams.n_ctx_seq, balloc->get_n_tokens());
+
+                            synchronize();
+                            if (memory->resize(target)) {
+                                try {
+                                    sched_need_reserve = true;
+                                    sched_reserve();
+                                } catch (const std::exception & e) {
+                                    sched_need_reserve = true;
+                                    LLAMA_LOG_ERROR("%s: sched_reserve failed after KV grow: %s\n", __func__, e.what());
+                                    return -2;
+                                }
+                                continue;
+                            }
+
+                            LLAMA_LOG_WARN("%s: failed to grow KV cache %u -> %u cells\n", __func__, cur_size, target);
                         }
                     }
 
@@ -5062,6 +5155,23 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     return io.n_bytes();
 }
 
+namespace {
+
+// ensure sched_reserve runs even if state_read throws after growing the KV buffers
+struct llama_kv_reserve_guard {
+    const llama_memory_i * mem;
+    uint32_t before;
+    bool & need_reserve;
+
+    ~llama_kv_reserve_guard() {
+        if (mem && mem->get_kv_size() != before) {
+            need_reserve = true;
+        }
+    }
+};
+
+} // namespace
+
 size_t llama_context::state_read_data(llama_io_read_i & io) {
     LLAMA_LOG_DEBUG("%s: reading state\n", __func__);
 
@@ -5082,6 +5192,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     if (memory) {
         LLAMA_LOG_DEBUG("%s: - reading memory module\n", __func__);
 
+        llama_kv_reserve_guard guard { memory.get(), memory->get_kv_size(), sched_need_reserve };
         memory->state_read(io);
     }
 
@@ -5098,6 +5209,7 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
 
 size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
     if (memory) {
+        llama_kv_reserve_guard guard { memory.get(), memory->get_kv_size(), sched_need_reserve };
         memory->state_read(io, seq_id, flags);
     }
 
@@ -5457,6 +5569,8 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.n_ctx_initial               =*/ 0,
+        /*.kv_grow                     =*/ false,
     };
 
     return result;
@@ -6011,6 +6125,14 @@ bool llama_memory_can_shift(llama_memory_t mem) {
     }
 
     return mem->get_can_shift();
+}
+
+uint32_t llama_memory_kv_size(llama_memory_t mem) {
+    if (!mem) {
+        return 0;
+    }
+
+    return mem->get_kv_size();
 }
 
 // llama state API

@@ -990,6 +990,13 @@ struct server_slot {
             {"is_processing", is_processing()},
         };
 
+        if (ctx_tgt) {
+            const uint32_t n_ctx_alloc = llama_memory_kv_size(llama_get_memory(ctx_tgt));
+            if (n_ctx_alloc > 0) {
+                res["n_ctx_allocated"] = n_ctx_alloc;
+            }
+        }
+
         const auto & ptask = task ? task : task_prev;
 
         if (ptask) {
@@ -1329,7 +1336,20 @@ public:
         metrics.reset_bucket();
     }
 
+    uint32_t get_n_ctx_allocated() const {
+        return n_ctx_allocated.load(std::memory_order_acquire);
+    }
+
 private:
+    // updated only on the server task loop so HTTP worker threads can read it safely during sleep transitions
+    std::atomic<uint32_t> n_ctx_allocated{0};
+
+    void update_n_ctx_allocated() {
+        n_ctx_allocated.store(
+            ctx_tgt ? llama_memory_kv_size(llama_get_memory(ctx_tgt)) : 0u,
+            std::memory_order_release);
+    }
+
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
 
@@ -1815,6 +1835,7 @@ private:
 
     void destroy() {
         flush_prompt_cache();
+        n_ctx_allocated.store(0u, std::memory_order_release);
 
         spec.reset();
         spec_init.reset();
@@ -2002,6 +2023,8 @@ private:
             SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
             return false;
         }
+
+        update_n_ctx_allocated();
 
         // Patch 0075 + 0080: enable single-sync deferred eval callback mode by default
         // (42 mid-graph Metal GPU syncs -> 1 post-graph sync; set LLAMA_TELEMETRY_SYNC_LEGACY=1 to A/B compare)
@@ -4039,6 +4062,7 @@ private:
             queue_tasks.yield_to_queue([&]() {
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, cbatch.get());
             });
+            update_n_ctx_allocated();
             if (ret != 0) {
                 SLT_WRN(slot, "idle <think>-strip compaction decode failed (ret=%d); aborting cleanly\n", ret);
                 ic.clear();
@@ -4488,6 +4512,7 @@ private:
                     // the task is not deferred past this point
                     if (plan.update_cache && prompt_cache) {
                         update_prompt_cache(*slot, task);
+                        update_n_ctx_allocated();
                     }
 
                     const auto donor = find_donor(*slot, task);
@@ -4751,6 +4776,7 @@ private:
                             packed.resize(std::max<size_t>(1, n_packed));
                             nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, packed.data(), packed.size(), &n_packed);
                         }
+                        update_n_ctx_allocated();
                         if (nread == 0) {
                             throw std::runtime_error("No available space in KV cache or invalid slot save file");
                         }
@@ -4769,6 +4795,7 @@ private:
                         slot->prompt.clear();
                         slot->prompt.tokens = std::move(restored);
                     } catch (const std::exception & err) {
+                        update_n_ctx_allocated();
                         slot->prompt_clear();
                         send_error(task, std::string("Unable to restore slot: ") + err.what(), ERROR_TYPE_INVALID_REQUEST);
                         break;
@@ -6375,7 +6402,9 @@ private:
                                     const auto & cur = *reuse.ckpt;
 
                                     // restore the context checkpoint
-                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    const bool ok_tgt = cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                    update_n_ctx_allocated();
+                                    if (!ok_tgt ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
@@ -6892,6 +6921,7 @@ private:
                 llama_synchronize(ctx_tgt);
             }
         });
+        update_n_ctx_allocated();
         if (tel_tap) {
             telemetry.end_batch();
         }
@@ -7970,7 +8000,7 @@ static json get_res_models(const server_context_meta & meta) {
     };
 }
 
-static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping) {
+static json get_res_props(const server_context_meta & meta, const common_params & params, bool is_sleeping, uint32_t n_ctx_allocated = 0) {
     // note: do NOT use ctx_server here, otherwise it's not possible to use this during sleep
 
     task_params tparams;
@@ -8008,6 +8038,10 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "is_sleeping",                 is_sleeping },
         { "cors_proxy_enabled",          params.ui_mcp_proxy },
     };
+
+    if (n_ctx_allocated > 0) {
+        props["n_ctx_allocated"] = n_ctx_allocated;
+    }
 
     if (!params.server_connect_code.empty()) {
         props["connect_code"] = params.server_connect_code;
@@ -8208,7 +8242,7 @@ void server_routes::init_routes() {
             std::unique_lock<std::mutex> lock(mutex_cache);
             res->ok(cached_props);
         } else {
-            res->ok(get_res_props(*meta, params, false));
+            res->ok(get_res_props(*meta, params, false, ctx_server.get_n_ctx_allocated()));
         }
         return res;
     };

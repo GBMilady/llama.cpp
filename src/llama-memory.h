@@ -3,6 +3,7 @@
 #include "llama.h"
 #include "llama-graph.h"
 
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <functional>
@@ -165,6 +166,31 @@ struct llama_memory_i {
     virtual llama_qsa_cold_kv * get_qsa_cold() const { return nullptr; }
     virtual bool state_write_qsa_ckpt(llama_io_write_i & /*io*/, llama_seq_id /*seq_id*/) const { return false; }
     virtual bool state_read_qsa_ckpt (llama_io_read_i  & /*io*/, llama_seq_id /*seq_id*/) { return false; }
+
+    // Dynamic grow-on-demand KV cache hooks
+    virtual bool     resize         (uint32_t /*new_kv_size*/) { return false; }
+    virtual uint32_t get_kv_size    () const                   { return 0; }
+    virtual void     set_kv_size_max(uint32_t /*max_kv_size*/) {}
 };
+
+// compute next KV cache capacity by doubling from cur until >= req, padded to 256 and clamped to ceiling
+static inline uint32_t llama_kv_calc_grow_target(uint32_t cur, uint32_t req, uint32_t ceiling) {
+    if (ceiling == 0) {
+        return 0;
+    }
+
+    uint32_t target = std::max<uint32_t>(cur, 256u);
+    if (target > ceiling) {
+        target = ceiling;
+    }
+
+    const uint32_t needed = std::min(req, ceiling);
+    while (target < needed && target < ceiling) {
+        target = (target <= ceiling / 2u) ? (target * 2u) : ceiling;
+    }
+
+    const uint32_t padded = (target <= UINT32_MAX - 255u) ? GGML_PAD(target, 256u) : UINT32_MAX;
+    return std::min(ceiling, padded);
+}
 
 using llama_memory_ptr = std::unique_ptr<llama_memory_i>;

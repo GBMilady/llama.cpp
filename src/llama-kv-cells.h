@@ -120,6 +120,26 @@ public:
         reset();
     }
 
+    // Non-destructive grow: appends empty cells [old_size, n_new) while preserving all existing cell metadata
+    void grow(uint32_t n_new) {
+        const uint32_t n_old = pos.size();
+        if (n_new <= n_old) {
+            return;
+        }
+
+        pos.resize(n_new, -1);
+        ext.resize(n_new);
+        shift.resize(n_new, 0);
+        seq.resize(n_new);
+
+        const size_t n_words = (n_new + 63)/64;
+        for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+            if (!seq_bits[s].empty()) {
+                seq_bits[s].resize(n_words, 0);
+            }
+        }
+    }
+
     bool is_empty(uint32_t i) const {
         assert(i < pos.size());
         assert((pos[i] < 0 && pos[i] == -1) || pos[i] >= 0);

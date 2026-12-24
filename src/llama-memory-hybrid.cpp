@@ -226,6 +226,19 @@ llama_memory_recurrent * llama_memory_hybrid::get_mem_recr() const {
     return mem_recr.get();
 }
 
+bool llama_memory_hybrid::resize(uint32_t new_kv_size) {
+    // Only mem_attn scales with kv_size; mem_recr is sized solely by n_seq_max and stays untouched.
+    return mem_attn->resize(new_kv_size);
+}
+
+uint32_t llama_memory_hybrid::get_kv_size() const {
+    return mem_attn->get_kv_size();
+}
+
+void llama_memory_hybrid::set_kv_size_max(uint32_t max_kv_size) {
+    mem_attn->set_kv_size_max(max_kv_size);
+}
+
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_status status) : status(status) {}
 
 llama_memory_hybrid_context::llama_memory_hybrid_context(llama_memory_hybrid * mem) :

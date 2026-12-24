@@ -482,6 +482,27 @@ void dequantize_q2_K(device const block_q2_K *xb, short il, thread type4x4 & reg
     }
 }
 
+// Patch 0097: Vectorized 128-bit packed_uint4 + FP16 magic-bias half2 FMA Q2_K dequantizer (parity with Q4_K)
+template <>
+inline void dequantize_q2_K<half4x4>(device const block_q2_K * xb, short il, thread half4x4 & reg) {
+    const uint sc      = xb->scales[il];
+    const half dl      = xb->d    * (as_type<half>(ushort(0x6400u | (sc & 0xFu))) - 1024.0h);
+    const half ml      = xb->dmin * (as_type<half>(ushort(0x6400u | (sc >> 4)))   - 1024.0h);
+    const uint q_shift = uint(il & 6); // 2 * ((il >> 1) & 3) in {0, 2, 4, 6}
+
+    // sizeof(block_q2_K) == 84 (4-byte aligned), qs offset == 16 -> 4-byte aligned packed_uint4 load
+    const uint4 qv = uint4(*(device const packed_uint4 *)(xb->qs + 32*(il >> 3) + 16*(il & 1)));
+
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uint w = qv[i];
+        const half2 h02 = as_type<half2>(((w >> q_shift)       & 0x00030003u) | 0x64006400u) - half2(1024.0h);
+        const half2 h13 = as_type<half2>(((w >> (q_shift + 8)) & 0x00030003u) | 0x64006400u) - half2(1024.0h);
+        const half2 r02 = fma(h02, dl, -ml);
+        const half2 r13 = fma(h13, dl, -ml);
+        reg[i] = half4(r02.x, r13.x, r02.y, r13.y);
+    }
+}
+
 template <typename type4x4>
 void dequantize_q3_K(device const block_q3_K *xb, short il, thread type4x4 & reg) {
     const half d_all = xb->d;
@@ -508,6 +529,47 @@ void dequantize_q3_K(device const block_q3_K *xb, short il, thread type4x4 & reg
 
     for (int i = 0; i < 16; ++i) {
         reg[i/4][i%4] = (typename value_type<type4x4>::type) (dl * (q[i] & mask) - (h[i] & m ? 0 : ml));
+    }
+}
+
+// Patch 0097: Vectorized 2-byte-aligned packed_ushort4 + branchless FP16 magic-bias Q3_K dequantizer
+template <>
+inline void dequantize_q3_K<half4x4>(device const block_q3_K * xb, short il, thread half4x4 & reg) {
+    const uint s_lo = (il < 8) ? (uint(xb->scales[il & 7]) & 0x0Fu) : (uint(xb->scales[il & 7]) >> 4);
+    const uint s_hi = (uint(xb->scales[8 + (il & 3)]) >> (2 * (il >> 2))) & 0x03u;
+    const uint sc_u = s_lo | (s_hi << 4);
+    const half dl   = xb->d * (as_type<half>(ushort(0x6400u | sc_u)) - 1056.0h);
+
+    const uint q_shift = uint(il & 6);
+    const uint h_shift = uint(il >> 1);
+
+    // sizeof(block_q3_K) == 110 (2-byte aligned on odd blocks) -> use 2-byte-aligned packed_ushort4 loads
+    device const ushort * qp = (device const ushort *)(xb->qs    + 32*(il >> 3) + 16*(il & 1));
+    device const ushort * hp = (device const ushort *)(xb->hmask + 16*(il & 1));
+    const ushort4 q0 = ushort4(*(device const packed_ushort4 *)(qp + 0));
+    const ushort4 q1 = ushort4(*(device const packed_ushort4 *)(qp + 4));
+    const ushort4 h0 = ushort4(*(device const packed_ushort4 *)(hp + 0));
+    const ushort4 h1 = ushort4(*(device const packed_ushort4 *)(hp + 4));
+
+    const uint4 qw = uint4(
+        uint(q0[0]) | (uint(q0[1]) << 16),
+        uint(q0[2]) | (uint(q0[3]) << 16),
+        uint(q1[0]) | (uint(q1[1]) << 16),
+        uint(q1[2]) | (uint(q1[3]) << 16));
+    const uint4 hw = uint4(
+        uint(h0[0]) | (uint(h0[1]) << 16),
+        uint(h0[2]) | (uint(h0[3]) << 16),
+        uint(h1[0]) | (uint(h1[1]) << 16),
+        uint(h1[2]) | (uint(h1[3]) << 16));
+
+    FOR_UNROLL (int i = 0; i < 4; ++i) {
+        const uint q = qw[i];
+        const uint h = hw[i];
+        const uint v02 = ((q >> q_shift)       & 0x00030003u) | (((h >> h_shift)       & 0x00010001u) << 2);
+        const uint v13 = ((q >> (q_shift + 8)) & 0x00030003u) | (((h >> (h_shift + 8)) & 0x00010001u) << 2);
+        const half2 r02 = (as_type<half2>(v02 | 0x64006400u) - half2(1028.0h)) * dl;
+        const half2 r13 = (as_type<half2>(v13 | 0x64006400u) - half2(1028.0h)) * dl;
+        reg[i] = half4(r02.x, r13.x, r02.y, r13.y);
     }
 }
 

@@ -4457,7 +4457,13 @@ static int ggml_metal_op_mul_mat_id_impl(ggml_metal_op_t ctx, int idx) {
                 return 3;
             }
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_id_q4_K_gate_up_swiglu(lib);
+            ggml_metal_pipeline_with_params pipeline;
+            switch (m_gate->src[0]->type) {
+                case GGML_TYPE_Q4_K: pipeline = ggml_metal_library_get_pipeline_mul_mv_id_q4_K_gate_up_swiglu(lib); break;
+                case GGML_TYPE_Q3_K: pipeline = ggml_metal_library_get_pipeline_mul_mv_id_q3_K_gate_up_swiglu(lib); break;
+                case GGML_TYPE_Q2_K: pipeline = ggml_metal_library_get_pipeline_mul_mv_id_q2_K_gate_up_swiglu(lib); break;
+                default: GGML_ABORT("unsupported quant type in fused mul_mv_id gate+up+swiglu");
+            }
             ggml_metal_encoder_set_pipeline(enc, pipeline);
             ggml_metal_encoder_set_bytes (enc, &args, sizeof(args), 0);
             ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(m_gate->src[0]), 1);

@@ -893,6 +893,14 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_q4_K_g
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_mul_mv_id_q4_K_f32_gate_up_swiglu");
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_q3_K_gate_up_swiglu(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_mul_mv_id_q3_K_f32_gate_up_swiglu");
+}
+
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_q2_K_gate_up_swiglu(ggml_metal_library_t lib) {
+    return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_mul_mv_id_q2_K_f32_gate_up_swiglu");
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_id_grp_q4_K_gate_up_swiglu(ggml_metal_library_t lib) {
     return ggml_metal_library_get_pipeline_bp_simple(lib, "kernel_mul_mv_id_grp_q4_K_f32_gate_up_swiglu");
 }

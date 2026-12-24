@@ -1315,7 +1315,10 @@ static bool ggml_metal_fusion_check_mul_mat_id_gate_up_swiglu(
     if (!w0 || !w1 || !x || !ids) {
         return false;
     }
-    if (w0->type != GGML_TYPE_Q4_K || w1->type != GGML_TYPE_Q4_K ||
+    const bool supported_w =
+        (w0->type == GGML_TYPE_Q4_K || w0->type == GGML_TYPE_Q3_K || w0->type == GGML_TYPE_Q2_K) &&
+        w0->type == w1->type;
+    if (!supported_w ||
         x->type  != GGML_TYPE_F32  || ids->type != GGML_TYPE_I32 ||
         m0->type != GGML_TYPE_F32  || m1->type  != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
         return false;

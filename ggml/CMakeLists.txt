@@ -348,6 +348,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-webgpu.h
     include/ggml-zendnn.h
     include/ggml-ane.h
+    include/ggml-amx-genlut.h
     include/ggml-openvino.h
     include/gguf.h)
 

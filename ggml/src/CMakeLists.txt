@@ -205,10 +205,16 @@ add_library(ggml-base
 if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
     find_library(GGML_ANE_FOUNDATION_FRAMEWORK Foundation REQUIRED)
     find_library(GGML_ANE_IOSURFACE_FRAMEWORK  IOSurface  REQUIRED)
-    target_sources(ggml-base PRIVATE ../include/ggml-ane.h ggml-ane.mm)
+    target_sources(ggml-base PRIVATE
+        ../include/ggml-ane.h ggml-ane.mm
+        ../include/ggml-amx-genlut.h ggml-amx-genlut.cpp
+    )
     set_source_files_properties(ggml-ane.mm PROPERTIES
         LANGUAGE CXX
         COMPILE_FLAGS "-x objective-c++ -fobjc-arc -Wno-pedantic"
+    )
+    set_source_files_properties(ggml-amx-genlut.cpp PROPERTIES
+        COMPILE_FLAGS "-Wno-pedantic"
     )
     target_link_libraries(ggml-base PRIVATE
         ${GGML_ANE_FOUNDATION_FRAMEWORK}

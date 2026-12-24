@@ -1,6 +1,7 @@
 #include "ggml.h"
 #include "ggml-impl.h"
 #include "ggml-ane.h"
+#include "ggml-amx-genlut.h"
 #include "ggml-blas.h"
 #include "ggml-backend-impl.h"
 
@@ -129,6 +130,12 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
                 return;
             }
         }
+    }
+    if (ggml_amx_genlut_available() &&
+        (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q4_K) &&
+        src1->type == GGML_TYPE_F32 &&
+        ggml_amx_genlut_mul_mat_f32(dst, 0)) {
+        return;
     }
 #endif
 

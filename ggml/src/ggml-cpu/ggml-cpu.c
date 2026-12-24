@@ -3,6 +3,7 @@
 
 #include "ggml-backend-impl.h"
 #include "ggml-backend.h"
+#include "ggml-amx-genlut.h"
 #include "traits.h"
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
@@ -1356,6 +1357,38 @@ void ggml_compute_forward_mul_mat(
         ggml_compute_forward_mul_mat_scale(params, dst);
         return;
     }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!params->use_ref && ggml_amx_genlut_cpu_eligible(dst)) {
+        if (params->nth <= 1 || params->threadpool == NULL) {
+            if (ggml_amx_genlut_mul_mat_plane_f32(
+                    src0->type, src0->data, src0->nb[1],
+                    src0->ne[0], src0->ne[1],
+                    (const float *) src1->data, (int64_t) (src1->nb[1] / sizeof(float)),
+                    (float *) dst->data, (int64_t) (dst->nb[1] / sizeof(float)),
+                    src1->ne[1], 1)) {
+                ggml_compute_forward_mul_mat_scale(params, dst);
+                return;
+            }
+        } else {
+            if (params->ith == 0) {
+                ggml_amx_genlut_cpu_begin(params->threadpool, dst);
+            }
+            ggml_barrier(params->threadpool);
+            ggml_amx_genlut_cpu_pack(params->threadpool, dst, params->ith, params->nth);
+            ggml_barrier(params->threadpool);
+            const bool amx_ok = ggml_amx_genlut_cpu_compute(params->threadpool, dst, params->ith, params->nth);
+            ggml_barrier(params->threadpool);
+            if (params->ith == 0) {
+                ggml_amx_genlut_cpu_end(params->threadpool);
+            }
+            if (amx_ok) {
+                ggml_compute_forward_mul_mat_scale(params, dst);
+                return;
+            }
+        }
+    }
+#endif
 
     GGML_TENSOR_BINARY_OP_LOCALS
 

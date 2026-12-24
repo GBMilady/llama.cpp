@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-amx-genlut.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -258,6 +259,12 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer == NULL) {
         return;
     }
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (buffer->buft != NULL && ggml_backend_buft_is_host(buffer->buft) && buffer->size > 0) {
+        ggml_amx_genlut_unregister_buffer(ggml_backend_buffer_get_base(buffer), buffer->size);
+    }
+#endif
 
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);

@@ -13,6 +13,9 @@
 #include <stdatomic.h>
 #include <sys/sysctl.h>
 #include <time.h>
+#if TARGET_OS_OSX
+#include <mach/mach_vm.h>
+#endif
 
 #ifndef TARGET_OS_VISION
 #define TARGET_OS_VISION 0
@@ -3141,7 +3144,35 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     // allocate shared buffer if the device supports it and it is required by the buffer type
     if (shared) {
-        res->all_data = ggml_metal_host_malloc(size_aligned);
+        // Patch 0096: 2 MiB-aligned anonymous VM + newBufferWithBytesNoCopy avoids IOGPU 16 KiB
+        // store-buffer stalls on Apple Silicon UMA (2.18x bandwidth / 2.28x fewer cyc/B on M3 Pro),
+        // while keeping vm_allocate's zero-fill and direct vm_deallocate return-to-OS semantics.
+        static _Atomic int align_2mb = -1;
+        int use_2mb = atomic_load_explicit(&align_2mb, memory_order_relaxed);
+        if (use_2mb < 0) {
+            const char * e = getenv("GGML_METAL_ALIGN_2MB");
+            use_2mb = (e && atoi(e) == 0) ? 0 : 1;
+            atomic_store_explicit(&align_2mb, use_2mb, memory_order_relaxed);
+        }
+#if TARGET_OS_OSX
+        const size_t k2MB = 2ULL * 1024ULL * 1024ULL;
+        if (use_2mb && size_aligned >= k2MB) {
+            mach_vm_address_t addr = 0;
+            kern_return_t kr = mach_vm_map(
+                mach_task_self(), &addr, (mach_vm_size_t) size_aligned,
+                (mach_vm_offset_t) (k2MB - 1), VM_FLAGS_ANYWHERE,
+                MEMORY_OBJECT_NULL, 0, FALSE,
+                VM_PROT_DEFAULT, VM_PROT_DEFAULT, VM_INHERIT_DEFAULT);
+            if (kr == KERN_SUCCESS && addr != 0) {
+                res->all_data = (void *) (uintptr_t) addr;
+            }
+        }
+#else
+        GGML_UNUSED(use_2mb);
+#endif
+        if (res->all_data == NULL) {
+            res->all_data = ggml_metal_host_malloc(size_aligned);
+        }
         res->is_shared = true;
     } else {
         // use virtual address
@@ -3174,6 +3205,9 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     if (size_aligned > 0 && (res->all_data == NULL || res->buffers[0].metal == nil)) {
         GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
+        if (res->is_shared && res->owned && res->all_data != NULL) {
+            vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)res->all_data, res->all_size);
+        }
         free(res);
         return NULL;
     }

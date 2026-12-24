@@ -137,6 +137,13 @@ GGML_API void ggml_ane_shutdown(void);
 // Prints cumulative ANE telemetry if GGML_ANE_STATS=1.
 GGML_API void ggml_ane_print_stats(void);
 
+// Zero-CPU-bounce Metal <-> ANE hardware SharedEvent bridge:
+// Wraps a [MTLSharedEventHandle eventPort] Mach port into a retained IOSurfaceSharedEvent
+// for direct AGX <-> H15 ANE hardware signaling without CPU bounce.
+GGML_API void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port);
+GGML_API void   ggml_ane_shared_event_release(void * io_ev);
+GGML_API bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms);
+
 #else
 
 static inline bool ggml_ane_available(void) { return false; }
@@ -269,6 +276,11 @@ static inline bool ggml_ane_swiglu_ffn_submit_async(
 static inline void ggml_ane_async_barrier(void) {}
 static inline void ggml_ane_shutdown(void) {}
 static inline void ggml_ane_print_stats(void) {}
+static inline void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port) { (void) mach_port; return NULL; }
+static inline void   ggml_ane_shared_event_release(void * io_ev) { (void) io_ev; }
+static inline bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms) {
+    (void) io_ev; (void) value; (void) timeout_ms; return false;
+}
 
 #endif
 

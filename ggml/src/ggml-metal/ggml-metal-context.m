@@ -181,6 +181,8 @@ struct ggml_metal {
     MTLSharedEventListener * ane_listener;
     dispatch_queue_t         ane_listen_q;
     uint64_t                 ane_event_seq;
+    float                  * ane_staging;
+    size_t                   ane_staging_bytes;
 
     // UMA zero-blit deferred get_tensor_async queue (flushed on synchronize after GPU completes)
     struct {
@@ -302,10 +304,12 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->cmd_buf_last = nil;
 
-        res->ane_event     = nil;
-        res->ane_listener  = nil;
-        res->ane_listen_q  = nil;
-        res->ane_event_seq = 0;
+        res->ane_event         = nil;
+        res->ane_listener      = nil;
+        res->ane_listen_q      = nil;
+        res->ane_event_seq     = 0;
+        res->ane_staging       = NULL;
+        res->ane_staging_bytes = 0;
 
         res->pipelines_ext = ggml_metal_pipelines_init();
 
@@ -353,6 +357,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
     if (ctx->ane_listen_q) {
         dispatch_release(ctx->ane_listen_q);
         ctx->ane_listen_q = nil;
+    }
+    if (ctx->ane_staging) {
+        free(ctx->ane_staging);
+        ctx->ane_staging = NULL;
+        ctx->ane_staging_bytes = 0;
     }
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
@@ -878,11 +887,18 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         wait_job[jobs[k].wait_idx] = k;
     }
 
-    // Separate private staging buffers per layer so ANE never writes into ggml_gallocr-aliased
-    // job.out->data while GPU moe_out is still using that scratch memory!
-    // At wait_idx (after moe_out finishes and job.out->data is exclusively live), GPU signals sig_copy,
-    // host waits on ANE completion semaphore (already done ~6ms earlier!), copies staging -> job.out->data
-    // (~25 us), and signals sig_out for the GPU consumer!
+    // Reuse ONE persistent staging buffer across sequential layers (0 malloc/free/page-faults per layer!)
+    size_t max_staging = 0;
+    for (int k = 0; k < n_jobs; ++k) {
+        size_t nb = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
+        if (nb > max_staging) max_staging = nb;
+    }
+    if (ctx->ane_staging_bytes < max_staging) {
+        free(ctx->ane_staging);
+        ctx->ane_staging = (float *) malloc(max_staging);
+        ctx->ane_staging_bytes = max_staging;
+    }
+
     uint64_t * sig_in   = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
     uint64_t * sig_copy = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
     uint64_t * sig_out  = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
@@ -896,7 +912,7 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         st->done_val = sig_out[k];
         st->sem      = dispatch_semaphore_create(0);
         st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
-        st->staging  = (float *) malloc(st->n_bytes);
+        st->staging  = ctx->ane_staging;
         st->dst_out  = (float *) jobs[k].out->data;
         job_states[k] = st;
     }
@@ -920,7 +936,6 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                 dispatch_semaphore_wait(st->sem, DISPATCH_TIME_FOREVER);
                 memcpy(st->dst_out, st->staging, st->n_bytes);
                 st->ev.signaledValue = st->done_val;
-                free(st->staging);
                 dispatch_release(st->sem);
                 [st->ev release];
                 free(st);
@@ -1070,7 +1085,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
                 n_ffn++;
             }
         }
-        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 16, df2_mode)) {
+        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 32, df2_mode)) {
             free(skip);
             free(exec_map);
             return false;
@@ -1091,7 +1106,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
             } else {
                 ggml_ane_swiglu_ffn_f32(j->w0, j->w1, j->w2,
                                         (const float *) j->x->data, (float *) j->out->data,
-                                        j->x->ne[1], 16, df2_mode);
+                                        j->x->ne[1], 32, df2_mode);
             }
             i++;
             continue;

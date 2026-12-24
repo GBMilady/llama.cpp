@@ -2,6 +2,7 @@
 #include "models/models.h"
 
 #include "ggml.h"
+#include "ggml-ane.h"
 #include "ggml-cpp.h"
 #include "ggml-backend.h"
 
@@ -421,6 +422,56 @@ ggml_tensor * mtmd_graph::build_norm(
     return cur;
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+static void mtmd_ane_gelu_mlp_cb(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    (void) nth;
+    if (ith != 0) return;
+    const struct ggml_tensor * cur  = dst->src[0];
+    const struct ggml_tensor * up   = dst->src[1];
+    const struct ggml_tensor * down = dst->src[2];
+    const int32_t flags = (int32_t) (intptr_t) userdata;
+    int sidx = 3;
+    const struct ggml_tensor * up_b   = (flags & 1) ? dst->src[sidx++] : nullptr;
+    const struct ggml_tensor * down_b = (flags & 2) ? dst->src[sidx++] : nullptr;
+
+    if (ggml_ane_gelu_mlp_f32(up, up_b, down, down_b,
+                              (const float *) cur->data, (float *) dst->data,
+                              cur->ne[1], 256)) {
+        return;
+    }
+
+    // Safe CPU fallback if ANE is unavailable or circuit-broken
+    const int64_t N = cur->ne[1], K = up->ne[0], H = up->ne[1], O = down->ne[1];
+    const float * x = (const float *) cur->data;
+    float * y = (float *) dst->data;
+    std::vector<float> row_w((size_t) std::max(K, H));
+    std::vector<float> mid((size_t) N * (size_t) H, 0.0f);
+    std::vector<float> bu((size_t) H, 0.0f), bd((size_t) O, 0.0f);
+    if (up_b)   ggml_get_type_traits(up_b->type)->to_float(up_b->data, bu.data(), H);
+    if (down_b) ggml_get_type_traits(down_b->type)->to_float(down_b->data, bd.data(), O);
+    const auto * tr_u = ggml_get_type_traits(up->type);
+    for (int64_t h = 0; h < H; ++h) {
+        tr_u->to_float((const uint8_t *) up->data + (size_t) h * up->nb[1], row_w.data(), K);
+        for (int64_t n = 0; n < N; ++n) {
+            float acc = bu[(size_t) h];
+            const float * xn = x + n * K;
+            for (int64_t k = 0; k < K; ++k) acc += xn[k] * row_w[(size_t) k];
+            mid[(size_t) n * (size_t) H + (size_t) h] = 0.5f * acc * (1.0f + std::tanhf(0.7978845608f * (acc + 0.044715f * acc * acc * acc)));
+        }
+    }
+    const auto * tr_d = ggml_get_type_traits(down->type);
+    for (int64_t o = 0; o < O; ++o) {
+        tr_d->to_float((const uint8_t *) down->data + (size_t) o * down->nb[1], row_w.data(), H);
+        for (int64_t n = 0; n < N; ++n) {
+            float acc = bd[(size_t) o];
+            const float * mn = mid.data() + n * H;
+            for (int64_t h = 0; h < H; ++h) acc += mn[h] * row_w[(size_t) h];
+            y[n * O + o] = acc;
+        }
+    }
+}
+#endif
+
 ggml_tensor * mtmd_graph::build_ffn(
         ggml_tensor * cur,
         ggml_tensor * up,
@@ -431,6 +482,44 @@ ggml_tensor * mtmd_graph::build_ffn(
         ggml_tensor * down_b,
         ffn_op_type type_op,
         int il) const {
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Hardware-fused single-dispatch MIL GeLU MLP on Apple H15 ANE:
+    // Fuses up(+bias) -> gelu_tanh -> down(+bias) into 1 ANE dispatch (eliminates 4304-wide CPU GELU & pack/unpack!)
+    if (type_op == FFN_GELU && !gate && up && down &&
+        cur->type == GGML_TYPE_F32 && cur->ne[2] == 1 && cur->ne[3] == 1 &&
+        cur->ne[1] >= 64 && up->ne[0] >= 512 && up->ne[1] >= 512 &&
+        up->ne[2] == 1 && up->ne[3] == 1 && down->ne[2] == 1 && down->ne[3] == 1 &&
+        up->data != nullptr && down->data != nullptr &&
+        up->buffer != nullptr && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(up->buffer)) &&
+        ggml_ane_available()) {
+        static int ane_mm_fused = -1;
+        if (ane_mm_fused < 0) {
+            const char * ev = std::getenv("GGML_ANE_MMPROJ");
+            const bool mm_on = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0) : true;
+            const char * fv = std::getenv("GGML_ANE_MMPROJ_FUSED");
+            const bool f_on = (fv && fv[0] != '\0') ? (std::atoi(fv) != 0) : true;
+            ane_mm_fused = (mm_on && f_on) ? 1 : 0;
+        }
+        if (ane_mm_fused > 0) {
+            if (!ggml_is_contiguous(cur)) {
+                cur = ggml_cont(ctx0, cur);
+            }
+            ggml_tensor * args[5];
+            int n_args = 0;
+            int32_t flags = 0;
+            args[n_args++] = cur;
+            args[n_args++] = up;
+            args[n_args++] = down;
+            if (up_b)   { args[n_args++] = up_b;   flags |= 1; }
+            if (down_b) { args[n_args++] = down_b; flags |= 2; }
+            ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, down->ne[1], cur->ne[1], 1, 1,
+                                               args, n_args, mtmd_ane_gelu_mlp_cb, 1, (void *) (intptr_t) flags);
+            cb(out, "ffn_ane_gelu_mlp", il);
+            return out;
+        }
+    }
+#endif
 
     ggml_tensor * tmp = up ? build_mm(up, cur) : cur;
     cb(tmp, "ffn_up", il);

@@ -30,6 +30,28 @@ GGML_API void ggml_ane_register_linear_group(
         int32_t                            w_tile,
         enum ggml_ane_weight_mode          mode);
 
+// Registers a group of (up, up_b, down, down_b) GeLU-MLP layers for lazy multi-function MIL
+// hardware fusion on first use (0 ms at model load; fuses 27 ViT MLPs into 1 ANE slot!).
+GGML_API void ggml_ane_register_gelu_mlp_group(
+        const struct ggml_tensor * const * w_ups,
+        const struct ggml_tensor * const * b_ups,
+        const struct ggml_tensor * const * w_downs,
+        const struct ggml_tensor * const * b_downs,
+        size_t                             n_layers,
+        int32_t                            w_tile);
+
+// Hardware-fused single-dispatch MIL GeLU MLP on ANE:
+//   out_f32 = down(gelu_tanh(up(x_f32) + b_up)) + b_down
+GGML_API bool ggml_ane_gelu_mlp_f32(
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * b_up,
+        const struct ggml_tensor * w_down,
+        const struct ggml_tensor * b_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile);
+
 // Pre-bundles a group of linear weight tensors immediately.
 GGML_API void ggml_ane_prewarm_linears(
         const struct ggml_tensor * const * weights,
@@ -110,6 +132,30 @@ static inline void ggml_ane_register_linear_group(
         int32_t                            w_tile,
         enum ggml_ane_weight_mode          mode) {
     (void) weights; (void) n_weights; (void) w_tile; (void) mode;
+}
+
+static inline void ggml_ane_register_gelu_mlp_group(
+        const struct ggml_tensor * const * w_ups,
+        const struct ggml_tensor * const * b_ups,
+        const struct ggml_tensor * const * w_downs,
+        const struct ggml_tensor * const * b_downs,
+        size_t                             n_layers,
+        int32_t                            w_tile) {
+    (void) w_ups; (void) b_ups; (void) w_downs; (void) b_downs; (void) n_layers; (void) w_tile;
+}
+
+static inline bool ggml_ane_gelu_mlp_f32(
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * b_up,
+        const struct ggml_tensor * w_down,
+        const struct ggml_tensor * b_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile) {
+    (void) w_up; (void) b_up; (void) w_down; (void) b_down;
+    (void) x_f32; (void) out_f32; (void) n_tokens; (void) w_tile;
+    return false;
 }
 
 static inline void ggml_ane_prewarm_linears(

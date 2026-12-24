@@ -4695,6 +4695,8 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         if (modality == MTMD_MODALITY_VISION && !params.no_alloc && ggml_backend_buft_is_host(buft) && ggml_ane_available()) {
             const char * ev = std::getenv("GGML_ANE_MMPROJ");
             const bool ane_mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0) : true;
+            const char * fv = std::getenv("GGML_ANE_MMPROJ_FUSED");
+            const bool ane_fused_en = (fv && fv[0] != '\0') ? (std::atoi(fv) != 0) : true;
             if (ane_mmproj_en) {
                 enum ggml_ane_weight_mode mode = GGML_ANE_MODE_AUTO;
                 const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
@@ -4703,16 +4705,50 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
                     else if (std::strcmp(mv, "p256") == 0) mode = GGML_ANE_MODE_PALETTE256;
                     else if (std::strcmp(mv, "p16") == 0)  mode = GGML_ANE_MODE_PALETTE16;
                 }
+                std::unordered_set<const struct ggml_tensor *> fused_ws;
+                if (ane_fused_en && model->hparams.ffn_op == FFN_GELU) {
+                    std::vector<const struct ggml_tensor *> ups, bup, dns, bdn;
+                    for (const auto & l : model->layers) {
+                        if (!l.ff_gate_w && l.ff_up_w && l.ff_down_w &&
+                            l.ff_up_w->ne[0] >= 512 && l.ff_up_w->ne[1] >= 512) {
+                            ups.push_back(l.ff_up_w);
+                            bup.push_back(l.ff_up_b);
+                            dns.push_back(l.ff_down_w);
+                            bdn.push_back(l.ff_down_b);
+                            fused_ws.insert(l.ff_up_w);
+                            fused_ws.insert(l.ff_down_w);
+                        }
+                    }
+                    if (!ups.empty()) {
+                        // Lazily bundles all 27 ViT MLPs into 1 multi-function MIL ANE slot on first image!
+                        ggml_ane_register_gelu_mlp_group(ups.data(), bup.data(), dns.data(), bdn.data(), ups.size(), 256);
+                    }
+                    const struct ggml_tensor * mm_dn_w = model->mm_1_w ? model->mm_1_w : model->mm_2_w;
+                    const struct ggml_tensor * mm_dn_b = model->mm_1_w ? model->mm_1_b : model->mm_2_b;
+                    if (model->mm_0_w && mm_dn_w && model->mm_0_w->ne[0] >= 512 && model->mm_0_w->ne[1] >= 512) {
+                        const struct ggml_tensor * mu[1] = { model->mm_0_w };
+                        const struct ggml_tensor * mbu[1] = { model->mm_0_b };
+                        const struct ggml_tensor * md[1] = { mm_dn_w };
+                        const struct ggml_tensor * mbd[1] = { mm_dn_b };
+                        ggml_ane_register_gelu_mlp_group(mu, mbu, md, mbd, 1, 256);
+                        fused_ws.insert(model->mm_0_w);
+                        fused_ws.insert(mm_dn_w);
+                    }
+                }
+                if (model->position_embeddings) fused_ws.insert(model->position_embeddings);
+                if (model->patch_embeddings_0)  fused_ws.insert(model->patch_embeddings_0);
+                if (model->patch_embeddings_1)  fused_ws.insert(model->patch_embeddings_1);
                 std::vector<const struct ggml_tensor *> ane_ws;
                 for (struct ggml_tensor * t = ggml_get_first_tensor(model->ctx_data.get()); t; t = ggml_get_next_tensor(model->ctx_data.get(), t)) {
                     if (t->data && t->ne[2] == 1 && t->ne[3] == 1 &&
                         t->ne[0] >= 512 && t->ne[1] >= 512 &&
-                        (int64_t) t->ne[0] * t->ne[1] >= 1024 * 1024) {
+                        (int64_t) t->ne[0] * t->ne[1] >= 1024 * 1024 &&
+                        fused_ws.find(t) == fused_ws.end()) {
                         ane_ws.push_back(t);
                     }
                 }
                 if (!ane_ws.empty()) {
-                    // Register lazily: 0 ms at model load, bundles all 111 vision linears into ~7 ANE slots on 1st image!
+                    // Register remaining attention projections lazily (2 ANE slots for 27x qkv + 27x out!)
                     ggml_ane_register_linear_group(ane_ws.data(), ane_ws.size(), 256, mode);
                 }
             }

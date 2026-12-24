@@ -28,6 +28,8 @@
 #include <dlfcn.h>
 #include <memory>
 #include <mutex>
+#include <sstream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -823,7 +825,11 @@ static void ane_flush_pending_group_for(const struct ggml_tensor * t) {
     {
         std::lock_guard<std::mutex> lk(g_pending_groups_mtx);
         for (auto it = g_pending_groups.begin(); it != g_pending_groups.end(); ++it) {
-            if (std::find(it->weights.begin(), it->weights.end(), t) != it->weights.end()) {
+            bool hit = false;
+            for (const auto * w : it->weights) {
+                if (w == t || (w && t && w->data && w->data == t->data)) { hit = true; break; }
+            }
+            if (hit) {
                 matched = std::move(*it);
                 g_pending_groups.erase(it);
                 found = true;
@@ -877,10 +883,141 @@ static AneProcHandle ane_get_or_compile_linear(
     return slot;
 }
 
-// SwiGLU FFN pair cache (each side references a procedure inside a shared multi-procedure AneBundle!)
+static void ane_dequant_1d_to_f32(const struct ggml_tensor * t, float * dst, int64_t n) {
+    if (!t || !t->data) {
+        std::memset(dst, 0, (size_t) n * sizeof(float));
+        return;
+    }
+    if (t->type == GGML_TYPE_F32) {
+        std::memcpy(dst, t->data, (size_t) n * sizeof(float));
+        return;
+    }
+    const auto * traits = ggml_get_type_traits(t->type);
+    traits->to_float(t->data, dst, n);
+}
+
+// Multi-chunk CoreML/MIL BLOBFILE v2 builder (64B file header + N * (64B chunk header + 64B-aligned fp16 data))
+struct MilBlobBuilder {
+    std::vector<uint8_t> buf;
+    uint32_t count = 0;
+
+    MilBlobBuilder() { buf.resize(64, 0); }
+
+    uint64_t add_f16(const float * data, size_t n) {
+        const size_t hdr_off    = (buf.size() + 63) & ~size_t(63);
+        const size_t data_off   = hdr_off + 64;
+        const size_t data_bytes = n * 2;
+        buf.resize(data_off + ((data_bytes + 63) & ~size_t(63)), 0);
+        const uint32_t sentinel = 0xDEADBEEFu;
+        const uint32_t dtype    = 1; // fp16
+        const uint64_t sz       = data_bytes;
+        const uint64_t doff     = data_off;
+        std::memcpy(&buf[hdr_off + 0],  &sentinel, 4);
+        std::memcpy(&buf[hdr_off + 4],  &dtype,    4);
+        std::memcpy(&buf[hdr_off + 8],  &sz,       8);
+        std::memcpy(&buf[hdr_off + 16], &doff,     8);
+        uint16_t * out = (uint16_t *) &buf[data_off];
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            vst1_u16(out + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(data + i))));
+        }
+        for (; i < n; ++i) out[i] = f32_to_f16_bits(data[i]);
+        count++;
+        return (uint64_t) hdr_off;
+    }
+
+    NSData * finish() {
+        const uint32_t ver = 2;
+        std::memcpy(&buf[0], &count, 4);
+        std::memcpy(&buf[4], &ver,   4);
+        return [NSData dataWithBytes:buf.data() length:buf.size()];
+    }
+};
+
+// Compiles a multi-function MIL program (n_procs functions sharing 1 ANE program slot + 1 IOSurface pair)
+static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
+        const std::string & mil_text,
+        NSData * wBlob,
+        int64_t cin,
+        int64_t cout,
+        int32_t w_tile,
+        size_t n_procs) {
+    auto & rt = ane_rt();
+    if (!rt.available || rt.load_broken.load(std::memory_order_acquire) || n_procs == 0 || !wBlob) {
+        return nullptr;
+    }
+
+    @autoreleasepool {
+        const double t0 = ane_now_us();
+        auto bundle = std::make_shared<AneBundle>();
+        bundle->cin          = cin;
+        bundle->cout         = cout;
+        bundle->w_tile       = w_tile;
+        bundle->mode         = GGML_ANE_MODE_DENSE;
+        bundle->row_stride_b = w_tile * 2;
+        bundle->row_stride_h = w_tile;
+        bundle->row_scales.resize(n_procs); // empty vectors -> scale 1.0 (exact FP16)
+
+        NSData * milData = [NSData dataWithBytes:mil_text.data() length:mil_text.size()];
+        NSDictionary * ws = @{@"@model_path/weights/w.bin": @{@"offset": @0, @"data": wBlob}};
+        id desc = ((id(*)(id, SEL, id, id, id)) objc_msgSend)(
+            (id) rt.cls_desc, @selector(modelWithMILText:weights:optionsPlist:), milData, ws, nil);
+        if (!desc) return nullptr;
+
+        id model = ((id(*)(id, SEL, id)) objc_msgSend)(
+            (id) rt.cls_inmem, @selector(inMemoryModelWithDescriptor:), desc);
+        if (!model) return nullptr;
+
+        NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
+        NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
+        NSFileManager * fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
+            withIntermediateDirectories:YES attributes:nil error:nil];
+        [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+        [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
+
+        NSError * err = nil;
+        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+            model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
+        if (!ok) {
+            if (rt.stats) {
+                std::fprintf(stderr, "[ggml-ane] MIL compile FAIL cin=%lld cout=%lld W=%d n_proc=%zu: %s\n",
+                             (long long) cin, (long long) cout, w_tile, n_procs,
+                             err ? err.localizedDescription.UTF8String : "nil");
+            }
+            [fm removeItemAtPath:td error:nil];
+            return nullptr;
+        }
+
+        bundle->model = model;
+        if (!ane_ensure_loaded(bundle)) {
+            [fm removeItemAtPath:td error:nil];
+            return nullptr;
+        }
+        [fm removeItemAtPath:td error:nil];
+
+        bundle->in_s  = ane_make_surface((size_t) cin  * (size_t) bundle->row_stride_b);
+        bundle->out_s = ane_make_surface((size_t) cout * (size_t) bundle->row_stride_b);
+        id inO  = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->in_s);
+        id outO = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->out_s);
+        bundle->reqs.resize(n_procs);
+        for (size_t k = 0; k < n_procs; ++k) {
+            bundle->reqs[k] = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
+                (id) rt.cls_req,
+                @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+                @[inO], @[@0], @[outO], @[@0], nil, nil, @(k));
+        }
+
+        rt.n_bundles.fetch_add(1, std::memory_order_relaxed);
+        rt.n_compiles.fetch_add(n_procs, std::memory_order_relaxed);
+        rt.compile_us.fetch_add((uint64_t) (ane_now_us() - t0), std::memory_order_relaxed);
+        return bundle;
+    }
+}
+
+// Single-dispatch hardware-fused MIL SwiGLU FFN handle (1 ANE dispatch, 0 CPU exp/SiLU, 1 slot per 40 layers!)
 struct SwigluPair {
-    AneProcHandle gate_up;
-    AneProcHandle down;
+    AneProcHandle fused;
     int64_t K      = 0;
     int64_t H      = 0;
     int32_t w_tile = 0;
@@ -919,6 +1056,7 @@ static std::shared_ptr<SwigluPair> ane_get_or_compile_swiglu(
     if (!w_gate || !w_up || !w_down) return nullptr;
     const int64_t K = w_gate->ne[0], H = w_gate->ne[1];
     if (w_up->ne[0] != K || w_up->ne[1] != H || w_down->ne[0] != H || w_down->ne[1] != K) return nullptr;
+    w_tile = (w_tile + 31) & ~31; // MIL 64B-aligned spatial width
 
     SwigluKey key { w_gate->data, w_up->data, w_down->data, ane_hash_tensor(w_gate), w_tile, (int32_t) mode };
     {
@@ -939,103 +1077,192 @@ static std::shared_ptr<SwigluPair> ane_get_or_compile_swiglu(
 
 static bool ane_run_swiglu_pair(SwigluPair & pair, const float * x_f32, float * out_f32, int64_t n_tokens) {
     auto & rt = ane_rt();
-    auto & gu_b = pair.gate_up.bundle;
-    auto & dn_b = pair.down.bundle;
-    const int gu_p = pair.gate_up.proc_idx;
-    const int dn_p = pair.down.proc_idx;
-    if (!gu_b || !dn_b) return false;
+    auto & b = pair.fused.bundle;
+    const int proc_idx = pair.fused.proc_idx;
+    if (!b) return false;
 
-    const int64_t K = pair.K, H = pair.H;
+    const int64_t K = pair.K;
     const int32_t w_tile = pair.w_tile;
 
-    // Lock in deterministic pointer order to prevent any deadlock
-    std::unique_lock<std::mutex> lk1(gu_b.get() <= dn_b.get() ? gu_b->eval_mtx : dn_b->eval_mtx);
-    std::unique_lock<std::mutex> lk2;
-    if (gu_b.get() != dn_b.get()) {
-        lk2 = std::unique_lock<std::mutex>(gu_b.get() < dn_b.get() ? dn_b->eval_mtx : gu_b->eval_mtx);
-    }
-
-    const auto & gu_rs_v = gu_b->row_scales[(size_t) gu_p];
-    const auto & dn_rs_v = dn_b->row_scales[(size_t) dn_p];
-    const float * gu_scales = gu_rs_v.empty() ? nullptr : gu_rs_v.data();
-    const float * dn_scales = dn_rs_v.empty() ? nullptr : dn_rs_v.data();
-
+    std::lock_guard<std::mutex> lk(b->eval_mtx);
     for (int64_t t_off = 0; t_off < n_tokens; t_off += w_tile) {
         const int64_t nt = std::min<int64_t>(w_tile, n_tokens - t_off);
         const float * x_tile = x_f32 + t_off * K;
         float * out_tile = out_f32 + t_off * K;
 
         const double tp0 = ane_now_us();
-        const float x_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K);
-        const float inv_x_sc = 1.0f / x_sc;
-
-        IOSurfaceLock(gu_b->in_s, 0, nullptr);
-        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) IOSurfaceGetBaseAddress(gu_b->in_s),
-                              nt, K, w_tile, gu_b->row_stride_h, inv_x_sc);
-        IOSurfaceUnlock(gu_b->in_s, 0, nullptr);
+        IOSurfaceLock(b->in_s, 0, nullptr);
+        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) IOSurfaceGetBaseAddress(b->in_s),
+                              nt, K, w_tile, b->row_stride_h, 1.0f);
+        IOSurfaceUnlock(b->in_s, 0, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
 
-        if (!ane_eval_proc(gu_b, gu_p)) return false;
+        if (!ane_eval_proc(b, proc_idx)) return false;
 
         const double tp1 = ane_now_us();
-        IOSurfaceLock(gu_b->out_s, kIOSurfaceLockReadOnly, nullptr);
-        IOSurfaceLock(dn_b->in_s, 0, nullptr);
-        const __fp16 * gu_out = (const __fp16 *) IOSurfaceGetBaseAddress(gu_b->out_s);
-        __fp16 * dn_in = (__fp16 *) IOSurfaceGetBaseAddress(dn_b->in_s);
-
-        float h_sc = 1.0f;
-        {
-            float mx = 0.0f;
-            for (int64_t h = 0; h < H; ++h) {
-                const float sg = (gu_scales ? gu_scales[h] : 1.0f) * x_sc;
-                const float su = (gu_scales ? gu_scales[H + h] : 1.0f) * x_sc;
-                const __fp16 * g_row = gu_out + h * gu_b->row_stride_h;
-                const __fp16 * u_row = gu_out + (H + h) * gu_b->row_stride_h;
-                for (int64_t t = 0; t < nt; ++t) {
-                    const float g = (float) g_row[t] * sg;
-                    const float u = (float) u_row[t] * su;
-                    const float a = std::fabs((g / (1.0f + std::exp(-g))) * u);
-                    if (a > mx) mx = a;
-                }
-            }
-            if (mx > 512.0f || (mx > 0.0f && mx < 1e-2f)) h_sc = mx / 64.0f;
-        }
-        const float inv_h_sc = 1.0f / h_sc;
-
-        const bool par_h = (H * nt >= 131072);
-        auto silu_row = [&](size_t h) {
-            const float sg = (gu_scales ? gu_scales[h] : 1.0f) * x_sc;
-            const float su = (gu_scales ? gu_scales[H + h] : 1.0f) * x_sc;
-            const __fp16 * g_row = gu_out + h * gu_b->row_stride_h;
-            const __fp16 * u_row = gu_out + (H + h) * gu_b->row_stride_h;
-            __fp16 * d_row = dn_in + h * dn_b->row_stride_h;
-            for (int64_t t = 0; t < nt; ++t) {
-                const float g = (float) g_row[t] * sg;
-                const float u = (float) u_row[t] * su;
-                d_row[t] = (__fp16) ((g / (1.0f + std::exp(-g))) * u * inv_h_sc);
-            }
-            if (nt < w_tile) std::memset(d_row + nt, 0, (size_t) (w_tile - nt) * sizeof(__fp16));
-        };
-        if (par_h) {
-            dispatch_apply((size_t) H, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t h) { silu_row(h); });
-        } else {
-            for (size_t h = 0; h < (size_t) H; ++h) silu_row(h);
-        }
-
-        IOSurfaceUnlock(dn_b->in_s, 0, nullptr);
-        IOSurfaceUnlock(gu_b->out_s, kIOSurfaceLockReadOnly, nullptr);
+        IOSurfaceLock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
+        ane_unpack_f16_T_to_f32((const __fp16 *) IOSurfaceGetBaseAddress(b->out_s),
+                                out_tile, nt, K, b->row_stride_h, nullptr, 1.0f);
+        IOSurfaceUnlock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp1), std::memory_order_relaxed);
-
-        if (!ane_eval_proc(dn_b, dn_p)) return false;
-
-        const double tp2 = ane_now_us();
-        IOSurfaceLock(dn_b->out_s, kIOSurfaceLockReadOnly, nullptr);
-        ane_unpack_f16_T_to_f32((const __fp16 *) IOSurfaceGetBaseAddress(dn_b->out_s),
-                                out_tile, nt, K, dn_b->row_stride_h, dn_scales, h_sc);
-        IOSurfaceUnlock(dn_b->out_s, kIOSurfaceLockReadOnly, nullptr);
-        rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp2), std::memory_order_relaxed);
     }
     return true;
+}
+
+// Single-dispatch hardware-fused MIL GeLU MLP + Bias cache (for mmproj ViT MLPs & merger!)
+struct GeluMlpHandle {
+    AneProcHandle fused;
+    int64_t K = 0, H = 0, O = 0;
+    int32_t w_tile = 0;
+};
+
+struct GeluMlpKey {
+    const void * pu;
+    const void * pd;
+    uint64_t     hu;
+    int32_t      w_tile;
+
+    bool operator==(const GeluMlpKey & o) const {
+        return pu == o.pu && pd == o.pd && hu == o.hu && w_tile == o.w_tile;
+    }
+};
+
+struct GeluMlpKeyHash {
+    size_t operator()(const GeluMlpKey & k) const {
+        uint64_t h = (uint64_t) (uintptr_t) k.pu ^ ((uint64_t) (uintptr_t) k.pd << 7) ^ k.hu ^ ((uint64_t) k.w_tile << 16);
+        return (size_t) (h ^ (h >> 32));
+    }
+};
+
+struct PendingGeluMlpGroup {
+    std::vector<const struct ggml_tensor *> ups, bup, dns, bdn;
+    int32_t w_tile = 256;
+};
+
+static std::mutex g_gelu_cache_mtx;
+static std::unordered_map<GeluMlpKey, GeluMlpHandle, GeluMlpKeyHash> g_gelu_cache;
+static std::mutex g_pending_gelu_mtx;
+static std::vector<PendingGeluMlpGroup> g_pending_gelu_groups;
+
+static bool ane_compile_gelu_mlp_batch(
+        const struct ggml_tensor * const * w_ups,
+        const struct ggml_tensor * const * b_ups,
+        const struct ggml_tensor * const * w_downs,
+        const struct ggml_tensor * const * b_downs,
+        size_t n_layers,
+        int32_t w_tile) {
+    if (!ggml_ane_available() || n_layers == 0) return false;
+    w_tile = (w_tile + 31) & ~31;
+
+    struct ShapeGrp {
+        int64_t K, H, O;
+        std::vector<size_t> idxs;
+        std::vector<GeluMlpKey> keys;
+    };
+    std::vector<ShapeGrp> groups;
+    {
+        std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        for (size_t i = 0; i < n_layers; ++i) {
+            const auto * wu = w_ups[i];
+            const auto * wd = w_downs[i];
+            if (!wu || !wd || !wu->data || !wd->data) continue;
+            const int64_t K = wu->ne[0], H = wu->ne[1], O = wd->ne[1];
+            if (wd->ne[0] != H) continue;
+            GeluMlpKey key { wu->data, wd->data, ane_hash_tensor(wu), w_tile };
+            if (g_gelu_cache.find(key) != g_gelu_cache.end()) continue;
+            ShapeGrp * grp = nullptr;
+            bool dup = false;
+            for (auto & g : groups) {
+                if (g.K == K && g.H == H && g.O == O) {
+                    grp = &g;
+                    for (auto & ek : g.keys) { if (ek == key) { dup = true; break; } }
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (!grp) { groups.push_back(ShapeGrp { K, H, O, {}, {} }); grp = &groups.back(); }
+            grp->idxs.push_back(i);
+            grp->keys.push_back(key);
+        }
+    }
+
+    constexpr size_t MAX_PROCS = 32;
+    for (auto & g : groups) {
+        if (!ggml_ane_available()) break;
+        size_t off = 0;
+        std::vector<float> Wu((size_t) g.H * (size_t) g.K);
+        std::vector<float> Bu((size_t) g.H);
+        std::vector<float> Wd((size_t) g.O * (size_t) g.H);
+        std::vector<float> Bd((size_t) g.O);
+        while (off < g.idxs.size() && ggml_ane_available()) {
+            const size_t cnt = std::min(MAX_PROCS, g.idxs.size() - off);
+            MilBlobBuilder bb;
+            std::ostringstream ss;
+            ss << "program(1.3)\n"
+               << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, {\"coremltools-version\", \"9.0\"}})]\n"
+               << "{\n";
+            for (size_t k = 0; k < cnt; ++k) {
+                const size_t li = g.idxs[off + k];
+                ane_dequant_tensor_to_f32(w_ups[li],   Wu.data());
+                ane_dequant_1d_to_f32(b_ups ? b_ups[li] : nullptr, Bu.data(), g.H);
+                ane_dequant_tensor_to_f32(w_downs[li], Wd.data());
+                ane_dequant_1d_to_f32(b_downs ? b_downs[li] : nullptr, Bd.data(), g.O);
+                const uint64_t owu = bb.add_f16(Wu.data(), Wu.size());
+                const uint64_t obu = bb.add_f16(Bu.data(), Bu.size());
+                const uint64_t owd = bb.add_f16(Wd.data(), Wd.size());
+                const uint64_t obd = bb.add_f16(Bd.data(), Bd.size());
+                char fn_buf[16];
+                if (k == 0) std::snprintf(fn_buf, sizeof(fn_buf), "main");
+                else        std::snprintf(fn_buf, sizeof(fn_buf), "p_%03zu", k);
+                const std::string fn(fn_buf);
+                ss << "  func " << fn << "<ios17>(tensor<fp16, [1, " << g.K << ", 1, " << w_tile << "]> x) {\n"
+                   << "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+                   << "    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
+                   << "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
+                   << "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
+                   << "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+                   << "    string gm = const()[name=string(\"gm\"), val=string(\"TANH_APPROXIMATION\")];\n"
+                   << "    tensor<fp16, [" << g.H << ", " << g.K << ", 1, 1]> Wu = const()[name=string(\"Wu\"), val=tensor<fp16, [" << g.H << ", " << g.K << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << owu << ")))];\n"
+                   << "    tensor<fp16, [" << g.H << "]> Bu = const()[name=string(\"Bu\"), val=tensor<fp16, [" << g.H << "]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << obu << ")))];\n"
+                   << "    tensor<fp16, [" << g.O << ", " << g.H << ", 1, 1]> Wd = const()[name=string(\"Wd\"), val=tensor<fp16, [" << g.O << ", " << g.H << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << owd << ")))];\n"
+                   << "    tensor<fp16, [" << g.O << "]> Bd = const()[name=string(\"Bd\"), val=tensor<fp16, [" << g.O << "]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << obd << ")))];\n"
+                   << "    tensor<fp16, [1, " << g.H << ", 1, " << w_tile << "]> u = conv(bias=Bu, dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wu, x=x)[name=string(\"cu\")];\n"
+                   << "    tensor<fp16, [1, " << g.H << ", 1, " << w_tile << "]> h = gelu(mode=gm, x=u)[name=string(\"act\")];\n"
+                   << "    tensor<fp16, [1, " << g.O << ", 1, " << w_tile << "]> y = conv(bias=Bd, dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wd, x=h)[name=string(\"cd\")];\n"
+                   << "  } -> (y);\n";
+            }
+            ss << "}\n";
+            NSData * wBlob = bb.finish();
+            auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, g.K, g.O, w_tile, cnt);
+            if (!bundle) return false;
+            std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+            for (size_t k = 0; k < cnt; ++k) {
+                g_gelu_cache[g.keys[off + k]] = GeluMlpHandle { AneProcHandle { bundle, (int) k }, g.K, g.H, g.O, w_tile };
+            }
+            off += cnt;
+        }
+    }
+    return true;
+}
+
+static void ane_flush_pending_gelu_for(const struct ggml_tensor * wu) {
+    PendingGeluMlpGroup matched;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lk(g_pending_gelu_mtx);
+        for (auto it = g_pending_gelu_groups.begin(); it != g_pending_gelu_groups.end(); ++it) {
+            if (std::find(it->ups.begin(), it->ups.end(), wu) != it->ups.end()) {
+                matched = std::move(*it);
+                g_pending_gelu_groups.erase(it);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (found && !matched.ups.empty()) {
+        ane_compile_gelu_mlp_batch(matched.ups.data(), matched.bup.data(), matched.dns.data(), matched.bdn.data(),
+                                   matched.ups.size(), matched.w_tile);
+    }
 }
 
 } // namespace
@@ -1070,6 +1297,12 @@ void ggml_ane_prewarm_linears(
         enum ggml_ane_weight_mode          mode) {
     ane_init_once();
     if (!ggml_ane_available() || !weights || n_weights == 0) return;
+
+    // Flush any registered whole-model pending group first so 1-node BLAS scheduler splits
+    // compile all 27 layers together into 1 multi-procedure bundle instead of 27 single bundles!
+    for (size_t i = 0; i < n_weights; ++i) {
+        if (weights[i]) ane_flush_pending_group_for(weights[i]);
+    }
 
     // Group uncached weights by (K, M, resolved_mode) so e.g. 27 identical ViT layers share ONE multi-procedure ANE model!
     struct ShapeGroup {
@@ -1184,6 +1417,91 @@ bool ggml_ane_mul_mat_f32(
     return true;
 }
 
+void ggml_ane_register_gelu_mlp_group(
+        const struct ggml_tensor * const * w_ups,
+        const struct ggml_tensor * const * b_ups,
+        const struct ggml_tensor * const * w_downs,
+        const struct ggml_tensor * const * b_downs,
+        size_t                             n_layers,
+        int32_t                            w_tile) {
+    ane_init_once();
+    if (!w_ups || !w_downs || n_layers == 0) return;
+    std::lock_guard<std::mutex> lk(g_pending_gelu_mtx);
+    PendingGeluMlpGroup grp;
+    grp.ups.assign(w_ups, w_ups + n_layers);
+    grp.dns.assign(w_downs, w_downs + n_layers);
+    if (b_ups) grp.bup.assign(b_ups, b_ups + n_layers); else grp.bup.assign(n_layers, nullptr);
+    if (b_downs) grp.bdn.assign(b_downs, b_downs + n_layers); else grp.bdn.assign(n_layers, nullptr);
+    grp.w_tile = (w_tile + 31) & ~31;
+    g_pending_gelu_groups.push_back(std::move(grp));
+}
+
+bool ggml_ane_gelu_mlp_f32(
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * b_up,
+        const struct ggml_tensor * w_down,
+        const struct ggml_tensor * b_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile) {
+    ane_init_once();
+    auto & rt = ane_rt();
+    if (!ggml_ane_available() || !w_up || !w_down || !x_f32 || !out_f32 || n_tokens <= 0 || w_tile <= 0) {
+        return false;
+    }
+    w_tile = (w_tile + 31) & ~31;
+    GeluMlpKey key { w_up->data, w_down->data, ane_hash_tensor(w_up), w_tile };
+    GeluMlpHandle h{};
+    {
+        std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        auto it = g_gelu_cache.find(key);
+        if (it != g_gelu_cache.end()) h = it->second;
+    }
+    if (!h.fused.bundle) {
+        ane_flush_pending_gelu_for(w_up);
+        std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        auto it = g_gelu_cache.find(key);
+        if (it != g_gelu_cache.end()) h = it->second;
+    }
+    if (!h.fused.bundle) {
+        const struct ggml_tensor * ups[1] = { w_up };
+        const struct ggml_tensor * bup[1] = { b_up };
+        const struct ggml_tensor * dns[1] = { w_down };
+        const struct ggml_tensor * bdn[1] = { b_down };
+        if (!ane_compile_gelu_mlp_batch(ups, bup, dns, bdn, 1, w_tile)) return false;
+        std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        auto it = g_gelu_cache.find(key);
+        if (it != g_gelu_cache.end()) h = it->second;
+    }
+    auto & b = h.fused.bundle;
+    if (!b) return false;
+
+    std::lock_guard<std::mutex> lk(b->eval_mtx);
+    for (int64_t t_off = 0; t_off < n_tokens; t_off += w_tile) {
+        const int64_t nt = std::min<int64_t>(w_tile, n_tokens - t_off);
+        const float * x_tile = x_f32 + t_off * h.K;
+        float * y_tile = out_f32 + t_off * h.O;
+
+        const double tp0 = ane_now_us();
+        IOSurfaceLock(b->in_s, 0, nullptr);
+        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) IOSurfaceGetBaseAddress(b->in_s),
+                              nt, h.K, w_tile, b->row_stride_h, 1.0f);
+        IOSurfaceUnlock(b->in_s, 0, nullptr);
+        rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
+
+        if (!ane_eval_proc(b, h.fused.proc_idx)) return false;
+
+        const double tp1 = ane_now_us();
+        IOSurfaceLock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
+        ane_unpack_f16_T_to_f32((const __fp16 *) IOSurfaceGetBaseAddress(b->out_s),
+                                y_tile, nt, h.O, b->row_stride_h, nullptr, 1.0f);
+        IOSurfaceUnlock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
+        rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp1), std::memory_order_relaxed);
+    }
+    return true;
+}
+
 bool ggml_ane_swiglu_ffn_prewarm_batch(
         const struct ggml_tensor * const * w_gates,
         const struct ggml_tensor * const * w_ups,
@@ -1193,8 +1511,8 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
         enum ggml_ane_weight_mode          mode) {
     ane_init_once();
     if (!ggml_ane_available() || !w_gates || !w_ups || !w_downs || n_layers == 0) return false;
+    w_tile = (w_tile + 31) & ~31;
 
-    // Collect uncached layers with uniform (K, H)
     std::vector<size_t> todo;
     std::vector<SwigluKey> keys;
     int64_t K = 0, H = 0;
@@ -1219,35 +1537,60 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
     }
     if (todo.empty()) return true;
 
-    // Bundle up to 40 layers into 1 gate+up bundle + 1 down bundle (only 2 ANE program slots!)
+    // Bundle up to 40 fused SwiGLU layers into ONE multi-function MIL model (1 ANE slot total!)
     constexpr size_t MAX_PROCS = 40;
     size_t off = 0;
-    std::vector<float> W_gu((size_t) (2 * H) * (size_t) K);
-    std::vector<float> W_dn((size_t) K * (size_t) H);
+    std::vector<float> Wg((size_t) H * (size_t) K);
+    std::vector<float> Wu((size_t) H * (size_t) K);
+    std::vector<float> Wd((size_t) K * (size_t) H);
     while (off < todo.size()) {
         const size_t cnt = std::min(MAX_PROCS, todo.size() - off);
-        std::vector<PackedWeightSlice> gu_slices(cnt);
-        std::vector<PackedWeightSlice> dn_slices(cnt);
+        MilBlobBuilder bb;
+        std::ostringstream ss;
+        ss << "program(1.3)\n"
+           << "[buildInfo = dict<string, string>({{\"coremlc-component-MIL\", \"3510.2.1\"}, {\"coremlc-version\", \"3505.4.1\"}, {\"coremltools-component-milinternal\", \"\"}, {\"coremltools-version\", \"9.0\"}})]\n"
+           << "{\n";
         for (size_t k = 0; k < cnt; ++k) {
             const size_t li = todo[off + k];
-            ane_dequant_tensor_to_f32(w_gates[li], W_gu.data());
-            ane_dequant_tensor_to_f32(w_ups[li],   W_gu.data() + (size_t) H * (size_t) K);
-            ane_dequant_tensor_to_f32(w_downs[li], W_dn.data());
-            gu_slices[k] = ane_pack_weight_slice(W_gu.data(), 2 * H, K, mode);
-            dn_slices[k] = ane_pack_weight_slice(W_dn.data(), K,     H, mode);
+            ane_dequant_tensor_to_f32(w_gates[li], Wg.data());
+            ane_dequant_tensor_to_f32(w_ups[li],   Wu.data());
+            ane_dequant_tensor_to_f32(w_downs[li], Wd.data());
+            const uint64_t og = bb.add_f16(Wg.data(), Wg.size());
+            const uint64_t ou = bb.add_f16(Wu.data(), Wu.size());
+            const uint64_t od = bb.add_f16(Wd.data(), Wd.size());
+            char fn_buf[16];
+            if (k == 0) std::snprintf(fn_buf, sizeof(fn_buf), "main");
+            else        std::snprintf(fn_buf, sizeof(fn_buf), "p_%03zu", k);
+            const std::string fn(fn_buf);
+            ss << "  func " << fn << "<ios17>(tensor<fp16, [1, " << K << ", 1, " << w_tile << "]> x) {\n"
+               << "    string pt = const()[name=string(\"pt\"), val=string(\"valid\")];\n"
+               << "    tensor<int32, [2]> st = const()[name=string(\"st\"), val=tensor<int32, [2]>([1, 1])];\n"
+               << "    tensor<int32, [4]> pd = const()[name=string(\"pd\"), val=tensor<int32, [4]>([0, 0, 0, 0])];\n"
+               << "    tensor<int32, [2]> dl = const()[name=string(\"dl\"), val=tensor<int32, [2]>([1, 1])];\n"
+               << "    int32 gr = const()[name=string(\"gr\"), val=int32(1)];\n"
+               << "    tensor<fp16, [" << H << ", " << K << ", 1, 1]> Wg = const()[name=string(\"Wg\"), val=tensor<fp16, [" << H << ", " << K << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << og << ")))];\n"
+               << "    tensor<fp16, [" << H << ", " << K << ", 1, 1]> Wu = const()[name=string(\"Wu\"), val=tensor<fp16, [" << H << ", " << K << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << ou << ")))];\n"
+               << "    tensor<fp16, [" << K << ", " << H << ", 1, 1]> Wd = const()[name=string(\"Wd\"), val=tensor<fp16, [" << K << ", " << H << ", 1, 1]>(BLOBFILE(path=string(\"@model_path/weights/w.bin\"), offset=uint64(" << od << ")))];\n"
+               << "    tensor<fp16, [1, " << H << ", 1, " << w_tile << "]> g = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wg, x=x)[name=string(\"cg\")];\n"
+               << "    tensor<fp16, [1, " << H << ", 1, " << w_tile << "]> u = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wu, x=x)[name=string(\"cu\")];\n"
+               << "    tensor<fp16, [1, " << H << ", 1, " << w_tile << "]> sg = sigmoid(x=g)[name=string(\"sig\")];\n"
+               << "    tensor<fp16, [1, " << H << ", 1, " << w_tile << "]> silu = mul(x=g, y=sg)[name=string(\"silu\")];\n"
+               << "    tensor<fp16, [1, " << H << ", 1, " << w_tile << "]> h = mul(x=silu, y=u)[name=string(\"mul\")];\n"
+               << "    tensor<fp16, [1, " << K << ", 1, " << w_tile << "]> y = conv(dilations=dl, groups=gr, pad=pd, pad_type=pt, strides=st, weight=Wd, x=h)[name=string(\"cd\")];\n"
+               << "  } -> (y);\n";
         }
-        auto gu_b = ane_compile_bundle(gu_slices, K, 2 * H, w_tile, mode);
-        auto dn_b = ane_compile_bundle(dn_slices, H, K,     w_tile, mode);
-        if (!gu_b || !dn_b) return false;
+        ss << "}\n";
+        NSData * wBlob = bb.finish();
+        auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, K, K, w_tile, cnt);
+        if (!bundle) return false;
 
         std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
         for (size_t k = 0; k < cnt; ++k) {
             auto pair = std::make_shared<SwigluPair>();
-            pair->gate_up = AneProcHandle { gu_b, (int) k };
-            pair->down    = AneProcHandle { dn_b, (int) k };
-            pair->K       = K;
-            pair->H       = H;
-            pair->w_tile  = w_tile;
+            pair->fused  = AneProcHandle { bundle, (int) k };
+            pair->K      = K;
+            pair->H      = H;
+            pair->w_tile = w_tile;
             g_swiglu_cache[keys[off + k]] = pair;
         }
         off += cnt;
@@ -1330,6 +1673,14 @@ void ggml_ane_shutdown(void) {
     {
         std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
         g_linear_cache.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pending_gelu_mtx);
+        g_pending_gelu_groups.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        g_gelu_cache.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);

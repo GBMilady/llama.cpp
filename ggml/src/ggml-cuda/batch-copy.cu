@@ -1,7 +1,9 @@
 #include "batch-copy.cuh"
-#include "common.cuh"
+#include "common-context.cuh"
+#include "common-math.cuh"
 #include "ggml-cpp.h"
 
+#include <algorithm>
 #include <climits>
 #include <mutex>
 

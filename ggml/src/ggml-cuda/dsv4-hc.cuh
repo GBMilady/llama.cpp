@@ -1,8 +1,9 @@
-#include "common.cuh"
+#include "common-context.cuh"
 #include "ggml.h"
 
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
-void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+// weights_scale: the SCALE node of a fused MUL -> ADD -> SIGMOID -> SCALE chain feeding src[1]
+void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_tensor * weights_scale = nullptr);
 // Patch 0049: Fused DSV4_HC_PRE -> RMS_NORM -> MUL(weight) in registers (eliminates 75 launches/step!)
 void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_tensor * hc_pre, const ggml_tensor * rms_norm, ggml_tensor * mul_dst);

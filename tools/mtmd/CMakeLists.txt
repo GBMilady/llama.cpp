@@ -86,6 +86,7 @@ add_library(mtmd
             models/ling3vl.cpp
             models/mimovl.cpp
             models/qwen3a.cpp
+            models/fish-rt-a.cpp
             models/mimo-audio.cpp
             models/qwen3tts-spkenc.cpp
             models/qwen3tts-gen.cpp
@@ -96,6 +97,7 @@ add_library(mtmd
             models/yue2-gen.cpp
             models/voxcpm2-gen.cpp
             models/voxcpm2-spkenc.cpp
+            models/reverb.cpp
             models/snake-vae.cpp
             models/music3-gen.cpp
             models/zonos3-spkenc.cpp
@@ -116,6 +118,7 @@ add_library(mtmd
             models/youtuvl.cpp
             models/yasa2.cpp
             models/parakeet.cpp
+            models/cohere-asr-v2.cpp
             )
 
 set_target_properties(mtmd PROPERTIES
@@ -131,7 +134,7 @@ set_source_files_properties(${MTMD_CORE_SOURCES}
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 
 target_link_libraries     (mtmd PUBLIC ggml llama)
-target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
+target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::wuffs vendor::sheredom)
 if (APPLE)
     target_link_libraries (mtmd PRIVATE "-framework Accelerate")
     if (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
@@ -183,7 +186,7 @@ set_target_properties(mtmd
 install(TARGETS mtmd LIBRARY PUBLIC_HEADER)
 
 if (NOT MSVC)
-    # for stb_image.h and miniaudio.h
+    # for miniaudio.h
     target_compile_options(mtmd PRIVATE -Wno-cast-qual)
 endif()
 

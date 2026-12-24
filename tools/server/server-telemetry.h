@@ -265,7 +265,6 @@ struct server_telemetry_basis {
             candidates.emplace_back(env_p);
         }
         candidates.emplace_back("results/phase1_v1_m3pro/telemetry_basis.bin");
-        candidates.emplace_back("/Volumes/External NVMe/Development/qwen4-mechinterp/results/phase1_v1_m3pro/telemetry_basis.bin");
         for (const auto & p : candidates) {
             if (std::filesystem::exists(p) && load_file(p)) {
                 return true;

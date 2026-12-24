@@ -6,7 +6,11 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
     GGML_ASSERT(model.class_embedding == nullptr);
 
     const int batch_size       = 1;
-    const int n_pos            = n_patches;
+    const int merge_factor     = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
+    const int total_cells      = (n_patches_x / 2) * (n_patches_y / 2);
+    const int n_active_cells   = mtmd_qwen3vl_get_active_cells(nullptr, 0);
+    const bool use_sparse_rlt  = (n_active_cells > 0 && n_active_cells < total_cells);
+    const int n_pos            = use_sparse_rlt ? (n_active_cells * merge_factor) : n_patches;
     const int num_position_ids = n_pos * 4; // m-rope requires 4 dim per position
 
     norm_type norm_t = NORM_TYPE_NORMAL;
@@ -51,6 +55,17 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
     inp = ggml_add(ctx0, inp, learned_pos_embd);
     cb(inp, "inp_pos_emb", -1);
 
+    if (use_sparse_rlt) {
+        // Patch-Delta / RLT gather: keep ONLY the 4*K active patches AFTER adding exact full-res pos_embd!
+        ggml_tensor * active_patch_ids = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
+        ggml_set_name(active_patch_ids, "active_patch_ids");
+        ggml_set_input(active_patch_ids);
+        inp = ggml_reshape_2d(ctx0, inp, n_embd, n_patches);
+        inp = ggml_get_rows(ctx0, inp, active_patch_ids); // [n_embd, 4*K]
+        inp = ggml_reshape_3d(ctx0, inp, n_embd, n_pos, batch_size);
+        cb(inp, "inp_sparse_rlt", -1);
+    }
+
     ggml_tensor * inpL = inp;
 
     ggml_tensor * positions = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, num_position_ids);
@@ -62,9 +77,8 @@ ggml_cgraph * mtmd_graph_qwen3vl::build() {
         inpL = build_norm(inpL, model.pre_ln_w, model.pre_ln_b, norm_t, eps, -1);
     }
 
-    // deepstack features (stack along the feature dimension), [n_embd * len(deepstack_layers), n_patches_x * n_patches_y, batch_size]
+    // deepstack features (stack along the feature dimension), [n_embd * len(deepstack_layers), n_pos, batch_size]
     ggml_tensor * deepstack_features = nullptr;
-    const int merge_factor = hparams.n_merge > 0 ? hparams.n_merge * hparams.n_merge : 4; // default 2x2=4 for qwen3vl
 
     // loop over layers
     for (int il = 0; il < n_layer; il++) {

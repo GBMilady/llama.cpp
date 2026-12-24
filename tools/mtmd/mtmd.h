@@ -361,6 +361,12 @@ DEPRECATED(MTMD_API int32_t mtmd_encode(mtmd_context * ctx, const mtmd_image_tok
 MTMD_API int32_t mtmd_encode_chunk(mtmd_context * ctx,
                                    const mtmd_input_chunk * chunk);
 
+// Optional sparse / Run-Length Tokenization (RLT) active merged-cell mask for Qwen3VL/Qwen4VL:
+// Pass cell_ids == nullptr or n_cells <= 0 to restore full dense vision encoding.
+// Each cell_id is in [0 .. (W/32)*(H/32) - 1] (row-major ty * (W/32) + tx).
+MTMD_API void    mtmd_qwen3vl_set_active_cells(const int32_t * cell_ids, int32_t n_cells);
+MTMD_API int32_t mtmd_qwen3vl_get_active_cells(int32_t * out_cell_ids, int32_t max_cells);
+
 // get output embeddings from the last encode pass
 // the reading size (in bytes) is equal to:
 // llama_model_n_embd_inp(model) * mtmd_input_chunk_get_n_tokens(chunk) * sizeof(float)

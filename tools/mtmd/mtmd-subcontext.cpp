@@ -1,4 +1,24 @@
 #include "mtmd-subcontext.h"
+#include "mtmd.h"
+
+static thread_local std::vector<int32_t> g_qwen3vl_active_cells;
+
+void mtmd_qwen3vl_set_active_cells(const int32_t * cell_ids, int32_t n_cells) {
+    if (!cell_ids || n_cells <= 0) {
+        g_qwen3vl_active_cells.clear();
+        return;
+    }
+    g_qwen3vl_active_cells.assign(cell_ids, cell_ids + n_cells);
+}
+
+int32_t mtmd_qwen3vl_get_active_cells(int32_t * out_cell_ids, int32_t max_cells) {
+    const int32_t n = (int32_t) g_qwen3vl_active_cells.size();
+    if (out_cell_ids && max_cells > 0) {
+        const int32_t copy_n = std::min(n, max_cells);
+        std::memcpy(out_cell_ids, g_qwen3vl_active_cells.data(), (size_t) copy_n * sizeof(int32_t));
+    }
+    return n;
+}
 #include "mtmd-graph.h"
 #include "models/models.h"
 #include "mtmd-audio.h"
@@ -1594,25 +1614,59 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
                 const int merge_ratio = hparams.n_merge;
                 const int pw = image_size_width  / patch_size / merge_ratio;
                 const int ph = image_size_height / patch_size / merge_ratio;
-                std::vector<int> positions(n_pos * 4);
-                int ptr = 0;
-                for (int ty = 0; ty < ph; ty++) {
-                    for (int tx = 0; tx < pw; tx++) {
+                const int total_cells = pw * ph;
+                const bool use_sparse_rlt = (model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
+                                             !g_qwen3vl_active_cells.empty() &&
+                                             (int) g_qwen3vl_active_cells.size() < total_cells);
+                if (use_sparse_rlt) {
+                    const int k_cells = (int) g_qwen3vl_active_cells.size();
+                    const int mf = merge_ratio * merge_ratio;
+                    const int n_act_patches = k_cells * mf;
+                    std::vector<int32_t> active_patch_ids(n_act_patches);
+                    std::vector<int32_t> positions(n_act_patches * 4);
+                    int ptr = 0;
+                    for (int ci = 0; ci < k_cells; ++ci) {
+                        const int c  = std::max(0, std::min(total_cells - 1, g_qwen3vl_active_cells[ci]));
+                        const int ty = c / pw;
+                        const int tx = c % pw;
+                        const int base_patch = c * mf;
+                        int sub = 0;
                         for (int dy = 0; dy < merge_ratio; dy++) {
                             for (int dx = 0; dx < merge_ratio; dx++) {
                                 const int y = ty * merge_ratio + dy;
                                 const int x = tx * merge_ratio + dx;
-                                positions[                  ptr] = y;
-                                positions[    num_patches + ptr] = x;
-                                positions[2 * num_patches + ptr] = y;
-                                positions[3 * num_patches + ptr] = x;
+                                active_patch_ids[ptr] = base_patch + sub++;
+                                positions[                    ptr] = y;
+                                positions[    n_act_patches + ptr] = x;
+                                positions[2 * n_act_patches + ptr] = y;
+                                positions[3 * n_act_patches + ptr] = x;
                                 ptr++;
                             }
                         }
                     }
-                }
+                    set_input_i32("active_patch_ids", active_patch_ids);
+                    set_input_i32("positions", positions);
+                } else {
+                    std::vector<int> positions(n_pos * 4);
+                    int ptr = 0;
+                    for (int ty = 0; ty < ph; ty++) {
+                        for (int tx = 0; tx < pw; tx++) {
+                            for (int dy = 0; dy < merge_ratio; dy++) {
+                                for (int dx = 0; dx < merge_ratio; dx++) {
+                                    const int y = ty * merge_ratio + dy;
+                                    const int x = tx * merge_ratio + dx;
+                                    positions[                  ptr] = y;
+                                    positions[    num_patches + ptr] = x;
+                                    positions[2 * num_patches + ptr] = y;
+                                    positions[3 * num_patches + ptr] = x;
+                                    ptr++;
+                                }
+                            }
+                        }
+                    }
 
-                set_input_i32("positions", positions);
+                    set_input_i32("positions", positions);
+                }
             } break;
         case PROJECTOR_TYPE_STEP3VL:
             {
@@ -3078,7 +3132,13 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
     if (embeddings != nullptr) {
         // sanity check (assuming that all images in batch have the same number of tokens, so we only check the first one)
         const int n_tokens_out = embeddings->ne[1];
-        const int expected_n_tokens_out = model.n_output_tokens(&imgs.entries[0]);
+        const int n_full_tokens_out = model.n_output_tokens(&imgs.entries[0]);
+        const bool is_qwen3vl_sparse = (model.proj_type == PROJECTOR_TYPE_QWEN3VL &&
+                                        !g_qwen3vl_active_cells.empty() &&
+                                        (int) g_qwen3vl_active_cells.size() < n_full_tokens_out);
+        const int expected_n_tokens_out = is_qwen3vl_sparse
+            ? (int) g_qwen3vl_active_cells.size()
+            : n_full_tokens_out;
         if (n_tokens_out != expected_n_tokens_out) {
             LOG_ERR("%s: expected output %d tokens, got %d\n", __func__, expected_n_tokens_out, n_tokens_out);
             GGML_ABORT("Invalid number of output tokens");
@@ -3091,6 +3151,9 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         // if output is empty, skip the copy
         auto & out_batch_embd = *params->out_embd;
         if (!out_batch_embd.empty()) {
+            if (is_qwen3vl_sparse && out_batch_embd.size() >= (size_t) ggml_nelements(embeddings)) {
+                out_batch_embd.resize((size_t) ggml_nelements(embeddings));
+            }
             if (out_batch_embd.size() != (size_t)ggml_nelements(embeddings)) {
                 LOG_ERR("%s: output buffer has %zu elements but expected %zu\n", __func__, out_batch_embd.size(), (size_t)ggml_nelements(embeddings));
                 GGML_ABORT("Output buffer size mismatch");

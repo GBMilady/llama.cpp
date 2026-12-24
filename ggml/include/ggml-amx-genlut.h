@@ -1,7 +1,11 @@
 #pragma once
 
-// ggml-amx-genlut.h — Apple Silicon bare-metal AMX GENLUT (Mode 12: u4->f16) + FMA16
-// exact Q4_0 / Q4_K matrix multiplication accelerator (0% GPU, pure userland CPU/AMX).
+// ggml-amx-genlut.h — Apple Silicon bare-metal AMX GENLUT Zoo:
+//   - Mode 12 (u4->f16) + FMA16: Q4_0, Q4_K
+//   - Mode 14 (u5->f16) + FMA16: Q5_0, Q5_K (zero-padding 320B/8K)
+//   - Mode  8 (u2->f16) + FMA16: Q2_K, TQ2_0 (512 weights/load)
+//   - Mode 11 (u4->f32) + FMA32: exact FP32-accumulated Q4_0/Q4_K outlier/precision path
+// Pure userland CPU/AMX, 0% GPU.
 
 #include "ggml.h"
 
@@ -15,8 +19,11 @@ extern "C" {
 
 #if defined(__APPLE__) && defined(__aarch64__)
 
-// Returns true if AMX GENLUT Q4_0/Q4_K acceleration is enabled (default ON; disable via GGML_AMX_GENLUT=0).
+// Returns true if AMX GENLUT acceleration is enabled (default ON; disable via GGML_AMX_GENLUT=0).
 GGML_API bool ggml_amx_genlut_available(void);
+
+// Returns true if the given quantized ggml_type is supported by AMX GENLUT.
+GGML_API bool ggml_amx_genlut_type_supported(enum ggml_type type);
 
 // Standalone multi-threaded (GCD) Q4_0 / Q4_K MUL_MAT for a single 2D plane:
 //   dst[m * dst_stride + n] = sum_k src1[m * src1_stride + k] * dequant(src0_plane[n, k])
@@ -65,6 +72,7 @@ GGML_API void ggml_amx_genlut_log_stats(void);
 #else
 
 static inline bool ggml_amx_genlut_available(void) { return false; }
+static inline bool ggml_amx_genlut_type_supported(enum ggml_type type) { GGML_UNUSED(type); return false; }
 
 static inline bool ggml_amx_genlut_mul_mat_plane_f32(
     enum ggml_type src0_type, const void * src0_plane_data, size_t src0_nb1,

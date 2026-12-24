@@ -12,6 +12,13 @@
 #include <stdexcept>
 #include <vector>
 
+#if defined(__APPLE__) && defined(__aarch64__)
+#ifndef ACCELERATE_NEW_LAPACK
+#define ACCELERATE_NEW_LAPACK
+#endif
+#include <Accelerate/Accelerate.h>
+#endif
+
 //
 // mtmd_graph
 //
@@ -423,6 +430,32 @@ ggml_tensor * mtmd_graph::build_norm(
 }
 
 #if defined(__APPLE__) && defined(__aarch64__)
+static void mtmd_ane_tensor_to_f32(const struct ggml_tensor * t, float * dst, int64_t n_elems) {
+    if (!t || !t->data) {
+        std::memset(dst, 0, (size_t) n_elems * sizeof(float));
+        return;
+    }
+    if (t->type == GGML_TYPE_F32) {
+        if (t->ne[1] <= 1 || t->nb[1] == (size_t) t->ne[0] * sizeof(float)) {
+            std::memcpy(dst, t->data, (size_t) n_elems * sizeof(float));
+        } else {
+            const int64_t cols = t->ne[0];
+            const int64_t rows = n_elems / cols;
+            for (int64_t r = 0; r < rows; ++r) {
+                std::memcpy(dst + r * cols, (const uint8_t *) t->data + (size_t) r * t->nb[1], (size_t) cols * sizeof(float));
+            }
+        }
+        return;
+    }
+    const auto * tr = ggml_get_type_traits(t->type);
+    GGML_ASSERT(tr && tr->to_float != nullptr);
+    const int64_t cols = t->ne[0];
+    const int64_t rows = (cols > 0) ? (n_elems / cols) : 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        tr->to_float((const uint8_t *) t->data + (size_t) r * t->nb[1], dst + r * cols, cols);
+    }
+}
+
 static void mtmd_ane_gelu_mlp_cb(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
     (void) nth;
     if (ith != 0) return;
@@ -440,33 +473,49 @@ static void mtmd_ane_gelu_mlp_cb(struct ggml_tensor * dst, int ith, int nth, voi
         return;
     }
 
-    // Safe CPU fallback if ANE is unavailable or circuit-broken
+    // Fast, crash-safe Apple Accelerate AMX fallback if ANE is unavailable, circuit-broken, or non-finite
     const int64_t N = cur->ne[1], K = up->ne[0], H = up->ne[1], O = down->ne[1];
     const float * x = (const float *) cur->data;
     float * y = (float *) dst->data;
-    std::vector<float> row_w((size_t) std::max(K, H));
-    std::vector<float> mid((size_t) N * (size_t) H, 0.0f);
-    std::vector<float> bu((size_t) H, 0.0f), bd((size_t) O, 0.0f);
-    if (up_b)   ggml_get_type_traits(up_b->type)->to_float(up_b->data, bu.data(), H);
-    if (down_b) ggml_get_type_traits(down_b->type)->to_float(down_b->data, bd.data(), O);
-    const auto * tr_u = ggml_get_type_traits(up->type);
-    for (int64_t h = 0; h < H; ++h) {
-        tr_u->to_float((const uint8_t *) up->data + (size_t) h * up->nb[1], row_w.data(), K);
-        for (int64_t n = 0; n < N; ++n) {
-            float acc = bu[(size_t) h];
-            const float * xn = x + n * K;
-            for (int64_t k = 0; k < K; ++k) acc += xn[k] * row_w[(size_t) k];
-            mid[(size_t) n * (size_t) H + (size_t) h] = 0.5f * acc * (1.0f + std::tanhf(0.7978845608f * (acc + 0.044715f * acc * acc * acc)));
+
+    std::vector<float> Wu((size_t) H * (size_t) K);
+    std::vector<float> Wd((size_t) O * (size_t) H);
+    std::vector<float> mid((size_t) N * (size_t) H);
+    std::vector<float> bu((size_t) H, 0.0f);
+    std::vector<float> bd((size_t) O, 0.0f);
+
+    mtmd_ane_tensor_to_f32(up,     Wu.data(), H * K);
+    mtmd_ane_tensor_to_f32(down,   Wd.data(), O * H);
+    if (up_b)   mtmd_ane_tensor_to_f32(up_b,   bu.data(), H);
+    if (down_b) mtmd_ane_tensor_to_f32(down_b, bd.data(), O);
+
+    // mid[N, H] = x[N, K] @ Wu[H, K]^T
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                (int) N, (int) H, (int) K,
+                1.0f, x, (int) K, Wu.data(), (int) K,
+                0.0f, mid.data(), (int) H);
+
+    // mid = gelu_tanh(mid + bu)
+    for (int64_t n = 0; n < N; ++n) {
+        float * row = mid.data() + n * H;
+        for (int64_t h = 0; h < H; ++h) {
+            const float v = row[h] + bu[(size_t) h];
+            row[h] = 0.5f * v * (1.0f + std::tanhf(0.7978845608f * (v + 0.044715f * v * v * v)));
         }
     }
-    const auto * tr_d = ggml_get_type_traits(down->type);
-    for (int64_t o = 0; o < O; ++o) {
-        tr_d->to_float((const uint8_t *) down->data + (size_t) o * down->nb[1], row_w.data(), H);
+
+    // y[N, O] = mid[N, H] @ Wd[O, H]^T
+    cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                (int) N, (int) O, (int) H,
+                1.0f, mid.data(), (int) H, Wd.data(), (int) H,
+                0.0f, y, (int) O);
+
+    if (down_b) {
         for (int64_t n = 0; n < N; ++n) {
-            float acc = bd[(size_t) o];
-            const float * mn = mid.data() + n * H;
-            for (int64_t h = 0; h < H; ++h) acc += mn[h] * row_w[(size_t) h];
-            y[n * O + o] = acc;
+            float * row = y + n * O;
+            for (int64_t o = 0; o < O; ++o) {
+                row[o] += bd[(size_t) o];
+            }
         }
     }
 }
@@ -485,13 +534,15 @@ ggml_tensor * mtmd_graph::build_ffn(
 
 #if defined(__APPLE__) && defined(__aarch64__)
     // Hardware-fused single-dispatch MIL GeLU MLP on Apple H15 ANE:
-    // Fuses up(+bias) -> gelu_tanh -> down(+bias) into 1 ANE dispatch (eliminates 4304-wide CPU GELU & pack/unpack!)
+    // Strictly gated to explicitly registered vision MLP weight pairs (up, down).
     if (type_op == FFN_GELU && !gate && up && down &&
         cur->type == GGML_TYPE_F32 && cur->ne[2] == 1 && cur->ne[3] == 1 &&
-        cur->ne[1] >= 64 && up->ne[0] >= 512 && up->ne[1] >= 512 &&
+        cur->ne[1] >= 64 && up->ne[0] == cur->ne[0] && down->ne[0] == up->ne[1] &&
+        up->ne[0] >= 512 && up->ne[1] >= 512 &&
         up->ne[2] == 1 && up->ne[3] == 1 && down->ne[2] == 1 && down->ne[3] == 1 &&
         up->data != nullptr && down->data != nullptr &&
         up->buffer != nullptr && ggml_backend_buft_is_host(ggml_backend_buffer_get_type(up->buffer)) &&
+        ggml_ane_is_registered_gelu_mlp(up, down) &&
         ggml_ane_available()) {
         static int ane_mm_fused = -1;
         if (ane_mm_fused < 0) {

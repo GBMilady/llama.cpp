@@ -4679,6 +4679,20 @@ struct mtmd_model_loader {
 // loading
 //
 
+mtmd_model::~mtmd_model() {
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (ctx_data) {
+        std::vector<const struct ggml_tensor *> ts;
+        for (struct ggml_tensor * t = ggml_get_first_tensor(ctx_data.get()); t; t = ggml_get_next_tensor(ctx_data.get(), t)) {
+            ts.push_back(t);
+        }
+        if (!ts.empty()) {
+            ggml_ane_unregister_tensors(ts.data(), ts.size());
+        }
+    }
+#endif
+}
+
 mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params, ggml_backend_buffer_type_t buft) {
     mtmd_model_loader loader(fname,
         /* skip_tensors */ false,

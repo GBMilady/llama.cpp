@@ -347,6 +347,11 @@ void ggml_metal_free(ggml_metal_t ctx) {
 
     if (ctx->ane_event) {
         ggml_ane_async_barrier();
+    }
+    if (ctx->ane_listen_q) {
+        dispatch_sync(ctx->ane_listen_q, ^{});
+    }
+    if (ctx->ane_event) {
         [ctx->ane_event release];
         ctx->ane_event = nil;
     }
@@ -671,16 +676,22 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
 }
 
 typedef struct {
-    id<MTLSharedEvent> ev;
-    uint64_t           done_val;
+    id<MTLSharedEvent>   ev;
+    uint64_t             done_val;
     dispatch_semaphore_t sem;
-    float            * staging;
-    float            * dst_out;
-    size_t             n_bytes;
+    float              * staging;
+    float              * dst_out;
+    size_t               n_bytes;
+    ggml_metal_t         ctx;
+    bool                 ok;
 } ggml_metal_ane_done_t;
 
-static void ggml_metal_ane_signal_done(void * userdata) {
+static _Atomic bool g_ane_shexp_latched_off = false;
+static _Atomic bool g_ane_df2_latched_off   = false;
+
+static void ggml_metal_ane_signal_done(void * userdata, bool ok) {
     ggml_metal_ane_done_t * d = (ggml_metal_ane_done_t *) userdata;
+    d->ok = ok;
     dispatch_semaphore_signal(d->sem);
 }
 
@@ -779,7 +790,7 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             shexp_mode = GGML_ANE_MODE_PALETTE256;
         }
     }
-    if (env_shexp == 0 || gf->n_nodes < 64 || !ggml_ane_available()) {
+    if (env_shexp == 0 || g_ane_shexp_latched_off || gf->n_nodes < 64 || !ggml_ane_available()) {
         return false;
     }
 
@@ -881,8 +892,22 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
     // Map trigger (after cur_idx), copy-commit (after d_idx's prior GPU ops, right before wait_idx)
     int * trig_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
     int * wait_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
+    if (!trig_job || !wait_job) {
+        free(trig_job);
+        free(wait_job);
+        free(skip);
+        return false;
+    }
     for (int i = 0; i < gf->n_nodes; ++i) { trig_job[i] = -1; wait_job[i] = -1; }
     for (int k = 0; k < n_jobs; ++k) {
+        // Reject duplicate/overlapping trigger or wait indices to guarantee sequential staging safety
+        if (trig_job[jobs[k].cur_idx] >= 0 || wait_job[jobs[k].wait_idx] >= 0 ||
+            (k > 0 && jobs[k].cur_idx < jobs[k - 1].wait_idx)) {
+            free(trig_job);
+            free(wait_job);
+            free(skip);
+            return false;
+        }
         trig_job[jobs[k].cur_idx]  = k;
         wait_job[jobs[k].wait_idx] = k;
     }
@@ -894,8 +919,20 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         if (nb > max_staging) max_staging = nb;
     }
     if (ctx->ane_staging_bytes < max_staging) {
+        // Drain any in-flight ANE & listener callbacks before reallocating staging buffer
+        ggml_ane_async_barrier();
+        if (ctx->ane_listen_q) {
+            dispatch_sync(ctx->ane_listen_q, ^{});
+        }
+        float * new_buf = (float *) malloc(max_staging);
+        if (!new_buf) {
+            free(trig_job);
+            free(wait_job);
+            free(skip);
+            return false;
+        }
         free(ctx->ane_staging);
-        ctx->ane_staging = (float *) malloc(max_staging);
+        ctx->ane_staging = new_buf;
         ctx->ane_staging_bytes = max_staging;
     }
 
@@ -903,17 +940,44 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
     uint64_t * sig_copy = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
     uint64_t * sig_out  = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
     ggml_metal_ane_done_t ** job_states = (ggml_metal_ane_done_t **) calloc((size_t) n_jobs, sizeof(ggml_metal_ane_done_t *));
+    if (!sig_in || !sig_copy || !sig_out || !job_states) {
+        free(job_states);
+        free(sig_in);
+        free(sig_copy);
+        free(sig_out);
+        free(trig_job);
+        free(wait_job);
+        free(skip);
+        return false;
+    }
     for (int k = 0; k < n_jobs; ++k) {
         sig_in[k]   = ++ctx->ane_event_seq;
         sig_copy[k] = ++ctx->ane_event_seq;
         sig_out[k]  = ++ctx->ane_event_seq;
         ggml_metal_ane_done_t * st = (ggml_metal_ane_done_t *) calloc(1, sizeof(ggml_metal_ane_done_t));
+        if (!st) {
+            for (int j = 0; j < k; ++j) {
+                dispatch_release(job_states[j]->sem);
+                [job_states[j]->ev release];
+                free(job_states[j]);
+            }
+            free(job_states);
+            free(sig_in);
+            free(sig_copy);
+            free(sig_out);
+            free(trig_job);
+            free(wait_job);
+            free(skip);
+            return false;
+        }
         st->ev       = [ctx->ane_event retain];
         st->done_val = sig_out[k];
         st->sem      = dispatch_semaphore_create(0);
         st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
         st->staging  = ctx->ane_staging;
         st->dst_out  = (float *) jobs[k].out->data;
+        st->ctx      = ctx;
+        st->ok       = false;
         job_states[k] = st;
     }
 
@@ -933,8 +997,15 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             const uint64_t v_copy = sig_copy[k];
             [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_copy block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
                 (void) e; (void) value;
-                dispatch_semaphore_wait(st->sem, DISPATCH_TIME_FOREVER);
-                memcpy(st->dst_out, st->staging, st->n_bytes);
+                long wait_rc = dispatch_semaphore_wait(st->sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
+                if (wait_rc == 0 && st->ok) {
+                    memcpy(st->dst_out, st->staging, st->n_bytes);
+                } else {
+                    GGML_LOG_WARN("[ggml-ane] shexp async %s; latching GGML_ANE_SHEXP off and failing graph cleanly\n",
+                                  wait_rc != 0 ? "timed out" : "failed");
+                    g_ane_shexp_latched_off = true;
+                    st->ctx->has_error = true;
+                }
                 st->ev.signaledValue = st->done_val;
                 dispatch_release(st->sem);
                 [st->ev release];
@@ -973,8 +1044,7 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                 if (!ggml_ane_swiglu_ffn_submit_async(job.w_gate, job.w_up, job.w_down,
                         (const float *) job.cur->data, st->staging,
                         job.cur->ne[1], 512, shexp_mode, ggml_metal_ane_signal_done, st)) {
-                    memset(st->staging, 0, st->n_bytes);
-                    ggml_metal_ane_signal_done(st);
+                    ggml_metal_ane_signal_done(st, false);
                 }
             }];
             [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
@@ -1015,7 +1085,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
             df2_mode = GGML_ANE_MODE_PALETTE16;
         }
     }
-    if (env_df2 == 0 || gf->n_nodes > 800 || !ggml_ane_available()) {
+    if (env_df2 == 0 || g_ane_df2_latched_off || gf->n_nodes > 800 || !ggml_ane_available()) {
         return false;
     }
 
@@ -1100,13 +1170,22 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
                 ggml_metal_wait_cmd_buf(ctx->cmd_buf_last, ctx->spin_wait_ns);
                 ctx->cmd_buf_last = nil;
             }
+            bool ane_ok = false;
             if (j->kind == 1) {
-                ggml_ane_mul_mat_f32(j->w0, (const float *) j->x->data, (float *) j->out->data,
-                                     j->x->ne[1], 16, df2_mode);
+                ane_ok = ggml_ane_mul_mat_f32(j->w0, (const float *) j->x->data, (float *) j->out->data,
+                                              j->x->ne[1], 16, df2_mode);
             } else {
-                ggml_ane_swiglu_ffn_f32(j->w0, j->w1, j->w2,
-                                        (const float *) j->x->data, (float *) j->out->data,
-                                        j->x->ne[1], 32, df2_mode);
+                ane_ok = ggml_ane_swiglu_ffn_f32(j->w0, j->w1, j->w2,
+                                                 (const float *) j->x->data, (float *) j->out->data,
+                                                 j->x->ne[1], 32, df2_mode);
+            }
+            if (!ane_ok) {
+                GGML_LOG_WARN("[ggml-ane] DFlash2 ANE eval failed; latching GGML_ANE_DFLASH2 off\n");
+                g_ane_df2_latched_off = true;
+                ctx->has_error = true;
+                free(skip);
+                free(exec_map);
+                return true;
             }
             i++;
             continue;

@@ -30,6 +30,9 @@ GGML_API void ggml_ane_register_linear_group(
         int32_t                            w_tile,
         enum ggml_ane_weight_mode          mode);
 
+// Returns true if this weight tensor was explicitly registered for ANE linear dispatch.
+GGML_API bool ggml_ane_is_registered_linear(const struct ggml_tensor * weight);
+
 // Registers a group of (up, up_b, down, down_b) GeLU-MLP layers for lazy multi-function MIL
 // hardware fusion on first use (0 ms at model load; fuses 27 ViT MLPs into 1 ANE slot!).
 GGML_API void ggml_ane_register_gelu_mlp_group(
@@ -39,6 +42,17 @@ GGML_API void ggml_ane_register_gelu_mlp_group(
         const struct ggml_tensor * const * b_downs,
         size_t                             n_layers,
         int32_t                            w_tile);
+
+// Returns true if this (w_up, w_down) pair was explicitly registered for fused MIL GeLU MLP.
+GGML_API bool ggml_ane_is_registered_gelu_mlp(
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down);
+
+// Unregisters tensors from all pending groups, provenance sets, and compiled ANE caches.
+// Must be called before freeing a model whose weight tensors were registered with ggml-ane.
+GGML_API void ggml_ane_unregister_tensors(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights);
 
 // Hardware-fused single-dispatch MIL GeLU MLP on ANE:
 //   out_f32 = down(gelu_tanh(up(x_f32) + b_up)) + b_down
@@ -101,6 +115,7 @@ GGML_API bool ggml_ane_swiglu_ffn_f32(
         enum ggml_ane_weight_mode  mode);
 
 // Submits a fused SwiGLU FFN asynchronously on a dedicated high-priority queue.
+// on_complete receives (userdata, ok) where ok == true iff ANE produced valid finite output.
 GGML_API bool ggml_ane_swiglu_ffn_submit_async(
         const struct ggml_tensor * w_gate,
         const struct ggml_tensor * w_up,
@@ -110,7 +125,7 @@ GGML_API bool ggml_ane_swiglu_ffn_submit_async(
         int64_t                    n_tokens,
         int32_t                    w_tile,
         enum ggml_ane_weight_mode  mode,
-        void                    (* on_complete)(void *),
+        void                    (* on_complete)(void *, bool),
         void                     * userdata);
 
 // Flushes all queued async ANE tasks (waits until empty).
@@ -134,6 +149,11 @@ static inline void ggml_ane_register_linear_group(
     (void) weights; (void) n_weights; (void) w_tile; (void) mode;
 }
 
+static inline bool ggml_ane_is_registered_linear(const struct ggml_tensor * weight) {
+    (void) weight;
+    return false;
+}
+
 static inline void ggml_ane_register_gelu_mlp_group(
         const struct ggml_tensor * const * w_ups,
         const struct ggml_tensor * const * b_ups,
@@ -142,6 +162,19 @@ static inline void ggml_ane_register_gelu_mlp_group(
         size_t                             n_layers,
         int32_t                            w_tile) {
     (void) w_ups; (void) b_ups; (void) w_downs; (void) b_downs; (void) n_layers; (void) w_tile;
+}
+
+static inline bool ggml_ane_is_registered_gelu_mlp(
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down) {
+    (void) w_up; (void) w_down;
+    return false;
+}
+
+static inline void ggml_ane_unregister_tensors(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights) {
+    (void) weights; (void) n_weights;
 }
 
 static inline bool ggml_ane_gelu_mlp_f32(
@@ -225,7 +258,7 @@ static inline bool ggml_ane_swiglu_ffn_submit_async(
         int64_t                    n_tokens,
         int32_t                    w_tile,
         enum ggml_ane_weight_mode  mode,
-        void                    (* on_complete)(void *),
+        void                    (* on_complete)(void *, bool),
         void                     * userdata) {
     (void) w_gate; (void) w_up; (void) w_down;
     (void) x_f32; (void) out_f32; (void) n_tokens;

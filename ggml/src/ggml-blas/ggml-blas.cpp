@@ -39,26 +39,25 @@ struct ggml_ane_blas_cfg {
 };
 
 static const ggml_ane_blas_cfg & ggml_ane_blas_get_cfg() {
-    static ggml_ane_blas_cfg cfg;
-    static bool inited = false;
-    if (!inited) {
-        inited = true;
+    static const ggml_ane_blas_cfg cfg = []() {
+        ggml_ane_blas_cfg c;
         const char * ev = std::getenv("GGML_ANE_MMPROJ");
-        cfg.mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0 ? 1 : 0) : 1;
+        c.mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0 ? 1 : 0) : 1;
         const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
         if (mv) {
-            if (std::strcmp(mv, "dense") == 0)     cfg.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
-            else if (std::strcmp(mv, "p256") == 0) cfg.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
-            else if (std::strcmp(mv, "p16") == 0)  cfg.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
-            else                                   cfg.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
+            if (std::strcmp(mv, "dense") == 0)     c.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
+            else if (std::strcmp(mv, "p256") == 0) c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
+            else if (std::strcmp(mv, "p16") == 0)  c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
+            else                                   c.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
         }
         const char * dv = std::getenv("GGML_ANE_DFLASH2");
-        cfg.dflash2_en = (dv && dv[0] != '\0') ? (std::atoi(dv) != 0 ? 1 : 0) : 0;
+        c.dflash2_en = (dv && dv[0] != '\0') ? (std::atoi(dv) != 0 ? 1 : 0) : 0;
         const char * pv = std::getenv("GGML_ANE_DFLASH2_PALETTE");
         if (pv && std::atoi(pv) == 16) {
-            cfg.dflash2_mode = (int) GGML_ANE_MODE_PALETTE16;
+            c.dflash2_mode = (int) GGML_ANE_MODE_PALETTE16;
         }
-    }
+        return c;
+    }();
     return cfg;
 }
 
@@ -66,6 +65,8 @@ static bool ggml_ane_blas_eligible_mmproj(const struct ggml_tensor * node) {
     if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) return false;
     const auto * s0 = node->src[0];
     const auto * s1 = node->src[1];
+    if (!ggml_ane_is_registered_linear(s0)) return false;
+    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
     return s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
            s1->type == GGML_TYPE_F32 &&
            s1->nb[1] == (size_t) s1->ne[0] * sizeof(float) &&

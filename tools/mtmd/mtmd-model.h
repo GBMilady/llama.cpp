@@ -1614,6 +1614,8 @@ struct mtmd_model {
 
     // read a chatterbox tensor by name as F32, returns the element count (0 if not found), out may be null to query the size
     size_t cbx_read_tensor(const char * name, float * out, size_t n_max) const;
+
+    ~mtmd_model();
 };
 
 struct mtmd_model_params {

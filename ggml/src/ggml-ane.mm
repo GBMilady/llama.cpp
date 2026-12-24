@@ -31,6 +31,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -88,6 +89,8 @@ static AneRuntime & ane_rt() {
 }
 
 static std::once_flag g_ane_init_once;
+static int g_ane_async_q_key = 0;
+static std::mutex g_compile_mtx;
 
 static void ane_init_once() {
     std::call_once(g_ane_init_once, []() {
@@ -116,6 +119,9 @@ static void ane_init_once() {
             dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
                 DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
             rt.async_q = dispatch_queue_create("com.ggml.ane.async", attr);
+            if (rt.async_q) {
+                dispatch_queue_set_specific(rt.async_q, &g_ane_async_q_key, &g_ane_async_q_key, nullptr);
+            }
             std::atexit([]() {
                 if (ane_rt().stats) {
                     ggml_ane_print_stats();
@@ -406,56 +412,110 @@ static std::vector<std::weak_ptr<AneBundle>> g_loaded_bundles;
 
 static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
     auto & rt = ane_rt();
-    if (rt.load_broken.load(std::memory_order_acquire)) {
+    if (rt.load_broken.load(std::memory_order_acquire) || !bundle || bundle->model == nil) {
         return false;
     }
-    std::lock_guard<std::mutex> lk(g_loaded_mtx);
-    if (bundle->loaded) {
-        bundle->last_used.store(rt.use_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
-        return true;
-    }
 
-    // Prune expired entries & count currently loaded bundles
-    std::vector<std::shared_ptr<AneBundle>> live;
-    live.reserve(g_loaded_bundles.size());
-    for (auto & wp : g_loaded_bundles) {
-        if (auto sp = wp.lock()) {
-            if (sp->loaded) live.push_back(sp);
+    // Lock-order invariant: NEVER acquire victim->eval_mtx while holding g_loaded_mtx!
+    // Collect any LRU eviction victims under g_loaded_mtx, drop g_loaded_mtx, then unload victims.
+    while (true) {
+        std::vector<std::shared_ptr<AneBundle>> victims;
+        {
+            std::lock_guard<std::mutex> lk(g_loaded_mtx);
+            if (rt.load_broken.load(std::memory_order_acquire)) {
+                return false;
+            }
+            if (bundle->loaded) {
+                bundle->last_used.store(rt.use_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+                return true;
+            }
+
+            // Prune expired/unloaded entries & count currently loaded bundles
+            std::vector<std::shared_ptr<AneBundle>> live;
+            live.reserve(g_loaded_bundles.size());
+            for (auto & wp : g_loaded_bundles) {
+                if (auto sp = wp.lock()) {
+                    if (sp->loaded) live.push_back(sp);
+                }
+            }
+
+            while ((int) live.size() >= rt.max_loaded) {
+                auto victim_it = std::min_element(live.begin(), live.end(),
+                    [](const auto & a, const auto & b) {
+                        return a->last_used.load(std::memory_order_relaxed) < b->last_used.load(std::memory_order_relaxed);
+                    });
+                auto victim = *victim_it;
+                live.erase(victim_it);
+                if (victim.get() != bundle.get()) {
+                    victims.push_back(std::move(victim));
+                }
+            }
+
+            if (victims.empty()) {
+                @autoreleasepool {
+                    NSError * err = nil;
+                    BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+                        bundle->model, @selector(loadWithQoS:options:error:), 21u, @{}, &err);
+                    if (!ok) {
+                        bool expected = false;
+                        if (rt.load_broken.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                            GGML_LOG_WARN("[ggml-ane] ANE load failed (%s); falling back cleanly to CPU/BLAS/GPU\n",
+                                          err ? err.localizedDescription.UTF8String : "unknown");
+                        }
+                        return false;
+                    }
+                    bundle->loaded = true;
+                    bundle->last_used.store(rt.use_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
+                    live.push_back(bundle);
+                }
+
+                g_loaded_bundles.clear();
+                for (auto & sp : live) g_loaded_bundles.push_back(sp);
+                return true;
+            }
+
+            // Update live list without victims, then drop g_loaded_mtx before acquiring victim->eval_mtx
+            g_loaded_bundles.clear();
+            for (auto & sp : live) g_loaded_bundles.push_back(sp);
+        }
+
+        for (auto & victim : victims) {
+            std::lock_guard<std::mutex> elk(victim->eval_mtx);
+            victim->unload_locked();
         }
     }
+}
 
-    // Hard LRU eviction before loading if at cap
-    while ((int) live.size() >= rt.max_loaded) {
-        auto victim_it = std::min_element(live.begin(), live.end(),
-            [](const auto & a, const auto & b) {
-                return a->last_used.load(std::memory_order_relaxed) < b->last_used.load(std::memory_order_relaxed);
-            });
-        auto victim = *victim_it;
-        live.erase(victim_it);
-        std::lock_guard<std::mutex> elk(victim->eval_mtx);
-        victim->unload_locked();
+static bool ane_init_bundle_io(const std::shared_ptr<AneBundle> & bundle, size_t in_bytes, size_t out_bytes, size_t n_procs) {
+    auto & rt = ane_rt();
+    bundle->in_s  = ane_make_surface(in_bytes);
+    bundle->out_s = ane_make_surface(out_bytes);
+    if (!bundle->in_s || !bundle->out_s) {
+        std::lock_guard<std::mutex> elk(bundle->eval_mtx);
+        bundle->unload_locked();
+        return false;
     }
-
-    @autoreleasepool {
-        NSError * err = nil;
-        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
-            bundle->model, @selector(loadWithQoS:options:error:), 21u, @{}, &err);
-        if (!ok) {
-            // Trip circuit breaker immediately to avoid repeated daemon timeouts
-            bool expected = false;
-            if (rt.load_broken.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-                GGML_LOG_WARN("[ggml-ane] ANE load failed (%s); falling back cleanly to CPU/BLAS/GPU\n",
-                              err ? err.localizedDescription.UTF8String : "unknown");
-            }
+    id inO  = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->in_s);
+    id outO = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->out_s);
+    if (!inO || !outO) {
+        std::lock_guard<std::mutex> elk(bundle->eval_mtx);
+        bundle->unload_locked();
+        return false;
+    }
+    bundle->reqs.resize(n_procs);
+    for (size_t k = 0; k < n_procs; ++k) {
+        id req = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
+            (id) rt.cls_req,
+            @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
+            @[inO], @[@0], @[outO], @[@0], nil, nil, @(k));
+        if (!req) {
+            bundle->reqs.clear();
+            std::lock_guard<std::mutex> elk(bundle->eval_mtx);
+            bundle->unload_locked();
             return false;
         }
-        bundle->loaded = true;
-        bundle->last_used.store(rt.use_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
-        live.push_back(bundle);
+        bundle->reqs[k] = req;
     }
-
-    g_loaded_bundles.clear();
-    for (auto & sp : live) g_loaded_bundles.push_back(sp);
     return true;
 }
 
@@ -513,8 +573,8 @@ static std::shared_ptr<AneBundle> ane_compile_bundle(
         } mutableCopy];
 
         for (size_t k = 0; k < slices.size(); ++k) {
-            NSString * netName  = [NSString stringWithFormat:@"net_%zu", k];
-            NSString * procName = [NSString stringWithFormat:@"p_%zu", k];
+            NSString * netName  = [NSString stringWithFormat:@"net_%03zu", k];
+            NSString * procName = [NSString stringWithFormat:@"p_%03zu", k];
             [netNames addObject:netName];
 
             NSMutableDictionary * params = [@{
@@ -593,42 +653,37 @@ static std::shared_ptr<AneBundle> ane_compile_bundle(
             (id) rt.cls_inmem, @selector(inMemoryModelWithDescriptor:), desc);
         if (!model) return nullptr;
 
-        NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
-        NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
-        NSFileManager * fm = [NSFileManager defaultManager];
-        [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
-        [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
-        [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
+        {
+            std::lock_guard<std::mutex> clk(g_compile_mtx);
+            NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
+            NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
+            NSFileManager * fm = [NSFileManager defaultManager];
+            [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
+            [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
+            [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
 
-        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
-            model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
-        if (!ok) {
-            if (rt.stats) {
-                std::fprintf(stderr, "[ggml-ane] compile FAIL K=%lld M=%lld W=%d n_proc=%zu: %s\n",
-                             (long long) K, (long long) M, w_tile, slices.size(),
-                             err ? err.localizedDescription.UTF8String : "nil");
+            BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+                model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
+            if (!ok) {
+                if (rt.stats) {
+                    std::fprintf(stderr, "[ggml-ane] compile FAIL K=%lld M=%lld W=%d n_proc=%zu: %s\n",
+                                 (long long) K, (long long) M, w_tile, slices.size(),
+                                 err ? err.localizedDescription.UTF8String : "nil");
+                }
+                [fm removeItemAtPath:td error:nil];
+                return nullptr;
+            }
+
+            bundle->model = model;
+            if (!ane_ensure_loaded(bundle)) {
+                [fm removeItemAtPath:td error:nil];
+                return nullptr;
             }
             [fm removeItemAtPath:td error:nil];
-            return nullptr;
         }
 
-        bundle->model = model;
-        if (!ane_ensure_loaded(bundle)) {
-            [fm removeItemAtPath:td error:nil];
+        if (!ane_init_bundle_io(bundle, (size_t) in_d, (size_t) out_d, slices.size())) {
             return nullptr;
-        }
-        [fm removeItemAtPath:td error:nil];
-
-        bundle->in_s  = ane_make_surface((size_t) in_d);
-        bundle->out_s = ane_make_surface((size_t) out_d);
-        id inO  = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->in_s);
-        id outO = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->out_s);
-        bundle->reqs.resize(slices.size());
-        for (size_t k = 0; k < slices.size(); ++k) {
-            bundle->reqs[k] = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
-                (id) rt.cls_req,
-                @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
-                @[inO], @[@0], @[outO], @[@0], nil, nil, @(k));
         }
 
         rt.n_bundles.fetch_add(1, std::memory_order_relaxed);
@@ -658,12 +713,14 @@ static void ane_pack_f32_to_f16_T(
             __fp16 * d2 = dst + (c0 + 2) * row_stride_h;
             __fp16 * d3 = dst + (c0 + 3) * row_stride_h;
             const float32x4_t vsc = vdupq_n_f32(inv_x_scale);
+            const float32x4_t vlo = vdupq_n_f32(-65504.0f);
+            const float32x4_t vhi = vdupq_n_f32( 65504.0f);
             int64_t t = 0;
             for (; t + 4 <= n_tok; t += 4) {
-                float32x4_t r0 = vmulq_f32(vld1q_f32(src + (t + 0) * K + c0), vsc);
-                float32x4_t r1 = vmulq_f32(vld1q_f32(src + (t + 1) * K + c0), vsc);
-                float32x4_t r2 = vmulq_f32(vld1q_f32(src + (t + 2) * K + c0), vsc);
-                float32x4_t r3 = vmulq_f32(vld1q_f32(src + (t + 3) * K + c0), vsc);
+                float32x4_t r0 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(src + (t + 0) * K + c0), vsc), vlo), vhi);
+                float32x4_t r1 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(src + (t + 1) * K + c0), vsc), vlo), vhi);
+                float32x4_t r2 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(src + (t + 2) * K + c0), vsc), vlo), vhi);
+                float32x4_t r3 = vminq_f32(vmaxq_f32(vmulq_f32(vld1q_f32(src + (t + 3) * K + c0), vsc), vlo), vhi);
                 float32x4_t t0 = vtrn1q_f32(r0, r1);
                 float32x4_t t1 = vtrn2q_f32(r0, r1);
                 float32x4_t t2 = vtrn1q_f32(r2, r3);
@@ -675,10 +732,10 @@ static void ane_pack_f32_to_f16_T(
             }
             for (; t < n_tok; ++t) {
                 const float * sp = src + t * K + c0;
-                d0[t] = (__fp16) (sp[0] * inv_x_scale);
-                d1[t] = (__fp16) (sp[1] * inv_x_scale);
-                d2[t] = (__fp16) (sp[2] * inv_x_scale);
-                d3[t] = (__fp16) (sp[3] * inv_x_scale);
+                d0[t] = (__fp16) std::clamp(sp[0] * inv_x_scale, -65504.0f, 65504.0f);
+                d1[t] = (__fp16) std::clamp(sp[1] * inv_x_scale, -65504.0f, 65504.0f);
+                d2[t] = (__fp16) std::clamp(sp[2] * inv_x_scale, -65504.0f, 65504.0f);
+                d3[t] = (__fp16) std::clamp(sp[3] * inv_x_scale, -65504.0f, 65504.0f);
             }
             if (n_tok < w_tile) {
                 const size_t pad = (size_t) (w_tile - n_tok) * sizeof(__fp16);
@@ -690,7 +747,7 @@ static void ane_pack_f32_to_f16_T(
         } else {
             for (int64_t dc = 0; dc < c_rem; ++dc) {
                 __fp16 * d = dst + (c0 + dc) * row_stride_h;
-                for (int64_t t = 0; t < n_tok; ++t) d[t] = (__fp16) (src[t * K + c0 + dc] * inv_x_scale);
+                for (int64_t t = 0; t < n_tok; ++t) d[t] = (__fp16) std::clamp(src[t * K + c0 + dc] * inv_x_scale, -65504.0f, 65504.0f);
                 if (n_tok < w_tile) std::memset(d + n_tok, 0, (size_t) (w_tile - n_tok) * sizeof(__fp16));
             }
         }
@@ -702,7 +759,8 @@ static void ane_pack_f32_to_f16_T(
     }
 }
 
-static void ane_unpack_f16_T_to_f32(
+// Returns true iff every unpacked output element is finite (zero NaN/Inf).
+static bool ane_unpack_f16_T_to_f32(
         const __fp16 * src,
         float * dst,
         int64_t n_tok,
@@ -712,14 +770,18 @@ static void ane_unpack_f16_T_to_f32(
         float x_scale) {
     const int64_t n_tiles_t = (n_tok + 3) / 4;
     const bool parallel = (n_tok * M >= 262144);
+    std::atomic<bool> all_finite{true};
     auto body = [&](size_t t_blk) {
         const int64_t t0 = (int64_t) t_blk * 4;
         const int64_t t_rem = std::min<int64_t>(4, n_tok - t0);
+        const uint32x4_t exp_mask = vdupq_n_u32(0x7f800000u);
+        bool local_ok = true;
         if (t_rem == 4) {
             float * d0 = dst + (t0 + 0) * M;
             float * d1 = dst + (t0 + 1) * M;
             float * d2 = dst + (t0 + 2) * M;
             float * d3 = dst + (t0 + 3) * M;
+            uint32x4_t nonfin = vdupq_n_u32(0);
             int64_t m = 0;
             for (; m + 4 <= M; m += 4) {
                 float32x4_t r0 = vcvt_f32_f16(vld1_f16(src + (m + 0) * row_stride_h + t0));
@@ -732,32 +794,47 @@ static void ane_unpack_f16_T_to_f32(
                 float32x4_t u3 = vtrn2q_f32(r2, r3);
                 float32x4_t vsc = row_scales ? vmulq_f32(vld1q_f32(row_scales + m), vdupq_n_f32(x_scale))
                                              : vdupq_n_f32(x_scale);
-                vst1q_f32(d0 + m, vmulq_f32(vcombine_f32(vget_low_f32(u0),  vget_low_f32(u2)),  vsc));
-                vst1q_f32(d1 + m, vmulq_f32(vcombine_f32(vget_low_f32(u1),  vget_low_f32(u3)),  vsc));
-                vst1q_f32(d2 + m, vmulq_f32(vcombine_f32(vget_high_f32(u0), vget_high_f32(u2)), vsc));
-                vst1q_f32(d3 + m, vmulq_f32(vcombine_f32(vget_high_f32(u1), vget_high_f32(u3)), vsc));
+                float32x4_t o0 = vmulq_f32(vcombine_f32(vget_low_f32(u0),  vget_low_f32(u2)),  vsc);
+                float32x4_t o1 = vmulq_f32(vcombine_f32(vget_low_f32(u1),  vget_low_f32(u3)),  vsc);
+                float32x4_t o2 = vmulq_f32(vcombine_f32(vget_high_f32(u0), vget_high_f32(u2)), vsc);
+                float32x4_t o3 = vmulq_f32(vcombine_f32(vget_high_f32(u1), vget_high_f32(u3)), vsc);
+                vst1q_f32(d0 + m, o0);
+                vst1q_f32(d1 + m, o1);
+                vst1q_f32(d2 + m, o2);
+                vst1q_f32(d3 + m, o3);
+                nonfin = vorrq_u32(nonfin, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(o0), exp_mask), exp_mask));
+                nonfin = vorrq_u32(nonfin, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(o1), exp_mask), exp_mask));
+                nonfin = vorrq_u32(nonfin, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(o2), exp_mask), exp_mask));
+                nonfin = vorrq_u32(nonfin, vceqq_u32(vandq_u32(vreinterpretq_u32_f32(o3), exp_mask), exp_mask));
             }
+            if (vmaxvq_u32(nonfin) != 0) local_ok = false;
             for (; m < M; ++m) {
                 const float sc = row_scales ? (row_scales[m] * x_scale) : x_scale;
                 const __fp16 * sp = src + m * row_stride_h + t0;
-                d0[m] = (float) sp[0] * sc; d1[m] = (float) sp[1] * sc;
-                d2[m] = (float) sp[2] * sc; d3[m] = (float) sp[3] * sc;
+                const float v0 = (float) sp[0] * sc, v1 = (float) sp[1] * sc;
+                const float v2 = (float) sp[2] * sc, v3 = (float) sp[3] * sc;
+                d0[m] = v0; d1[m] = v1; d2[m] = v2; d3[m] = v3;
+                if (!std::isfinite(v0) || !std::isfinite(v1) || !std::isfinite(v2) || !std::isfinite(v3)) local_ok = false;
             }
         } else {
             for (int64_t dt = 0; dt < t_rem; ++dt) {
                 float * d = dst + (t0 + dt) * M;
                 for (int64_t m = 0; m < M; ++m) {
                     const float sc = row_scales ? (row_scales[m] * x_scale) : x_scale;
-                    d[m] = (float) src[m * row_stride_h + t0 + dt] * sc;
+                    const float v = (float) src[m * row_stride_h + t0 + dt] * sc;
+                    d[m] = v;
+                    if (!std::isfinite(v)) local_ok = false;
                 }
             }
         }
+        if (!local_ok) all_finite.store(false, std::memory_order_relaxed);
     };
     if (parallel) {
         dispatch_apply((size_t) n_tiles_t, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t tb) { body(tb); });
     } else {
         for (size_t tb = 0; tb < (size_t) n_tiles_t; ++tb) body(tb);
     }
+    return all_finite.load(std::memory_order_relaxed);
 }
 
 static float ane_compute_tile_scale(const float * src, size_t n) {
@@ -810,6 +887,12 @@ struct LinearKeyHash {
 
 static std::mutex g_linear_cache_mtx;
 static std::unordered_map<LinearKey, AneProcHandle, LinearKeyHash> g_linear_cache;
+static std::unordered_set<LinearKey, LinearKeyHash> g_failed_linear_keys;
+
+static std::mutex g_reg_mtx;
+static std::unordered_set<const struct ggml_tensor *> g_reg_linear_tensors;
+static std::unordered_set<const void *>               g_reg_linear_data;
+static std::vector<std::pair<const struct ggml_tensor *, const struct ggml_tensor *>> g_reg_gelu_pairs;
 
 struct PendingLinearGroup {
     std::vector<const struct ggml_tensor *> weights;
@@ -845,7 +928,10 @@ static void ane_flush_pending_group_for(const struct ggml_tensor * t) {
 static enum ggml_ane_weight_mode ane_resolve_mode(int64_t K, int64_t M, enum ggml_ane_weight_mode mode) {
     if (mode == GGML_ANE_MODE_AUTO) {
         // Fit <= 24 MiB SRAM in exact Dense FP16; compress > 12M weights (e.g. 4608x4608) with Palette256
-        return (K * M > 12000000LL) ? GGML_ANE_MODE_PALETTE256 : GGML_ANE_MODE_DENSE;
+        mode = (K * M > 12000000LL) ? GGML_ANE_MODE_PALETTE256 : GGML_ANE_MODE_DENSE;
+    }
+    if (mode == GGML_ANE_MODE_PALETTE16 && (K & 1) != 0) {
+        mode = GGML_ANE_MODE_PALETTE256;
     }
     return mode;
 }
@@ -859,6 +945,7 @@ static AneProcHandle ane_get_or_compile_linear(
     LinearKey key { src0->data, ane_hash_tensor(src0), K, M, w_tile, (int32_t) mode };
     {
         std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
+        if (g_failed_linear_keys.find(key) != g_failed_linear_keys.end()) return {};
         auto it = g_linear_cache.find(key);
         if (it != g_linear_cache.end()) return it->second;
     }
@@ -866,6 +953,7 @@ static AneProcHandle ane_get_or_compile_linear(
     ane_flush_pending_group_for(src0);
     {
         std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
+        if (g_failed_linear_keys.find(key) != g_failed_linear_keys.end()) return {};
         auto it = g_linear_cache.find(key);
         if (it != g_linear_cache.end()) return it->second;
     }
@@ -875,6 +963,11 @@ static AneProcHandle ane_get_or_compile_linear(
     std::vector<PackedWeightSlice> slices;
     slices.push_back(ane_pack_weight_slice(W_f32.data(), M, K, mode));
     auto bundle = ane_compile_bundle(slices, K, M, w_tile, mode);
+    if (!bundle) {
+        std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
+        g_failed_linear_keys.insert(key);
+        return {};
+    }
     AneProcHandle h { bundle, 0 };
 
     std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
@@ -968,44 +1061,40 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
             (id) rt.cls_inmem, @selector(inMemoryModelWithDescriptor:), desc);
         if (!model) return nullptr;
 
-        NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
-        NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
-        NSFileManager * fm = [NSFileManager defaultManager];
-        [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
-            withIntermediateDirectories:YES attributes:nil error:nil];
-        [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
-        [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
+        {
+            std::lock_guard<std::mutex> clk(g_compile_mtx);
+            NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
+            NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
+            NSFileManager * fm = [NSFileManager defaultManager];
+            [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
+                withIntermediateDirectories:YES attributes:nil error:nil];
+            [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+            [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
 
-        NSError * err = nil;
-        BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
-            model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
-        if (!ok) {
-            if (rt.stats) {
-                std::fprintf(stderr, "[ggml-ane] MIL compile FAIL cin=%lld cout=%lld W=%d n_proc=%zu: %s\n",
-                             (long long) cin, (long long) cout, w_tile, n_procs,
-                             err ? err.localizedDescription.UTF8String : "nil");
+            NSError * err = nil;
+            BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+                model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
+            if (!ok) {
+                if (rt.stats) {
+                    std::fprintf(stderr, "[ggml-ane] MIL compile FAIL cin=%lld cout=%lld W=%d n_proc=%zu: %s\n",
+                                 (long long) cin, (long long) cout, w_tile, n_procs,
+                                 err ? err.localizedDescription.UTF8String : "nil");
+                }
+                [fm removeItemAtPath:td error:nil];
+                return nullptr;
+            }
+
+            bundle->model = model;
+            if (!ane_ensure_loaded(bundle)) {
+                [fm removeItemAtPath:td error:nil];
+                return nullptr;
             }
             [fm removeItemAtPath:td error:nil];
-            return nullptr;
         }
 
-        bundle->model = model;
-        if (!ane_ensure_loaded(bundle)) {
-            [fm removeItemAtPath:td error:nil];
+        if (!ane_init_bundle_io(bundle, (size_t) cin * (size_t) bundle->row_stride_b,
+                                (size_t) cout * (size_t) bundle->row_stride_b, n_procs)) {
             return nullptr;
-        }
-        [fm removeItemAtPath:td error:nil];
-
-        bundle->in_s  = ane_make_surface((size_t) cin  * (size_t) bundle->row_stride_b);
-        bundle->out_s = ane_make_surface((size_t) cout * (size_t) bundle->row_stride_b);
-        id inO  = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->in_s);
-        id outO = ((id(*)(id, SEL, IOSurfaceRef)) objc_msgSend)((id) rt.cls_surf, @selector(objectWithIOSurface:), bundle->out_s);
-        bundle->reqs.resize(n_procs);
-        for (size_t k = 0; k < n_procs; ++k) {
-            bundle->reqs[k] = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
-                (id) rt.cls_req,
-                @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
-                @[inO], @[@0], @[outO], @[@0], nil, nil, @(k));
         }
 
         rt.n_bundles.fetch_add(1, std::memory_order_relaxed);
@@ -1027,25 +1116,38 @@ struct SwigluKey {
     const void * pg;
     const void * pu;
     const void * pd;
-    uint64_t     hg;
+    uint64_t     h_all;
     int32_t      w_tile;
     int32_t      mode;
 
     bool operator==(const SwigluKey & o) const {
-        return pg == o.pg && pu == o.pu && pd == o.pd && hg == o.hg && w_tile == o.w_tile && mode == o.mode;
+        return pg == o.pg && pu == o.pu && pd == o.pd && h_all == o.h_all && w_tile == o.w_tile && mode == o.mode;
     }
 };
 
 struct SwigluKeyHash {
     size_t operator()(const SwigluKey & k) const {
         uint64_t h = (uint64_t) (uintptr_t) k.pg ^ ((uint64_t) (uintptr_t) k.pu << 7) ^ ((uint64_t) (uintptr_t) k.pd << 13);
-        h ^= k.hg ^ ((uint64_t) k.w_tile << 16) ^ (uint64_t) k.mode;
+        h ^= k.h_all ^ ((uint64_t) k.w_tile << 16) ^ (uint64_t) k.mode;
         return (size_t) (h ^ (h >> 32));
     }
 };
 
+static inline SwigluKey ane_make_swiglu_key(
+        const struct ggml_tensor * wg,
+        const struct ggml_tensor * wu,
+        const struct ggml_tensor * wd,
+        int32_t w_tile,
+        enum ggml_ane_weight_mode mode) {
+    uint64_t h = ane_hash_tensor(wg);
+    h ^= ane_hash_tensor(wu) * 0x9e3779b97f4a7c15ULL;
+    h ^= ane_hash_tensor(wd) * 0xbf58476d1ce4e5b9ULL;
+    return SwigluKey { wg->data, wu->data, wd->data, h, w_tile, (int32_t) mode };
+}
+
 static std::mutex g_swiglu_cache_mtx;
 static std::unordered_map<SwigluKey, std::shared_ptr<SwigluPair>, SwigluKeyHash> g_swiglu_cache;
+static std::unordered_set<SwigluKey, SwigluKeyHash> g_failed_swiglu_keys;
 
 static std::shared_ptr<SwigluPair> ane_get_or_compile_swiglu(
         const struct ggml_tensor * w_gate,
@@ -1058,9 +1160,10 @@ static std::shared_ptr<SwigluPair> ane_get_or_compile_swiglu(
     if (w_up->ne[0] != K || w_up->ne[1] != H || w_down->ne[0] != H || w_down->ne[1] != K) return nullptr;
     w_tile = (w_tile + 31) & ~31; // MIL 64B-aligned spatial width
 
-    SwigluKey key { w_gate->data, w_up->data, w_down->data, ane_hash_tensor(w_gate), w_tile, (int32_t) mode };
+    SwigluKey key = ane_make_swiglu_key(w_gate, w_up, w_down, w_tile, mode);
     {
         std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
+        if (g_failed_swiglu_keys.find(key) != g_failed_swiglu_keys.end()) return nullptr;
         auto it = g_swiglu_cache.find(key);
         if (it != g_swiglu_cache.end()) return it->second;
     }
@@ -1079,7 +1182,7 @@ static bool ane_run_swiglu_pair(SwigluPair & pair, const float * x_f32, float * 
     auto & rt = ane_rt();
     auto & b = pair.fused.bundle;
     const int proc_idx = pair.fused.proc_idx;
-    if (!b) return false;
+    if (!b || !b->in_s || !b->out_s || proc_idx < 0 || (size_t) proc_idx >= b->reqs.size()) return false;
 
     const int64_t K = pair.K;
     const int32_t w_tile = pair.w_tile;
@@ -1091,20 +1194,24 @@ static bool ane_run_swiglu_pair(SwigluPair & pair, const float * x_f32, float * 
         float * out_tile = out_f32 + t_off * K;
 
         const double tp0 = ane_now_us();
-        IOSurfaceLock(b->in_s, 0, nullptr);
-        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) IOSurfaceGetBaseAddress(b->in_s),
-                              nt, K, w_tile, b->row_stride_h, 1.0f);
+        if (IOSurfaceLock(b->in_s, 0, nullptr) != kIOReturnSuccess) return false;
+        void * in_base = IOSurfaceGetBaseAddress(b->in_s);
+        if (!in_base) { IOSurfaceUnlock(b->in_s, 0, nullptr); return false; }
+        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) in_base, nt, K, w_tile, b->row_stride_h, 1.0f);
         IOSurfaceUnlock(b->in_s, 0, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
 
         if (!ane_eval_proc(b, proc_idx)) return false;
 
         const double tp1 = ane_now_us();
-        IOSurfaceLock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
-        ane_unpack_f16_T_to_f32((const __fp16 *) IOSurfaceGetBaseAddress(b->out_s),
-                                out_tile, nt, K, b->row_stride_h, nullptr, 1.0f);
+        if (IOSurfaceLock(b->out_s, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return false;
+        const void * out_base = IOSurfaceGetBaseAddress(b->out_s);
+        if (!out_base) { IOSurfaceUnlock(b->out_s, kIOSurfaceLockReadOnly, nullptr); return false; }
+        const bool finite = ane_unpack_f16_T_to_f32((const __fp16 *) out_base,
+                                                    out_tile, nt, K, b->row_stride_h, nullptr, 1.0f);
         IOSurfaceUnlock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp1), std::memory_order_relaxed);
+        if (!finite) return false;
     }
     return true;
 }
@@ -1119,20 +1226,37 @@ struct GeluMlpHandle {
 struct GeluMlpKey {
     const void * pu;
     const void * pd;
-    uint64_t     hu;
+    const void * pbu;
+    const void * pbd;
+    uint64_t     h_all;
     int32_t      w_tile;
 
     bool operator==(const GeluMlpKey & o) const {
-        return pu == o.pu && pd == o.pd && hu == o.hu && w_tile == o.w_tile;
+        return pu == o.pu && pd == o.pd && pbu == o.pbu && pbd == o.pbd && h_all == o.h_all && w_tile == o.w_tile;
     }
 };
 
 struct GeluMlpKeyHash {
     size_t operator()(const GeluMlpKey & k) const {
-        uint64_t h = (uint64_t) (uintptr_t) k.pu ^ ((uint64_t) (uintptr_t) k.pd << 7) ^ k.hu ^ ((uint64_t) k.w_tile << 16);
+        uint64_t h = (uint64_t) (uintptr_t) k.pu ^ ((uint64_t) (uintptr_t) k.pd << 7) ^
+                     ((uint64_t) (uintptr_t) k.pbu << 13) ^ ((uint64_t) (uintptr_t) k.pbd << 19);
+        h ^= k.h_all ^ ((uint64_t) k.w_tile << 16);
         return (size_t) (h ^ (h >> 32));
     }
 };
+
+static inline GeluMlpKey ane_make_gelu_key(
+        const struct ggml_tensor * wu,
+        const struct ggml_tensor * bu,
+        const struct ggml_tensor * wd,
+        const struct ggml_tensor * bd,
+        int32_t w_tile) {
+    uint64_t h = ane_hash_tensor(wu);
+    h ^= ane_hash_tensor(wd) * 0x9e3779b97f4a7c15ULL;
+    if (bu) h ^= ane_hash_tensor(bu) * 0xbf58476d1ce4e5b9ULL;
+    if (bd) h ^= ane_hash_tensor(bd) * 0x94d049bb133111ebULL;
+    return GeluMlpKey { wu->data, wd->data, bu ? bu->data : nullptr, bd ? bd->data : nullptr, h, w_tile };
+}
 
 struct PendingGeluMlpGroup {
     std::vector<const struct ggml_tensor *> ups, bup, dns, bdn;
@@ -1141,6 +1265,7 @@ struct PendingGeluMlpGroup {
 
 static std::mutex g_gelu_cache_mtx;
 static std::unordered_map<GeluMlpKey, GeluMlpHandle, GeluMlpKeyHash> g_gelu_cache;
+static std::unordered_set<GeluMlpKey, GeluMlpKeyHash> g_failed_gelu_keys;
 static std::mutex g_pending_gelu_mtx;
 static std::vector<PendingGeluMlpGroup> g_pending_gelu_groups;
 
@@ -1165,10 +1290,13 @@ static bool ane_compile_gelu_mlp_batch(
         for (size_t i = 0; i < n_layers; ++i) {
             const auto * wu = w_ups[i];
             const auto * wd = w_downs[i];
+            const auto * bu = b_ups ? b_ups[i] : nullptr;
+            const auto * bd = b_downs ? b_downs[i] : nullptr;
             if (!wu || !wd || !wu->data || !wd->data) continue;
             const int64_t K = wu->ne[0], H = wu->ne[1], O = wd->ne[1];
             if (wd->ne[0] != H) continue;
-            GeluMlpKey key { wu->data, wd->data, ane_hash_tensor(wu), w_tile };
+            GeluMlpKey key = ane_make_gelu_key(wu, bu, wd, bd, w_tile);
+            if (g_failed_gelu_keys.find(key) != g_failed_gelu_keys.end()) continue;
             if (g_gelu_cache.find(key) != g_gelu_cache.end()) continue;
             ShapeGrp * grp = nullptr;
             bool dup = false;
@@ -1234,7 +1362,11 @@ static bool ane_compile_gelu_mlp_batch(
             ss << "}\n";
             NSData * wBlob = bb.finish();
             auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, g.K, g.O, w_tile, cnt);
-            if (!bundle) return false;
+            if (!bundle) {
+                std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+                for (size_t k = 0; k < cnt; ++k) g_failed_gelu_keys.insert(g.keys[off + k]);
+                return false;
+            }
             std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
             for (size_t k = 0; k < cnt; ++k) {
                 g_gelu_cache[g.keys[off + k]] = GeluMlpHandle { AneProcHandle { bundle, (int) k }, g.K, g.H, g.O, w_tile };
@@ -1282,12 +1414,141 @@ void ggml_ane_register_linear_group(
         enum ggml_ane_weight_mode          mode) {
     ane_init_once();
     if (!weights || n_weights == 0) return;
+    {
+        std::lock_guard<std::mutex> rlk(g_reg_mtx);
+        for (size_t i = 0; i < n_weights; ++i) {
+            if (weights[i]) {
+                g_reg_linear_tensors.insert(weights[i]);
+                if (weights[i]->data) g_reg_linear_data.insert(weights[i]->data);
+            }
+        }
+    }
     std::lock_guard<std::mutex> lk(g_pending_groups_mtx);
     PendingLinearGroup grp;
     grp.weights.assign(weights, weights + n_weights);
     grp.w_tile = w_tile;
     grp.mode   = mode;
     g_pending_groups.push_back(std::move(grp));
+}
+
+bool ggml_ane_is_registered_linear(const struct ggml_tensor * weight) {
+    if (!weight) return false;
+    std::lock_guard<std::mutex> rlk(g_reg_mtx);
+    if (g_reg_linear_tensors.find(weight) != g_reg_linear_tensors.end()) return true;
+    return weight->data && g_reg_linear_data.find(weight->data) != g_reg_linear_data.end();
+}
+
+bool ggml_ane_is_registered_gelu_mlp(
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down) {
+    if (!w_up || !w_down) return false;
+    std::lock_guard<std::mutex> rlk(g_reg_mtx);
+    for (const auto & pr : g_reg_gelu_pairs) {
+        if ((pr.first == w_up && pr.second == w_down) ||
+            (pr.first && pr.second && pr.first->data == w_up->data && pr.second->data == w_down->data)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ggml_ane_unregister_tensors(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights) {
+    if (!weights || n_weights == 0) return;
+    std::unordered_set<const struct ggml_tensor *> tset;
+    std::unordered_set<const void *> dset;
+    tset.reserve(n_weights * 2);
+    dset.reserve(n_weights * 2);
+    for (size_t i = 0; i < n_weights; ++i) {
+        if (weights[i]) {
+            tset.insert(weights[i]);
+            if (weights[i]->data) dset.insert(weights[i]->data);
+        }
+    }
+    auto match_t = [&](const struct ggml_tensor * t) -> bool {
+        return t && (tset.find(t) != tset.end() || (t->data && dset.find(t->data) != dset.end()));
+    };
+    {
+        std::lock_guard<std::mutex> rlk(g_reg_mtx);
+        for (const auto * t : tset) g_reg_linear_tensors.erase(t);
+        for (const void * d : dset) g_reg_linear_data.erase(d);
+        g_reg_gelu_pairs.erase(
+            std::remove_if(g_reg_gelu_pairs.begin(), g_reg_gelu_pairs.end(),
+                           [&](const auto & pr) { return match_t(pr.first) || match_t(pr.second); }),
+            g_reg_gelu_pairs.end());
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pending_groups_mtx);
+        for (auto & grp : g_pending_groups) {
+            grp.weights.erase(
+                std::remove_if(grp.weights.begin(), grp.weights.end(), match_t),
+                grp.weights.end());
+        }
+        g_pending_groups.erase(
+            std::remove_if(g_pending_groups.begin(), g_pending_groups.end(),
+                           [](const auto & grp) { return grp.weights.empty(); }),
+            g_pending_groups.end());
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_pending_gelu_mtx);
+        g_pending_gelu_groups.erase(
+            std::remove_if(g_pending_gelu_groups.begin(), g_pending_gelu_groups.end(),
+                           [&](const auto & grp) {
+                               for (size_t i = 0; i < grp.ups.size(); ++i) {
+                                   if (match_t(grp.ups[i]) || match_t(grp.dns[i])) return true;
+                               }
+                               return false;
+                           }),
+            g_pending_gelu_groups.end());
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
+        for (auto it = g_linear_cache.begin(); it != g_linear_cache.end(); ) {
+            if (dset.find(it->first.ptr) != dset.end()) it = g_linear_cache.erase(it);
+            else ++it;
+        }
+        for (auto it = g_failed_linear_keys.begin(); it != g_failed_linear_keys.end(); ) {
+            if (dset.find(it->ptr) != dset.end()) it = g_failed_linear_keys.erase(it);
+            else ++it;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        for (auto it = g_gelu_cache.begin(); it != g_gelu_cache.end(); ) {
+            if (dset.find(it->first.pu) != dset.end() || dset.find(it->first.pd) != dset.end()) {
+                it = g_gelu_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_failed_gelu_keys.begin(); it != g_failed_gelu_keys.end(); ) {
+            if (dset.find(it->pu) != dset.end() || dset.find(it->pd) != dset.end()) {
+                it = g_failed_gelu_keys.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
+        for (auto it = g_swiglu_cache.begin(); it != g_swiglu_cache.end(); ) {
+            if (dset.find(it->first.pg) != dset.end() || dset.find(it->first.pu) != dset.end() ||
+                dset.find(it->first.pd) != dset.end()) {
+                it = g_swiglu_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = g_failed_swiglu_keys.begin(); it != g_failed_swiglu_keys.end(); ) {
+            if (dset.find(it->pg) != dset.end() || dset.find(it->pu) != dset.end() ||
+                dset.find(it->pd) != dset.end()) {
+                it = g_failed_swiglu_keys.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 }
 
 void ggml_ane_prewarm_linears(
@@ -1385,6 +1646,7 @@ bool ggml_ane_mul_mat_f32(
     if (!h.bundle) return false;
 
     auto & b = *h.bundle;
+    if (!b.in_s || !b.out_s || h.proc_idx < 0 || (size_t) h.proc_idx >= b.reqs.size()) return false;
     const int64_t K = b.cin, M = b.cout;
     const auto & rs_v = b.row_scales[(size_t) h.proc_idx];
     const float * rscales = rs_v.empty() ? nullptr : rs_v.data();
@@ -1399,20 +1661,24 @@ bool ggml_ane_mul_mat_f32(
         const float x_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K);
         const float inv_x_sc = 1.0f / x_sc;
 
-        IOSurfaceLock(b.in_s, 0, nullptr);
-        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) IOSurfaceGetBaseAddress(b.in_s),
-                              nt, K, w_tile, b.row_stride_h, inv_x_sc);
+        if (IOSurfaceLock(b.in_s, 0, nullptr) != kIOReturnSuccess) return false;
+        void * in_base = IOSurfaceGetBaseAddress(b.in_s);
+        if (!in_base) { IOSurfaceUnlock(b.in_s, 0, nullptr); return false; }
+        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) in_base, nt, K, w_tile, b.row_stride_h, inv_x_sc);
         IOSurfaceUnlock(b.in_s, 0, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
 
         if (!ane_eval_proc(h.bundle, h.proc_idx)) return false;
 
         const double tp1 = ane_now_us();
-        IOSurfaceLock(b.out_s, kIOSurfaceLockReadOnly, nullptr);
-        ane_unpack_f16_T_to_f32((const __fp16 *) IOSurfaceGetBaseAddress(b.out_s),
-                                y_tile, nt, M, b.row_stride_h, rscales, x_sc);
+        if (IOSurfaceLock(b.out_s, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return false;
+        const void * out_base = IOSurfaceGetBaseAddress(b.out_s);
+        if (!out_base) { IOSurfaceUnlock(b.out_s, kIOSurfaceLockReadOnly, nullptr); return false; }
+        const bool finite = ane_unpack_f16_T_to_f32((const __fp16 *) out_base,
+                                                    y_tile, nt, M, b.row_stride_h, rscales, x_sc);
         IOSurfaceUnlock(b.out_s, kIOSurfaceLockReadOnly, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp1), std::memory_order_relaxed);
+        if (!finite) return false;
     }
     return true;
 }
@@ -1426,6 +1692,14 @@ void ggml_ane_register_gelu_mlp_group(
         int32_t                            w_tile) {
     ane_init_once();
     if (!w_ups || !w_downs || n_layers == 0) return;
+    {
+        std::lock_guard<std::mutex> rlk(g_reg_mtx);
+        for (size_t i = 0; i < n_layers; ++i) {
+            if (w_ups[i] && w_downs[i]) {
+                g_reg_gelu_pairs.emplace_back(w_ups[i], w_downs[i]);
+            }
+        }
+    }
     std::lock_guard<std::mutex> lk(g_pending_gelu_mtx);
     PendingGeluMlpGroup grp;
     grp.ups.assign(w_ups, w_ups + n_layers);
@@ -1451,16 +1725,18 @@ bool ggml_ane_gelu_mlp_f32(
         return false;
     }
     w_tile = (w_tile + 31) & ~31;
-    GeluMlpKey key { w_up->data, w_down->data, ane_hash_tensor(w_up), w_tile };
+    GeluMlpKey key = ane_make_gelu_key(w_up, b_up, w_down, b_down, w_tile);
     GeluMlpHandle h{};
     {
         std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        if (g_failed_gelu_keys.find(key) != g_failed_gelu_keys.end()) return false;
         auto it = g_gelu_cache.find(key);
         if (it != g_gelu_cache.end()) h = it->second;
     }
     if (!h.fused.bundle) {
         ane_flush_pending_gelu_for(w_up);
         std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
+        if (g_failed_gelu_keys.find(key) != g_failed_gelu_keys.end()) return false;
         auto it = g_gelu_cache.find(key);
         if (it != g_gelu_cache.end()) h = it->second;
     }
@@ -1475,7 +1751,9 @@ bool ggml_ane_gelu_mlp_f32(
         if (it != g_gelu_cache.end()) h = it->second;
     }
     auto & b = h.fused.bundle;
-    if (!b) return false;
+    if (!b || !b->in_s || !b->out_s || h.fused.proc_idx < 0 || (size_t) h.fused.proc_idx >= b->reqs.size()) {
+        return false;
+    }
 
     std::lock_guard<std::mutex> lk(b->eval_mtx);
     for (int64_t t_off = 0; t_off < n_tokens; t_off += w_tile) {
@@ -1484,20 +1762,24 @@ bool ggml_ane_gelu_mlp_f32(
         float * y_tile = out_f32 + t_off * h.O;
 
         const double tp0 = ane_now_us();
-        IOSurfaceLock(b->in_s, 0, nullptr);
-        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) IOSurfaceGetBaseAddress(b->in_s),
-                              nt, h.K, w_tile, b->row_stride_h, 1.0f);
+        if (IOSurfaceLock(b->in_s, 0, nullptr) != kIOReturnSuccess) return false;
+        void * in_base = IOSurfaceGetBaseAddress(b->in_s);
+        if (!in_base) { IOSurfaceUnlock(b->in_s, 0, nullptr); return false; }
+        ane_pack_f32_to_f16_T(x_tile, (__fp16 *) in_base, nt, h.K, w_tile, b->row_stride_h, 1.0f);
         IOSurfaceUnlock(b->in_s, 0, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp0), std::memory_order_relaxed);
 
         if (!ane_eval_proc(b, h.fused.proc_idx)) return false;
 
         const double tp1 = ane_now_us();
-        IOSurfaceLock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
-        ane_unpack_f16_T_to_f32((const __fp16 *) IOSurfaceGetBaseAddress(b->out_s),
-                                y_tile, nt, h.O, b->row_stride_h, nullptr, 1.0f);
+        if (IOSurfaceLock(b->out_s, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) return false;
+        const void * out_base = IOSurfaceGetBaseAddress(b->out_s);
+        if (!out_base) { IOSurfaceUnlock(b->out_s, kIOSurfaceLockReadOnly, nullptr); return false; }
+        const bool finite = ane_unpack_f16_T_to_f32((const __fp16 *) out_base,
+                                                    y_tile, nt, h.O, b->row_stride_h, nullptr, 1.0f);
         IOSurfaceUnlock(b->out_s, kIOSurfaceLockReadOnly, nullptr);
         rt.pack_us.fetch_add((uint64_t) (ane_now_us() - tp1), std::memory_order_relaxed);
+        if (!finite) return false;
     }
     return true;
 }
@@ -1528,7 +1810,8 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
                 wd->ne[0] != H || wd->ne[1] != K) {
                 return false;
             }
-            SwigluKey key { wg->data, wu->data, wd->data, ane_hash_tensor(wg), w_tile, (int32_t) mode };
+            SwigluKey key = ane_make_swiglu_key(wg, wu, wd, w_tile, mode);
+            if (g_failed_swiglu_keys.find(key) != g_failed_swiglu_keys.end()) return false;
             if (g_swiglu_cache.find(key) == g_swiglu_cache.end()) {
                 todo.push_back(i);
                 keys.push_back(key);
@@ -1582,7 +1865,11 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
         ss << "}\n";
         NSData * wBlob = bb.finish();
         auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, K, K, w_tile, cnt);
-        if (!bundle) return false;
+        if (!bundle) {
+            std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
+            for (size_t k = 0; k < cnt; ++k) g_failed_swiglu_keys.insert(keys[off + k]);
+            return false;
+        }
 
         std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
         for (size_t k = 0; k < cnt; ++k) {
@@ -1634,7 +1921,7 @@ bool ggml_ane_swiglu_ffn_submit_async(
         int64_t                    n_tokens,
         int32_t                    w_tile,
         enum ggml_ane_weight_mode  mode,
-        void                    (* on_complete)(void *),
+        void                    (* on_complete)(void *, bool),
         void                     * userdata) {
     ane_init_once();
     auto & rt = ane_rt();
@@ -1643,28 +1930,43 @@ bool ggml_ane_swiglu_ffn_submit_async(
     if (!pair) return false;
 
     dispatch_async(rt.async_q, ^{
-        ane_run_swiglu_pair(*pair, x_f32, out_f32, n_tokens);
-        if (on_complete) on_complete(userdata);
+        const bool ok = ane_run_swiglu_pair(*pair, x_f32, out_f32, n_tokens);
+        if (on_complete) on_complete(userdata, ok);
     });
     return true;
 }
 
 void ggml_ane_async_barrier(void) {
     auto & rt = ane_rt();
-    if (rt.async_q) dispatch_sync(rt.async_q, ^{});
+    if (rt.async_q && dispatch_get_specific(&g_ane_async_q_key) == nullptr) {
+        dispatch_sync(rt.async_q, ^{});
+    }
 }
 
 void ggml_ane_shutdown(void) {
+    auto & rt = ane_rt();
+    rt.load_broken.store(true, std::memory_order_release);
     ggml_ane_async_barrier();
+
+    // Maintain strict lock ordering: snapshot bundles under g_loaded_mtx, drop it, then lock eval_mtx to unload
+    std::vector<std::shared_ptr<AneBundle>> to_unload;
     {
         std::lock_guard<std::mutex> lk(g_loaded_mtx);
+        to_unload.reserve(g_loaded_bundles.size());
         for (auto & wp : g_loaded_bundles) {
-            if (auto sp = wp.lock()) {
-                std::lock_guard<std::mutex> elk(sp->eval_mtx);
-                sp->unload_locked();
-            }
+            if (auto sp = wp.lock()) to_unload.push_back(std::move(sp));
         }
         g_loaded_bundles.clear();
+    }
+    for (auto & sp : to_unload) {
+        std::lock_guard<std::mutex> elk(sp->eval_mtx);
+        sp->unload_locked();
+    }
+    {
+        std::lock_guard<std::mutex> rlk(g_reg_mtx);
+        g_reg_linear_tensors.clear();
+        g_reg_linear_data.clear();
+        g_reg_gelu_pairs.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_pending_groups_mtx);
@@ -1673,6 +1975,7 @@ void ggml_ane_shutdown(void) {
     {
         std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
         g_linear_cache.clear();
+        g_failed_linear_keys.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_pending_gelu_mtx);
@@ -1681,10 +1984,12 @@ void ggml_ane_shutdown(void) {
     {
         std::lock_guard<std::mutex> lk(g_gelu_cache_mtx);
         g_gelu_cache.clear();
+        g_failed_gelu_keys.clear();
     }
     {
         std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
         g_swiglu_cache.clear();
+        g_failed_swiglu_keys.clear();
     }
 }
 

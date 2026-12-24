@@ -347,6 +347,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-vulkan.h
     include/ggml-webgpu.h
     include/ggml-zendnn.h
+    include/ggml-ane.h
     include/ggml-openvino.h
     include/gguf.h)
 

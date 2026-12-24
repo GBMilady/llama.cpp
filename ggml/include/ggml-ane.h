@@ -1,0 +1,198 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum ggml_ane_weight_mode {
+    GGML_ANE_MODE_DENSE      = 0, // FP16 dense weights (exact FP16)
+    GGML_ANE_MODE_PALETTE256 = 1, // Per-row normalized 8-bit 256-entry LUT
+    GGML_ANE_MODE_PALETTE16  = 2, // Per-row normalized 4-bit 16-entry LUT
+    GGML_ANE_MODE_AUTO       = 3, // Dense FP16 when M*K <= 12M (fits 24 MiB SRAM), Palette256 above
+};
+
+#if defined(__APPLE__) && defined(__aarch64__)
+
+// Returns true if the Apple Neural Engine runtime is available and healthy.
+GGML_API bool ggml_ane_available(void);
+
+// Registers a group of linear weight tensors for lazy multi-procedure bundling on first use
+// (0 ms overhead at model load; bundles all weights into minimal ANE slots on the first eval).
+GGML_API void ggml_ane_register_linear_group(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights,
+        int32_t                            w_tile,
+        enum ggml_ane_weight_mode          mode);
+
+// Pre-bundles a group of linear weight tensors immediately.
+GGML_API void ggml_ane_prewarm_linears(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights,
+        int32_t                            w_tile,
+        enum ggml_ane_weight_mode          mode);
+
+// Tiled linear projection on ANE:
+//   dst_f32[n_tokens, M] = src1_f32[n_tokens, K] @ src0[M, K]^T
+// where K = src0->ne[0], M = src0->ne[1].
+GGML_API bool ggml_ane_mul_mat_f32(
+        const struct ggml_tensor * src0,
+        const float              * src1_f32,
+        float                    * dst_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode);
+
+// Pre-bundles a set of SwiGLU FFN layers (gate, up, down) into multi-procedure ANE models
+// (e.g. 40 shared-expert layers consume only 2 ANE program slots total).
+GGML_API bool ggml_ane_swiglu_ffn_prewarm_batch(
+        const struct ggml_tensor * const * w_gates,
+        const struct ggml_tensor * const * w_ups,
+        const struct ggml_tensor * const * w_downs,
+        size_t                             n_layers,
+        int32_t                            w_tile,
+        enum ggml_ane_weight_mode          mode);
+
+// Pre-compiles and caches a single SwiGLU FFN layer.
+GGML_API bool ggml_ane_swiglu_ffn_prewarm(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode);
+
+// Fused SwiGLU FFN on ANE:
+//   out_f32 = down(silu(gate(x_f32)) * up(x_f32))
+GGML_API bool ggml_ane_swiglu_ffn_f32(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode);
+
+// Submits a fused SwiGLU FFN asynchronously on a dedicated high-priority queue.
+GGML_API bool ggml_ane_swiglu_ffn_submit_async(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        void                    (* on_complete)(void *),
+        void                     * userdata);
+
+// Flushes all queued async ANE tasks (waits until empty).
+GGML_API void ggml_ane_async_barrier(void);
+
+// Unloads all cached ANE programs cleanly.
+GGML_API void ggml_ane_shutdown(void);
+
+// Prints cumulative ANE telemetry if GGML_ANE_STATS=1.
+GGML_API void ggml_ane_print_stats(void);
+
+#else
+
+static inline bool ggml_ane_available(void) { return false; }
+
+static inline void ggml_ane_register_linear_group(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights,
+        int32_t                            w_tile,
+        enum ggml_ane_weight_mode          mode) {
+    (void) weights; (void) n_weights; (void) w_tile; (void) mode;
+}
+
+static inline void ggml_ane_prewarm_linears(
+        const struct ggml_tensor * const * weights,
+        size_t                             n_weights,
+        int32_t                            w_tile,
+        enum ggml_ane_weight_mode          mode) {
+    (void) weights; (void) n_weights; (void) w_tile; (void) mode;
+}
+
+static inline bool ggml_ane_mul_mat_f32(
+        const struct ggml_tensor * src0,
+        const float              * src1_f32,
+        float                    * dst_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode) {
+    (void) src0; (void) src1_f32; (void) dst_f32;
+    (void) n_tokens; (void) w_tile; (void) mode;
+    return false;
+}
+
+static inline bool ggml_ane_swiglu_ffn_prewarm_batch(
+        const struct ggml_tensor * const * w_gates,
+        const struct ggml_tensor * const * w_ups,
+        const struct ggml_tensor * const * w_downs,
+        size_t                             n_layers,
+        int32_t                            w_tile,
+        enum ggml_ane_weight_mode          mode) {
+    (void) w_gates; (void) w_ups; (void) w_downs;
+    (void) n_layers; (void) w_tile; (void) mode;
+    return false;
+}
+
+static inline bool ggml_ane_swiglu_ffn_prewarm(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode) {
+    (void) w_gate; (void) w_up; (void) w_down;
+    (void) w_tile; (void) mode;
+    return false;
+}
+
+static inline bool ggml_ane_swiglu_ffn_f32(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode) {
+    (void) w_gate; (void) w_up; (void) w_down;
+    (void) x_f32; (void) out_f32; (void) n_tokens;
+    (void) w_tile; (void) mode;
+    return false;
+}
+
+static inline bool ggml_ane_swiglu_ffn_submit_async(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        const float              * x_f32,
+        float                    * out_f32,
+        int64_t                    n_tokens,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        void                    (* on_complete)(void *),
+        void                     * userdata) {
+    (void) w_gate; (void) w_up; (void) w_down;
+    (void) x_f32; (void) out_f32; (void) n_tokens;
+    (void) w_tile; (void) mode; (void) on_complete; (void) userdata;
+    return false;
+}
+
+static inline void ggml_ane_async_barrier(void) {}
+static inline void ggml_ane_shutdown(void) {}
+static inline void ggml_ane_print_stats(void) {}
+
+#endif
+
+#ifdef __cplusplus
+}
+#endif

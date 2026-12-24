@@ -202,6 +202,20 @@ add_library(ggml-base
             ggml-quants.h
             gguf.cpp)
 
+if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    find_library(GGML_ANE_FOUNDATION_FRAMEWORK Foundation REQUIRED)
+    find_library(GGML_ANE_IOSURFACE_FRAMEWORK  IOSurface  REQUIRED)
+    target_sources(ggml-base PRIVATE ../include/ggml-ane.h ggml-ane.mm)
+    set_source_files_properties(ggml-ane.mm PROPERTIES
+        LANGUAGE CXX
+        COMPILE_FLAGS "-x objective-c++ -fobjc-arc -Wno-pedantic"
+    )
+    target_link_libraries(ggml-base PRIVATE
+        ${GGML_ANE_FOUNDATION_FRAMEWORK}
+        ${GGML_ANE_IOSURFACE_FRAMEWORK}
+    )
+endif()
+
 set_target_properties(ggml-base PROPERTIES
     VERSION ${GGML_VERSION}
     SOVERSION ${GGML_VERSION_MAJOR}

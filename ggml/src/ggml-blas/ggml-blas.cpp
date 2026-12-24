@@ -1,8 +1,10 @@
 #include "ggml.h"
 #include "ggml-impl.h"
+#include "ggml-ane.h"
 #include "ggml-blas.h"
 #include "ggml-backend-impl.h"
 
+#include <cstdlib>
 #include <future>
 #include <vector>
 #include <cstring>
@@ -27,6 +29,63 @@ struct ggml_backend_blas_context {
     std::vector<std::future<void>> tasks;
 #endif
 };
+
+#if defined(__APPLE__) && defined(__aarch64__)
+struct ggml_ane_blas_cfg {
+    int mmproj_en    = 0;
+    int mmproj_mode  = (int) GGML_ANE_MODE_AUTO;
+    int dflash2_en   = 0;
+    int dflash2_mode = (int) GGML_ANE_MODE_PALETTE256;
+};
+
+static const ggml_ane_blas_cfg & ggml_ane_blas_get_cfg() {
+    static ggml_ane_blas_cfg cfg;
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
+        const char * ev = std::getenv("GGML_ANE_MMPROJ");
+        cfg.mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0 ? 1 : 0) : 1;
+        const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
+        if (mv) {
+            if (std::strcmp(mv, "dense") == 0)     cfg.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
+            else if (std::strcmp(mv, "p256") == 0) cfg.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
+            else if (std::strcmp(mv, "p16") == 0)  cfg.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
+            else                                   cfg.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
+        }
+        const char * dv = std::getenv("GGML_ANE_DFLASH2");
+        cfg.dflash2_en = (dv && dv[0] != '\0') ? (std::atoi(dv) != 0 ? 1 : 0) : 0;
+        const char * pv = std::getenv("GGML_ANE_DFLASH2_PALETTE");
+        if (pv && std::atoi(pv) == 16) {
+            cfg.dflash2_mode = (int) GGML_ANE_MODE_PALETTE16;
+        }
+    }
+    return cfg;
+}
+
+static bool ggml_ane_blas_eligible_mmproj(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) return false;
+    const auto * s0 = node->src[0];
+    const auto * s1 = node->src[1];
+    return s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
+           s1->type == GGML_TYPE_F32 &&
+           s1->nb[1] == (size_t) s1->ne[0] * sizeof(float) &&
+           node->nb[1] == (size_t) s0->ne[1] * sizeof(float) &&
+           s1->ne[1] >= 64 && s0->ne[0] >= 512 && s0->ne[1] >= 512 &&
+           (int64_t) s0->ne[0] * s0->ne[1] >= 1024 * 1024;
+}
+
+static bool ggml_ane_blas_eligible_dflash2(const struct ggml_tensor * node) {
+    if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) return false;
+    const auto * s0 = node->src[0];
+    const auto * s1 = node->src[1];
+    return s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
+           s1->type == GGML_TYPE_F32 &&
+           s1->nb[1] == (size_t) s1->ne[0] * sizeof(float) &&
+           node->nb[1] == (size_t) s0->ne[1] * sizeof(float) &&
+           s1->ne[1] >= 1 && s1->ne[1] <= 32 &&
+           s0->ne[0] >= 2048 && s0->ne[1] >= 2048;
+}
+#endif
 
 static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
@@ -54,6 +113,23 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
     // broadcast factors
     const int64_t r2 = ne12/ne02;
     const int64_t r3 = ne13/ne03;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (ggml_ane_available()) {
+        const auto & acfg = ggml_ane_blas_get_cfg();
+        if (acfg.mmproj_en > 0 && ggml_ane_blas_eligible_mmproj(dst)) {
+            if (ggml_ane_mul_mat_f32(src0, (const float *) src1->data, (float *) dst->data,
+                                     ne11, 256, (enum ggml_ane_weight_mode) acfg.mmproj_mode)) {
+                return;
+            }
+        } else if (acfg.dflash2_en > 0 && ggml_ane_blas_eligible_dflash2(dst)) {
+            if (ggml_ane_mul_mat_f32(src0, (const float *) src1->data, (float *) dst->data,
+                                     ne11, 16, (enum ggml_ane_weight_mode) acfg.dflash2_mode)) {
+                return;
+            }
+        }
+    }
+#endif
 
     const int64_t ne_plane      = ne01*ne00;
     const size_t  desired_wsize = type == GGML_TYPE_F32 ? 0 : ne03*ne02*ne_plane*sizeof(float);
@@ -225,6 +301,32 @@ static void ggml_backend_blas_free(ggml_backend_t backend) {
 
 static enum ggml_status ggml_backend_blas_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     ggml_backend_blas_context * ctx = (ggml_backend_blas_context *)backend->context;
+
+#if defined(__APPLE__) && defined(__aarch64__)
+    // Pre-bundle same-shape linear weights into multi-procedure ANE models (e.g. 27 ViT layers -> 5-6 ANE slots)
+    if (ggml_ane_available()) {
+        const auto & acfg = ggml_ane_blas_get_cfg();
+        if (acfg.mmproj_en > 0 || acfg.dflash2_en > 0) {
+            std::vector<const struct ggml_tensor *> mm_ws;
+            std::vector<const struct ggml_tensor *> df_ws;
+            for (int i = 0; i < cgraph->n_nodes; i++) {
+                struct ggml_tensor * node = cgraph->nodes[i];
+                if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+                if (acfg.mmproj_en > 0 && ggml_ane_blas_eligible_mmproj(node)) {
+                    mm_ws.push_back(node->src[0]);
+                } else if (acfg.dflash2_en > 0 && ggml_ane_blas_eligible_dflash2(node)) {
+                    df_ws.push_back(node->src[0]);
+                }
+            }
+            if (!mm_ws.empty()) {
+                ggml_ane_prewarm_linears(mm_ws.data(), mm_ws.size(), 256, (enum ggml_ane_weight_mode) acfg.mmproj_mode);
+            }
+            if (!df_ws.empty()) {
+                ggml_ane_prewarm_linears(df_ws.data(), df_ws.size(), 16, (enum ggml_ane_weight_mode) acfg.dflash2_mode);
+            }
+        }
+    }
+#endif
 
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];

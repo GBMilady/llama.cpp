@@ -2,6 +2,7 @@
 #import "ggml-metal.h"
 
 #import "ggml-impl.h"
+#import "ggml-ane.h"
 #import "ggml-backend-impl.h"
 
 #import "ggml-metal-impl.h"
@@ -175,6 +176,12 @@ struct ggml_metal {
     // once set, graph_compute will return GGML_STATUS_FAILED until the backend is recreated
     bool has_error;
 
+    // ANE async co-execution state (lazy-initialized only when GGML_ANE_SHEXP=1)
+    id<MTLSharedEvent>       ane_event;
+    MTLSharedEventListener * ane_listener;
+    dispatch_queue_t         ane_listen_q;
+    uint64_t                 ane_event_seq;
+
     // UMA zero-blit deferred get_tensor_async queue (flushed on synchronize after GPU completes)
     struct {
         void       * dst;
@@ -295,6 +302,11 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 
         res->cmd_buf_last = nil;
 
+        res->ane_event     = nil;
+        res->ane_listener  = nil;
+        res->ane_listen_q  = nil;
+        res->ane_event_seq = 0;
+
         res->pipelines_ext = ggml_metal_pipelines_init();
 
         return res;
@@ -327,6 +339,20 @@ void ggml_metal_free(ggml_metal_t ctx) {
     if (ctx->pipelines_ext) {
         ggml_metal_pipelines_free(ctx->pipelines_ext);
         ctx->pipelines_ext = nil;
+    }
+
+    if (ctx->ane_event) {
+        ggml_ane_async_barrier();
+        [ctx->ane_event release];
+        ctx->ane_event = nil;
+    }
+    if (ctx->ane_listener) {
+        [ctx->ane_listener release];
+        ctx->ane_listener = nil;
+    }
+    if (ctx->ane_listen_q) {
+        dispatch_release(ctx->ane_listen_q);
+        ctx->ane_listen_q = nil;
     }
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
@@ -635,6 +661,471 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
+typedef struct {
+    id<MTLSharedEvent> ev;
+    uint64_t           done_val;
+    dispatch_semaphore_t sem;
+    float            * staging;
+    float            * dst_out;
+    size_t             n_bytes;
+} ggml_metal_ane_done_t;
+
+static void ggml_metal_ane_signal_done(void * userdata) {
+    ggml_metal_ane_done_t * d = (ggml_metal_ane_done_t *) userdata;
+    dispatch_semaphore_signal(d->sem);
+}
+
+static bool ggml_metal_tensor_is_f32_2d_contig(const struct ggml_tensor * t) {
+    return t != NULL && t->data != NULL && t->type == GGML_TYPE_F32 &&
+           t->ne[2] == 1 && t->ne[3] == 1 &&
+           t->nb[0] == sizeof(float) &&
+           t->nb[1] == (size_t) t->ne[0] * sizeof(float);
+}
+
+// Finds (gate_idx, up_idx, mid_idx0, mid_idx1, cur_tensor) feeding a down-projection node.
+static bool ggml_metal_match_swiglu_block(
+        const struct ggml_cgraph * gf,
+        int                        d_idx,
+        const char               * gate_substr,
+        const char               * up_substr,
+        int                      * out_g_idx,
+        int                      * out_u_idx,
+        int                      * out_m0_idx,
+        int                      * out_m1_idx,
+        const struct ggml_tensor ** out_cur) {
+    const struct ggml_tensor * nd = gf->nodes[d_idx];
+    const struct ggml_tensor * act = nd->src[1];
+    if (!act) return false;
+
+    int m0 = -1, m1 = -1;
+    const struct ggml_tensor * g_t = NULL;
+    const struct ggml_tensor * u_t = NULL;
+
+    for (int i = d_idx - 1; i >= 0 && i >= d_idx - 16; --i) {
+        if (gf->nodes[i] == act) { m0 = i; break; }
+    }
+    if (m0 < 0) return false;
+
+    if (act->op == GGML_OP_GLU && ggml_get_glu_op(act) == GGML_GLU_OP_SWIGLU &&
+        act->src[0] != NULL && act->src[1] != NULL) {
+        g_t = act->src[0];
+        u_t = act->src[1];
+    } else if (act->op == GGML_OP_MUL && act->src[0] != NULL && act->src[1] != NULL) {
+        const struct ggml_tensor * a = act->src[0];
+        const struct ggml_tensor * b = act->src[1];
+        if (a->op == GGML_OP_UNARY && ggml_get_unary_op(a) == GGML_UNARY_OP_SILU) {
+            g_t = a->src[0]; u_t = b;
+            for (int i = m0 - 1; i >= 0 && i >= m0 - 16; --i) {
+                if (gf->nodes[i] == a) { m1 = i; break; }
+            }
+        } else if (b->op == GGML_OP_UNARY && ggml_get_unary_op(b) == GGML_UNARY_OP_SILU) {
+            g_t = b->src[0]; u_t = a;
+            for (int i = m0 - 1; i >= 0 && i >= m0 - 16; --i) {
+                if (gf->nodes[i] == b) { m1 = i; break; }
+            }
+        }
+    }
+    if (!g_t || !u_t) return false;
+    if (g_t->op != GGML_OP_MUL_MAT || u_t->op != GGML_OP_MUL_MAT) return false;
+    if (!g_t->src[0] || !u_t->src[0] || g_t->src[1] != u_t->src[1]) return false;
+    if (!strstr(g_t->src[0]->name, gate_substr) || !strstr(u_t->src[0]->name, up_substr)) return false;
+
+    int g_idx = -1, u_idx = -1;
+    for (int i = m0 - 1; i >= 0 && i >= m0 - 32; --i) {
+        if (gf->nodes[i] == g_t) g_idx = i;
+        if (gf->nodes[i] == u_t) u_idx = i;
+    }
+    if (g_idx < 0 || u_idx < 0) return false;
+
+    // Verify no node outside {m0, m1, d_idx} consumes g_t, u_t, act, or m1
+    for (int i = MIN(g_idx, u_idx) + 1; i < gf->n_nodes; ++i) {
+        if (i == g_idx || i == u_idx || i == m0 || i == m1 || i == d_idx) continue;
+        const struct ggml_tensor * n = gf->nodes[i];
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (!n->src[s]) continue;
+            if (n->src[s] == g_t || n->src[s] == u_t || n->src[s] == act ||
+                (m1 >= 0 && n->src[s] == gf->nodes[m1])) {
+                return false;
+            }
+        }
+    }
+
+    *out_g_idx  = g_idx;
+    *out_u_idx  = u_idx;
+    *out_m0_idx = m0;
+    *out_m1_idx = m1;
+    *out_cur    = g_t->src[1];
+    return true;
+}
+
+// Target #3: Async ANE shared-expert (ffn_shexp) co-execution overlapped behind Metal routed MoE experts.
+static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
+    static int env_shexp = -1;
+    static enum ggml_ane_weight_mode shexp_mode = GGML_ANE_MODE_DENSE;
+    if (env_shexp < 0) {
+        const char * ev = getenv("GGML_ANE_SHEXP");
+        env_shexp = (ev && atoi(ev) > 0) ? 1 : 0;
+        const char * mv = getenv("GGML_ANE_SHEXP_MODE");
+        if (mv && strcmp(mv, "p256") == 0) {
+            shexp_mode = GGML_ANE_MODE_PALETTE256;
+        }
+    }
+    if (env_shexp == 0 || gf->n_nodes < 64 || !ggml_ane_available()) {
+        return false;
+    }
+
+    typedef struct {
+        int cur_idx;
+        int d_idx;
+        int wait_idx;
+        const struct ggml_tensor * w_gate;
+        const struct ggml_tensor * w_up;
+        const struct ggml_tensor * w_down;
+        const struct ggml_tensor * cur;
+        struct ggml_tensor       * out;
+    } shexp_job_t;
+
+    shexp_job_t jobs[128];
+    int n_jobs = 0;
+    uint8_t * skip = (uint8_t *) calloc((size_t) gf->n_nodes, 1);
+    if (!skip) return false;
+
+    for (int d_idx = 0; d_idx < gf->n_nodes && n_jobs < 128; ++d_idx) {
+        struct ggml_tensor * nd = gf->nodes[d_idx];
+        if (nd->op != GGML_OP_MUL_MAT || !nd->src[0] || !strstr(nd->src[0]->name, "ffn_down_shexp")) {
+            continue;
+        }
+        if (!ggml_metal_tensor_is_f32_2d_contig(nd) || nd->ne[1] < 128) {
+            continue;
+        }
+        int g_idx = -1, u_idx = -1, m0 = -1, m1 = -1;
+        const struct ggml_tensor * cur = NULL;
+        if (!ggml_metal_match_swiglu_block(gf, d_idx, "ffn_gate_shexp", "ffn_up_shexp",
+                                           &g_idx, &u_idx, &m0, &m1, &cur)) {
+            continue;
+        }
+        if (!ggml_metal_tensor_is_f32_2d_contig(cur)) {
+            continue;
+        }
+        int cur_idx = -1;
+        for (int i = MIN(g_idx, u_idx) - 1; i >= 0; --i) {
+            if (gf->nodes[i] == cur) { cur_idx = i; break; }
+        }
+        int wait_idx = -1;
+        for (int i = d_idx + 1; i < gf->n_nodes; ++i) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (gf->nodes[i]->src[s] == nd) { wait_idx = i; break; }
+            }
+            if (wait_idx >= 0) break;
+        }
+        if (cur_idx < 0 || wait_idx < 0 || cur_idx + 4 >= wait_idx) {
+            continue;
+        }
+
+        skip[g_idx] = 1;
+        skip[u_idx] = 1;
+        skip[m0]    = 1;
+        if (m1 >= 0) skip[m1] = 1;
+        skip[d_idx] = 1;
+
+        jobs[n_jobs].cur_idx  = cur_idx;
+        jobs[n_jobs].d_idx    = d_idx;
+        jobs[n_jobs].wait_idx = wait_idx;
+        jobs[n_jobs].w_gate   = gf->nodes[g_idx]->src[0];
+        jobs[n_jobs].w_up     = gf->nodes[u_idx]->src[0];
+        jobs[n_jobs].w_down   = nd->src[0];
+        jobs[n_jobs].cur      = cur;
+        jobs[n_jobs].out      = nd;
+        n_jobs++;
+    }
+
+    if (n_jobs == 0) {
+        free(skip);
+        return false;
+    }
+
+    // Pre-bundle all shared-expert layers into multi-procedure ANE models (40 layers -> 2 ANE slots total!)
+    {
+        const struct ggml_tensor * gs[128];
+        const struct ggml_tensor * us[128];
+        const struct ggml_tensor * ds[128];
+        for (int k = 0; k < n_jobs; ++k) {
+            gs[k] = jobs[k].w_gate;
+            us[k] = jobs[k].w_up;
+            ds[k] = jobs[k].w_down;
+        }
+        if (!ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_jobs, 512, shexp_mode)) {
+            free(skip);
+            return false;
+        }
+    }
+
+    if (!ctx->ane_event) {
+        id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
+        ctx->ane_event = [dev_obj newSharedEvent];
+        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        ctx->ane_listen_q = dispatch_queue_create("com.ggml.metal.ane.listen", qa);
+        ctx->ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ane_listen_q];
+    }
+
+    // Map trigger (after cur_idx), copy-commit (after d_idx's prior GPU ops, right before wait_idx)
+    int * trig_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
+    int * wait_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
+    for (int i = 0; i < gf->n_nodes; ++i) { trig_job[i] = -1; wait_job[i] = -1; }
+    for (int k = 0; k < n_jobs; ++k) {
+        trig_job[jobs[k].cur_idx]  = k;
+        wait_job[jobs[k].wait_idx] = k;
+    }
+
+    // Separate private staging buffers per layer so ANE never writes into ggml_gallocr-aliased
+    // job.out->data while GPU moe_out is still using that scratch memory!
+    // At wait_idx (after moe_out finishes and job.out->data is exclusively live), GPU signals sig_copy,
+    // host waits on ANE completion semaphore (already done ~6ms earlier!), copies staging -> job.out->data
+    // (~25 us), and signals sig_out for the GPU consumer!
+    uint64_t * sig_in   = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
+    uint64_t * sig_copy = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
+    uint64_t * sig_out  = (uint64_t *) malloc((size_t) n_jobs * sizeof(uint64_t));
+    ggml_metal_ane_done_t ** job_states = (ggml_metal_ane_done_t **) calloc((size_t) n_jobs, sizeof(ggml_metal_ane_done_t *));
+    for (int k = 0; k < n_jobs; ++k) {
+        sig_in[k]   = ++ctx->ane_event_seq;
+        sig_copy[k] = ++ctx->ane_event_seq;
+        sig_out[k]  = ++ctx->ane_event_seq;
+        ggml_metal_ane_done_t * st = (ggml_metal_ane_done_t *) calloc(1, sizeof(ggml_metal_ane_done_t));
+        st->ev       = [ctx->ane_event retain];
+        st->done_val = sig_out[k];
+        st->sem      = dispatch_semaphore_create(0);
+        st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
+        st->staging  = (float *) malloc(st->n_bytes);
+        st->dst_out  = (float *) jobs[k].out->data;
+        job_states[k] = st;
+    }
+
+    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+    [cmd_buf retain];
+    [cmd_buf enqueue];
+
+    int i = 0;
+    while (i < gf->n_nodes) {
+        if (skip[i]) {
+            i++;
+            continue;
+        }
+        if (wait_job[i] >= 0) {
+            const int k = wait_job[i];
+            ggml_metal_ane_done_t * st = job_states[k];
+            const uint64_t v_copy = sig_copy[k];
+            [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_copy block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
+                (void) e; (void) value;
+                dispatch_semaphore_wait(st->sem, DISPATCH_TIME_FOREVER);
+                memcpy(st->dst_out, st->staging, st->n_bytes);
+                st->ev.signaledValue = st->done_val;
+                free(st->staging);
+                dispatch_release(st->sem);
+                [st->ev release];
+                free(st);
+            }];
+            [cmd_buf encodeSignalEvent:ctx->ane_event value:v_copy];
+            [cmd_buf commit];
+            [ctx->cmd_bufs_ext addObject:cmd_buf];
+            ctx->cmd_buf_last = cmd_buf;
+
+            cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            [cmd_buf enqueue];
+            [cmd_buf encodeWaitForEvent:ctx->ane_event value:sig_out[k]];
+        }
+        int seg_end = i + 1;
+        while (seg_end < gf->n_nodes && !skip[seg_end] && wait_job[seg_end] < 0 && trig_job[seg_end - 1] < 0) {
+            seg_end++;
+        }
+        ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i, seg_end,
+                ctx->use_concurrency, false, ctx->debug_graph);
+        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+            const int res = ggml_metal_op_encode(ctx_op, idx);
+            if (res == 0) break;
+            idx += res - 1;
+        }
+        ggml_metal_op_free(ctx_op);
+
+        if (trig_job[seg_end - 1] >= 0) {
+            const int k = trig_job[seg_end - 1];
+            const shexp_job_t job = jobs[k];
+            ggml_metal_ane_done_t * st = job_states[k];
+            const uint64_t v_in = sig_in[k];
+            [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_in block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
+                (void) e; (void) value;
+                if (!ggml_ane_swiglu_ffn_submit_async(job.w_gate, job.w_up, job.w_down,
+                        (const float *) job.cur->data, st->staging,
+                        job.cur->ne[1], 512, shexp_mode, ggml_metal_ane_signal_done, st)) {
+                    memset(st->staging, 0, st->n_bytes);
+                    ggml_metal_ane_signal_done(st);
+                }
+            }];
+            [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
+            [cmd_buf commit];
+            [ctx->cmd_bufs_ext addObject:cmd_buf];
+            ctx->cmd_buf_last = cmd_buf;
+
+            cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            [cmd_buf enqueue];
+        }
+        i = seg_end;
+    }
+
+    [cmd_buf commit];
+    [ctx->cmd_bufs_ext addObject:cmd_buf];
+    ctx->cmd_buf_last = cmd_buf;
+
+    free(job_states);
+    free(sig_in);
+    free(sig_copy);
+    free(sig_out);
+    free(trig_job);
+    free(wait_job);
+    free(skip);
+    return true;
+}
+
+// Target #1: DFlash2 drafter heavy dense projection & fused SwiGLU ANE offload (opt-in GGML_ANE_DFLASH2=1).
+static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
+    static int env_df2 = -1;
+    static enum ggml_ane_weight_mode df2_mode = GGML_ANE_MODE_PALETTE256;
+    if (env_df2 < 0) {
+        const char * ev = getenv("GGML_ANE_DFLASH2");
+        env_df2 = (ev && atoi(ev) > 0) ? 1 : 0;
+        const char * pv = getenv("GGML_ANE_DFLASH2_PALETTE");
+        if (pv && atoi(pv) == 16) {
+            df2_mode = GGML_ANE_MODE_PALETTE16;
+        }
+    }
+    if (env_df2 == 0 || gf->n_nodes > 800 || !ggml_ane_available()) {
+        return false;
+    }
+
+    typedef struct {
+        int  kind; // 1 = single MUL_MAT (fc), 2 = fused SwiGLU FFN
+        int  exec_at;
+        const struct ggml_tensor * w0;
+        const struct ggml_tensor * w1;
+        const struct ggml_tensor * w2;
+        const struct ggml_tensor * x;
+        struct ggml_tensor       * out;
+    } df2_job_t;
+
+    df2_job_t jobs[32];
+    int n_jobs = 0;
+    uint8_t * skip = (uint8_t *) calloc((size_t) gf->n_nodes, 1);
+    int * exec_map = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
+    if (!skip || !exec_map) { free(skip); free(exec_map); return false; }
+    for (int i = 0; i < gf->n_nodes; ++i) exec_map[i] = -1;
+
+    for (int idx = 0; idx < gf->n_nodes && n_jobs < 32; ++idx) {
+        struct ggml_tensor * nd = gf->nodes[idx];
+        if (nd->op != GGML_OP_MUL_MAT || !nd->src[0] || !nd->src[1]) continue;
+        if (!ggml_metal_tensor_is_f32_2d_contig(nd) || !ggml_metal_tensor_is_f32_2d_contig(nd->src[1])) continue;
+        if (nd->ne[1] < 1 || nd->ne[1] > 32) continue;
+
+        if (strcmp(nd->src[0]->name, "fc.weight") == 0 && nd->src[0]->ne[0] >= 4096) {
+            skip[idx] = 1;
+            exec_map[idx] = n_jobs;
+            jobs[n_jobs++] = (df2_job_t) { 1, idx, nd->src[0], NULL, NULL, nd->src[1], nd };
+        } else if (strstr(nd->src[0]->name, "ffn_down.weight") != NULL &&
+                   strstr(nd->src[0]->name, "shexp") == NULL &&
+                   nd->src[0]->ne[0] >= 4096 && nd->src[0]->ne[1] >= 1024) {
+            int g_idx = -1, u_idx = -1, m0 = -1, m1 = -1;
+            const struct ggml_tensor * cur = NULL;
+            if (ggml_metal_match_swiglu_block(gf, idx, "ffn_gate.weight", "ffn_up.weight",
+                                              &g_idx, &u_idx, &m0, &m1, &cur) &&
+                ggml_metal_tensor_is_f32_2d_contig(cur)) {
+                skip[g_idx] = 1;
+                skip[u_idx] = 1;
+                skip[m0]    = 1;
+                if (m1 >= 0) skip[m1] = 1;
+                skip[idx]   = 1;
+                exec_map[idx] = n_jobs;
+                jobs[n_jobs++] = (df2_job_t) { 2, idx, gf->nodes[g_idx]->src[0], gf->nodes[u_idx]->src[0], nd->src[0], cur, nd };
+            }
+        }
+    }
+
+    if (n_jobs == 0) {
+        free(skip);
+        free(exec_map);
+        return false;
+    }
+
+    // Pre-bundle DFlash2 FFN layers into 2 multi-procedure ANE models (5 layers -> 2 ANE slots)
+    {
+        const struct ggml_tensor * gs[32];
+        const struct ggml_tensor * us[32];
+        const struct ggml_tensor * ds[32];
+        int n_ffn = 0;
+        for (int k = 0; k < n_jobs; ++k) {
+            if (jobs[k].kind == 2) {
+                gs[n_ffn] = jobs[k].w0;
+                us[n_ffn] = jobs[k].w1;
+                ds[n_ffn] = jobs[k].w2;
+                n_ffn++;
+            }
+        }
+        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 16, df2_mode)) {
+            free(skip);
+            free(exec_map);
+            return false;
+        }
+    }
+
+    int i = 0;
+    while (i < gf->n_nodes) {
+        if (exec_map[i] >= 0) {
+            const df2_job_t * j = &jobs[exec_map[i]];
+            if (ctx->cmd_buf_last) {
+                ggml_metal_wait_cmd_buf(ctx->cmd_buf_last, ctx->spin_wait_ns);
+                ctx->cmd_buf_last = nil;
+            }
+            if (j->kind == 1) {
+                ggml_ane_mul_mat_f32(j->w0, (const float *) j->x->data, (float *) j->out->data,
+                                     j->x->ne[1], 16, df2_mode);
+            } else {
+                ggml_ane_swiglu_ffn_f32(j->w0, j->w1, j->w2,
+                                        (const float *) j->x->data, (float *) j->out->data,
+                                        j->x->ne[1], 16, df2_mode);
+            }
+            i++;
+            continue;
+        }
+        if (skip[i]) {
+            i++;
+            continue;
+        }
+        int seg_end = i + 1;
+        while (seg_end < gf->n_nodes && !skip[seg_end] && exec_map[seg_end] < 0) {
+            seg_end++;
+        }
+        id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        [cmd_buf retain];
+        [cmd_buf enqueue];
+        ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i, seg_end,
+                ctx->use_concurrency, false, ctx->debug_graph);
+        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+            const int res = ggml_metal_op_encode(ctx_op, idx);
+            if (res == 0) break;
+            idx += res - 1;
+        }
+        ggml_metal_op_free(ctx_op);
+        [cmd_buf commit];
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
+        i = seg_end;
+    }
+
+    free(skip);
+    free(exec_map);
+    return true;
+}
+
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
@@ -752,6 +1243,14 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         if (metal_profile_env < 0) {
             const char * ev = getenv("GGML_METAL_PROFILE");
             metal_profile_env = (ev && atoi(ev) > 0) ? atoi(ev) : 0;
+        }
+        if (metal_profile_env == 0 && ctx->abort_callback == NULL && !use_capture) {
+            if (ggml_metal_try_ane_shexp(ctx, gf, queue)) {
+                return GGML_STATUS_SUCCESS;
+            }
+            if (ggml_metal_try_ane_dflash2(ctx, gf, queue)) {
+                return GGML_STATUS_SUCCESS;
+            }
         }
         if (metal_profile_env > 0 && gf->n_nodes >= 32) {
             static int prof_call = 0;

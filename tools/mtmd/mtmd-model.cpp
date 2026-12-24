@@ -3,6 +3,7 @@
 #include "models/models.h"
 
 #include "ggml.h"
+#include "ggml-ane.h"
 #include "ggml-cpp.h"
 #include "ggml-alloc.h"
 #include "ggml-backend.h"
@@ -4690,6 +4691,33 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
         model->hparams.custom_image_max_tokens = params.image_max_tokens;
         loader.load_hparams(*model, modality);
         loader.load_tensors(*model, buft, params.no_alloc);
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (modality == MTMD_MODALITY_VISION && !params.no_alloc && ggml_backend_buft_is_host(buft) && ggml_ane_available()) {
+            const char * ev = std::getenv("GGML_ANE_MMPROJ");
+            const bool ane_mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0) : true;
+            if (ane_mmproj_en) {
+                enum ggml_ane_weight_mode mode = GGML_ANE_MODE_AUTO;
+                const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
+                if (mv) {
+                    if (std::strcmp(mv, "dense") == 0)     mode = GGML_ANE_MODE_DENSE;
+                    else if (std::strcmp(mv, "p256") == 0) mode = GGML_ANE_MODE_PALETTE256;
+                    else if (std::strcmp(mv, "p16") == 0)  mode = GGML_ANE_MODE_PALETTE16;
+                }
+                std::vector<const struct ggml_tensor *> ane_ws;
+                for (struct ggml_tensor * t = ggml_get_first_tensor(model->ctx_data.get()); t; t = ggml_get_next_tensor(model->ctx_data.get(), t)) {
+                    if (t->data && t->ne[2] == 1 && t->ne[3] == 1 &&
+                        t->ne[0] >= 512 && t->ne[1] >= 512 &&
+                        (int64_t) t->ne[0] * t->ne[1] >= 1024 * 1024) {
+                        ane_ws.push_back(t);
+                    }
+                }
+                if (!ane_ws.empty()) {
+                    // Register lazily: 0 ms at model load, bundles all 111 vision linears into ~7 ANE slots on 1st image!
+                    ggml_ane_register_linear_group(ane_ws.data(), ane_ws.size(), 256, mode);
+                }
+            }
+        }
+#endif
         const std::string & def = model->hparams.gen_default_voice;
         if (!def.empty() && model->gen_voices.find(def) == model->gen_voices.end()) {
             throw std::runtime_error(mtmd_format("%s: default voice \"%s\" is not a predefined voice\n", __func__, def.c_str()));

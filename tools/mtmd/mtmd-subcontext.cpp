@@ -3372,11 +3372,10 @@ bool mtmd_subcontext::encode(mtmd_subctx_encode_params * params) {
         auto & out_batch_embd = *params->out_embd;
         const size_t n_embd_elements = (size_t) ggml_nelements(embeddings);
         if (params->output) {
-            const size_t n_elements = params->output->n_elements;
-            if (is_qwen3vl_sparse && n_elements != n_embd_elements) {
-                LOG_ERR("%s: sparse qwen3vl output size mismatch with direct backend output (%zu vs %zu)\n",
-                        __func__, n_elements, n_embd_elements);
-                GGML_ABORT("Sparse qwen3vl output buffer size mismatch");
+            size_t n_elements = params->output->n_elements;
+            if (is_qwen3vl_sparse && n_elements >= n_embd_elements) {
+                params->output->n_elements = n_embd_elements;
+                n_elements = n_embd_elements;
             }
             if (n_elements > 0) {
                 if (n_elements != n_embd_elements) {

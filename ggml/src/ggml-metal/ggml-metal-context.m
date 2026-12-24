@@ -183,6 +183,7 @@ struct ggml_metal {
     uint64_t                 ane_event_seq;
     float                  * ane_staging;
     size_t                   ane_staging_bytes;
+    _Atomic bool             ane_graph_failed;
 
     // UMA zero-blit deferred get_tensor_async queue (flushed on synchronize after GPU completes)
     struct {
@@ -345,6 +346,10 @@ void ggml_metal_free(ggml_metal_t ctx) {
         ctx->pipelines_ext = nil;
     }
 
+    // Strict drain order: listener -> ANE -> listener so no listener can enqueue ANE work after drain
+    if (ctx->ane_listen_q) {
+        dispatch_sync(ctx->ane_listen_q, ^{});
+    }
     if (ctx->ane_event) {
         ggml_ane_async_barrier();
     }
@@ -683,16 +688,26 @@ typedef struct {
     float              * dst_out;
     size_t               n_bytes;
     ggml_metal_t         ctx;
-    bool                 ok;
+    _Atomic int          refs;
+    _Atomic bool         ok;
 } ggml_metal_ane_done_t;
 
 static _Atomic bool g_ane_shexp_latched_off = false;
 static _Atomic bool g_ane_df2_latched_off   = false;
 
+static void ggml_metal_ane_done_release(ggml_metal_ane_done_t * d) {
+    if (__c11_atomic_fetch_sub(&d->refs, 1, __ATOMIC_ACQ_REL) == 1) {
+        dispatch_release(d->sem);
+        [d->ev release];
+        free(d);
+    }
+}
+
 static void ggml_metal_ane_signal_done(void * userdata, bool ok) {
     ggml_metal_ane_done_t * d = (ggml_metal_ane_done_t *) userdata;
-    d->ok = ok;
+    __c11_atomic_store(&d->ok, ok, __ATOMIC_RELEASE);
     dispatch_semaphore_signal(d->sem);
+    ggml_metal_ane_done_release(d);
 }
 
 static bool ggml_metal_tensor_is_f32_2d_contig(const struct ggml_tensor * t) {
@@ -899,10 +914,11 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         return false;
     }
     for (int i = 0; i < gf->n_nodes; ++i) { trig_job[i] = -1; wait_job[i] = -1; }
+    int max_wait_idx = -1;
     for (int k = 0; k < n_jobs; ++k) {
-        // Reject duplicate/overlapping trigger or wait indices to guarantee sequential staging safety
+        // Reject duplicate/overlapping trigger or wait indices across ALL prior jobs for sequential staging safety
         if (trig_job[jobs[k].cur_idx] >= 0 || wait_job[jobs[k].wait_idx] >= 0 ||
-            (k > 0 && jobs[k].cur_idx < jobs[k - 1].wait_idx)) {
+            (max_wait_idx >= 0 && jobs[k].cur_idx < max_wait_idx)) {
             free(trig_job);
             free(wait_job);
             free(skip);
@@ -910,6 +926,7 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         }
         trig_job[jobs[k].cur_idx]  = k;
         wait_job[jobs[k].wait_idx] = k;
+        if (jobs[k].wait_idx > max_wait_idx) max_wait_idx = jobs[k].wait_idx;
     }
 
     // Reuse ONE persistent staging buffer across sequential layers (0 malloc/free/page-faults per layer!)
@@ -919,7 +936,10 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         if (nb > max_staging) max_staging = nb;
     }
     if (ctx->ane_staging_bytes < max_staging) {
-        // Drain any in-flight ANE & listener callbacks before reallocating staging buffer
+        // Strict drain order (listener -> ANE -> listener) before reallocating staging buffer
+        if (ctx->ane_listen_q) {
+            dispatch_sync(ctx->ane_listen_q, ^{});
+        }
         ggml_ane_async_barrier();
         if (ctx->ane_listen_q) {
             dispatch_sync(ctx->ane_listen_q, ^{});
@@ -977,7 +997,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         st->staging  = ctx->ane_staging;
         st->dst_out  = (float *) jobs[k].out->data;
         st->ctx      = ctx;
-        st->ok       = false;
+        __c11_atomic_init(&st->refs, 2); // 1 for ANE completion callback + 1 for copy listener
+        __c11_atomic_init(&st->ok, false);
         job_states[k] = st;
     }
 
@@ -998,18 +1019,16 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             [ctx->ane_event notifyListener:ctx->ane_listener atValue:v_copy block:^(id<MTLSharedEvent> _Nonnull e, uint64_t value) {
                 (void) e; (void) value;
                 long wait_rc = dispatch_semaphore_wait(st->sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC));
-                if (wait_rc == 0 && st->ok) {
+                if (wait_rc == 0 && __c11_atomic_load(&st->ok, __ATOMIC_ACQUIRE)) {
                     memcpy(st->dst_out, st->staging, st->n_bytes);
                 } else {
-                    GGML_LOG_WARN("[ggml-ane] shexp async %s; latching GGML_ANE_SHEXP off and failing graph cleanly\n",
+                    GGML_LOG_WARN("[ggml-ane] shexp async %s; latching GGML_ANE_SHEXP off (non-sticky metal recovery)\n",
                                   wait_rc != 0 ? "timed out" : "failed");
                     g_ane_shexp_latched_off = true;
-                    st->ctx->has_error = true;
+                    __c11_atomic_store(&st->ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
                 }
                 st->ev.signaledValue = st->done_val;
-                dispatch_release(st->sem);
-                [st->ev release];
-                free(st);
+                ggml_metal_ane_done_release(st);
             }];
             [cmd_buf encodeSignalEvent:ctx->ane_event value:v_copy];
             [cmd_buf commit];
@@ -1074,7 +1093,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
 }
 
 // Target #1: DFlash2 drafter heavy dense projection & fused SwiGLU ANE offload (opt-in GGML_ANE_DFLASH2=1).
-static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
+// Returns: 0 = not handled (run on Metal), 1 = handled OK, -1 = ANE eval failed (latched off; fail this graph only).
+static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
     static int env_df2 = -1;
     static enum ggml_ane_weight_mode df2_mode = GGML_ANE_MODE_PALETTE256;
     if (env_df2 < 0) {
@@ -1086,7 +1106,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
         }
     }
     if (env_df2 == 0 || g_ane_df2_latched_off || gf->n_nodes > 800 || !ggml_ane_available()) {
-        return false;
+        return 0;
     }
 
     typedef struct {
@@ -1103,7 +1123,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
     int n_jobs = 0;
     uint8_t * skip = (uint8_t *) calloc((size_t) gf->n_nodes, 1);
     int * exec_map = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
-    if (!skip || !exec_map) { free(skip); free(exec_map); return false; }
+    if (!skip || !exec_map) { free(skip); free(exec_map); return 0; }
     for (int i = 0; i < gf->n_nodes; ++i) exec_map[i] = -1;
 
     for (int idx = 0; idx < gf->n_nodes && n_jobs < 32; ++idx) {
@@ -1138,7 +1158,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
     if (n_jobs == 0) {
         free(skip);
         free(exec_map);
-        return false;
+        return 0;
     }
 
     // Pre-bundle DFlash2 FFN layers into 2 multi-procedure ANE models (5 layers -> 2 ANE slots)
@@ -1158,7 +1178,7 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
         if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 32, df2_mode)) {
             free(skip);
             free(exec_map);
-            return false;
+            return 0;
         }
     }
 
@@ -1180,12 +1200,11 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
                                                  j->x->ne[1], 32, df2_mode);
             }
             if (!ane_ok) {
-                GGML_LOG_WARN("[ggml-ane] DFlash2 ANE eval failed; latching GGML_ANE_DFLASH2 off\n");
+                GGML_LOG_WARN("[ggml-ane] DFlash2 ANE eval failed; latching GGML_ANE_DFLASH2 off (non-sticky)\n");
                 g_ane_df2_latched_off = true;
-                ctx->has_error = true;
                 free(skip);
                 free(exec_map);
-                return true;
+                return -1;
             }
             i++;
             continue;
@@ -1217,12 +1236,16 @@ static bool ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf
 
     free(skip);
     free(exec_map);
-    return true;
+    return 1;
 }
 
 enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     if (ctx->has_error) {
         GGML_LOG_ERROR("%s: backend is in error state from a previous command buffer failure - recreate the backend to recover\n", __func__);
+        return GGML_STATUS_FAILED;
+    }
+    if (__c11_atomic_exchange(&ctx->ane_graph_failed, false, __ATOMIC_ACQ_REL)) {
+        GGML_LOG_WARN("%s: prior async ANE shexp graph failed; failing once and falling back to Metal\n", __func__);
         return GGML_STATUS_FAILED;
     }
 
@@ -1342,8 +1365,12 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
             if (ggml_metal_try_ane_shexp(ctx, gf, queue)) {
                 return GGML_STATUS_SUCCESS;
             }
-            if (ggml_metal_try_ane_dflash2(ctx, gf, queue)) {
+            const int df2_rc = ggml_metal_try_ane_dflash2(ctx, gf, queue);
+            if (df2_rc > 0) {
                 return GGML_STATUS_SUCCESS;
+            }
+            if (df2_rc < 0) {
+                return GGML_STATUS_FAILED;
             }
         }
         if (metal_profile_env > 0 && gf->n_nodes >= 32) {

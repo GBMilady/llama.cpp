@@ -169,8 +169,15 @@ static uint64_t ane_hash_tensor(const struct ggml_tensor * t) {
 static void ane_dequant_tensor_to_f32(const struct ggml_tensor * t, float * dst) {
     const int64_t K = t->ne[0];
     const int64_t M = t->ne[1];
-    if (t->type == GGML_TYPE_F32 && t->nb[1] == (size_t) K * sizeof(float)) {
-        std::memcpy(dst, t->data, (size_t) M * (size_t) K * sizeof(float));
+    if (t->type == GGML_TYPE_F32) {
+        if (t->nb[1] == (size_t) K * sizeof(float)) {
+            std::memcpy(dst, t->data, (size_t) M * (size_t) K * sizeof(float));
+        } else {
+            const uint8_t * src = (const uint8_t *) t->data;
+            for (int64_t row = 0; row < M; ++row) {
+                std::memcpy(dst + (size_t) row * K, src + (size_t) row * t->nb[1], (size_t) K * sizeof(float));
+            }
+        }
         return;
     }
     const auto * traits = ggml_get_type_traits(t->type);
@@ -369,10 +376,10 @@ struct AneBundle {
     int32_t row_stride_h = 0;
     enum ggml_ane_weight_mode mode = GGML_ANE_MODE_DENSE;
 
-    id           model = nil;
-    bool         loaded = false;
-    IOSurfaceRef in_s  = nullptr;
-    IOSurfaceRef out_s = nullptr;
+    id                model = nil;
+    std::atomic<bool> loaded{false};
+    IOSurfaceRef      in_s  = nullptr;
+    IOSurfaceRef      out_s = nullptr;
 
     std::vector<id>                 reqs;       // per-procedure _ANERequest (procedureIndex = k)
     std::vector<std::vector<float>> row_scales; // per-procedure output scales
@@ -381,11 +388,11 @@ struct AneBundle {
 
     void unload_locked() {
         @autoreleasepool {
-            if (loaded && model != nil) {
+            if (loaded.load(std::memory_order_acquire) && model != nil) {
                 NSError * err = nil;
                 ((BOOL(*)(id, SEL, unsigned int, NSError **)) objc_msgSend)(
                     model, @selector(unloadWithQoS:error:), 21u, &err);
-                loaded = false;
+                loaded.store(false, std::memory_order_release);
             }
         }
     }
@@ -425,7 +432,7 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
             if (rt.load_broken.load(std::memory_order_acquire)) {
                 return false;
             }
-            if (bundle->loaded) {
+            if (bundle->loaded.load(std::memory_order_acquire)) {
                 bundle->last_used.store(rt.use_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
                 return true;
             }
@@ -435,7 +442,7 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
             live.reserve(g_loaded_bundles.size());
             for (auto & wp : g_loaded_bundles) {
                 if (auto sp = wp.lock()) {
-                    if (sp->loaded) live.push_back(sp);
+                    if (sp->loaded.load(std::memory_order_acquire)) live.push_back(sp);
                 }
             }
 
@@ -464,7 +471,7 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
                         }
                         return false;
                     }
-                    bundle->loaded = true;
+                    bundle->loaded.store(true, std::memory_order_release);
                     bundle->last_used.store(rt.use_clock.fetch_add(1, std::memory_order_relaxed), std::memory_order_relaxed);
                     live.push_back(bundle);
                 }
@@ -1581,6 +1588,7 @@ void ggml_ane_prewarm_linears(
             if (!t || !t->data) continue;
             const enum ggml_ane_weight_mode rm = ane_resolve_mode(t->ne[0], t->ne[1], mode);
             LinearKey key { t->data, ane_hash_tensor(t), t->ne[0], t->ne[1], w_tile, (int32_t) rm };
+            if (g_failed_linear_keys.find(key) != g_failed_linear_keys.end()) continue;
             if (g_linear_cache.find(key) != g_linear_cache.end()) continue;
             // Deduplicate within this batch too
             bool dup = false;
@@ -1617,7 +1625,9 @@ void ggml_ane_prewarm_linears(
             }
             auto bundle = ane_compile_bundle(slices, g.K, g.M, w_tile, g.rmode);
             if (!bundle) {
-                // If multi-proc compile failed for any reason, let single-linear fallback handle it cleanly
+                // Negative-cache failed chunk so multi-proc compile failures don't retry on every graph
+                std::lock_guard<std::mutex> lk(g_linear_cache_mtx);
+                for (size_t k = 0; k < cnt; ++k) g_failed_linear_keys.insert(g.keys[off + k]);
                 break;
             }
             std::lock_guard<std::mutex> lk(g_linear_cache_mtx);

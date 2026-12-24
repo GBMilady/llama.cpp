@@ -1,4 +1,5 @@
 #include "mtmd-image.h"
+#include "mtmd-hw-apple.h"
 
 #include <algorithm>
 #include <cmath>
@@ -475,6 +476,18 @@ private:
 
         bool need_horizontal = (target_width != src_width);
         bool need_vertical = (target_height != src_height);
+
+#if defined(__APPLE__) && defined(__aarch64__)
+        if (need_horizontal || need_vertical) {
+            std::vector<uint8_t> hw_out((size_t) target_width * (size_t) target_height * 3);
+            if (mtmd_apple_hw_resize_rgb(img.get_ro_buf().data(), src_width, src_height,
+                                         hw_out.data(), target_width, target_height)) {
+                dst.set_size({target_width, target_height}, false);
+                dst.cpy_buf(hw_out);
+                return true;
+            }
+        }
+#endif
 
         // Precompute filter coefficients for both dimensions
         std::vector<int> bounds_horiz, bounds_vert;

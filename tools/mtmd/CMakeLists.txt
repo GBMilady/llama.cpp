@@ -29,7 +29,12 @@ set(MTMD_CORE_SOURCES
     mtmd-impl.h
     mtmd-model.h
     mtmd-graph.h
+    mtmd-hw-apple.h
 )
+
+if (APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    list(APPEND MTMD_CORE_SOURCES mtmd-hw-apple.mm)
+endif()
 
 if (MTMD_VIDEO)
     list(APPEND MTMD_CORE_SOURCES mtmd-helper-video-ffmpeg.cpp)
@@ -129,6 +134,19 @@ target_link_libraries     (mtmd PUBLIC ggml llama)
 target_link_libraries     (mtmd PRIVATE Threads::Threads vendor::hash vendor::miniaudio vendor::stb vendor::sheredom)
 if (APPLE)
     target_link_libraries (mtmd PRIVATE "-framework Accelerate")
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+        set_source_files_properties(mtmd-hw-apple.mm PROPERTIES
+            LANGUAGE CXX
+            COMPILE_FLAGS "-x objective-c++ -fobjc-arc -Wno-pedantic"
+            SKIP_UNITY_BUILD_INCLUSION ON
+        )
+        target_link_libraries (mtmd PRIVATE
+            "-framework Foundation"
+            "-framework CoreGraphics"
+            "-framework ImageIO"
+            "-framework IOSurface"
+        )
+    endif()
 endif()
 target_include_directories(mtmd PUBLIC  .)
 target_compile_features   (mtmd PRIVATE cxx_std_17)

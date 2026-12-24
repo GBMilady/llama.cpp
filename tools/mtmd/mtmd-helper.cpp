@@ -9,6 +9,7 @@
 
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#include "mtmd-hw-apple.h"
 #include "mtmd-helper-common.h"
 #include "llama.h"
 #include "../src/llama-ext.h"
@@ -459,6 +460,18 @@ static mtmd_helper_bitmap_wrapper mtmd_helper_bitmap_init_impl(const mtmd_contex
     }
 
     // otherwise, we assume it's an image
+#if defined(__APPLE__) && defined(__aarch64__)
+    if (!result) {
+        int nx = 0, ny = 0;
+        std::vector<uint8_t> hw_rgb;
+        if (mtmd_apple_hw_decode_rgb(buf, len, &nx, &ny, hw_rgb, placeholder)) {
+            result = mtmd_bitmap_init(nx, ny, placeholder ? nullptr : hw_rgb.data());
+            mtmd_bitmap_set_id(result, id.empty() ? nullptr : id.c_str());
+            return {result, nullptr};
+        }
+    }
+#endif
+
     if (!result) {
         int nx, ny, nc;
         auto * data = stbi_load_from_memory(buf, len, &nx, &ny, &nc, 3);

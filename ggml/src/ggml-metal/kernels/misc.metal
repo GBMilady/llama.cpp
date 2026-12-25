@@ -3097,3 +3097,196 @@ kernel void kernel_ane_unpack_f16_T_to_f32(
     if (t >= args.n_tok || c >= args.K) return;
     dst[(int64_t) t * args.K + c] = float(src[(int64_t) c * args.row_stride_h + t]);
 }
+
+// Patch 0100: Apple9 G15S Hardware MTLTextureCompressionTypeLossless (RGBA32Uint, 8x16b/texel)
+// + simdgroup_matrix (0xcf) MMA GEMM for F16 & BF16 weights (populated strictly via Blit, never ShaderWrite!).
+struct ggml_metal_kargs_lossless_mm {
+    uint32_t M;    // ne11 (tokens)
+    uint32_t N;    // ne01 (output cols, multiple of 64)
+    uint32_t K;    // ne00 (reduction dim, multiple of 32)
+    uint32_t K8;   // K / 8 (texel width)
+    uint64_t nb11; // src1 row stride in bytes
+    uint64_t nb1;  // dst  row stride in bytes
+};
+
+kernel void kernel_mul_mm_f16_f32_lossless_tex(
+        constant ggml_metal_kargs_lossless_mm & args,
+        texture2d<uint, access::read>           W_tex [[texture(0)]],
+        device const char                     * src1,
+        device       char                     * dst,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint  tiitg [[thread_index_in_threadgroup]],
+        uint  sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint n_base = tgpig.x * 64u;
+    const uint m_base = tgpig.y * 16u;
+    if (n_base >= args.N || m_base >= args.M) return;
+
+    const uint r = tiitg >> 2; // 0..31
+    const uint c = tiitg & 3u; // 0..3
+    const uint K8 = args.K8;
+
+    threadgroup half W_sh[64 * 32];
+    threadgroup half X_sh[16 * 32];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    const bool has_m1 = (m_base + 8u < args.M);
+
+    for (uint k8 = 0; k8 < K8; k8 += 4u) {
+        const uint4 w0 = W_tex.read(uint2(k8 + c, n_base + r));
+        const uint4 w1 = W_tex.read(uint2(k8 + c, n_base + r + 32u));
+        *(threadgroup uint4 *)(W_sh + r * 32u + c * 8u)         = w0;
+        *(threadgroup uint4 *)(W_sh + (r + 32u) * 32u + c * 8u) = w1;
+
+        if (r < 16u) {
+            const uint m_row = m_base + r;
+            threadgroup half * xd = X_sh + r * 32u + c * 8u;
+            if (m_row < args.M) {
+                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + (k8 + c) * 8u;
+                const float4 f0 = *(device const float4 *)(xs + 0u);
+                const float4 f1 = *(device const float4 *)(xs + 4u);
+                *(threadgroup half4 *)(xd + 0u) = half4(f0);
+                *(threadgroup half4 *)(xd + 4u) = half4(f1);
+            } else {
+                *(threadgroup half4 *)(xd + 0u) = half4(0.0h);
+                *(threadgroup half4 *)(xd + 4u) = half4(0.0h);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint n_sg = sgitg * 16u;
+        for (uint kk = 0; kk < 32u; kk += 8u) {
+            simdgroup_half8x8 B0, B1, A0;
+            simdgroup_load(B0, W_sh + (n_sg + 0u) * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B1, W_sh + (n_sg + 8u) * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(A0, X_sh + 0u * 32u + kk,          32, ulong2(0, 0), false);
+            simdgroup_multiply_accumulate(acc00, A0, B0, acc00);
+            simdgroup_multiply_accumulate(acc01, A0, B1, acc01);
+            if (has_m1) {
+                simdgroup_half8x8 A1;
+                simdgroup_load(A1, X_sh + 8u * 32u + kk, 32, ulong2(0, 0), false);
+                simdgroup_multiply_accumulate(acc10, A1, B0, acc10);
+                simdgroup_multiply_accumulate(acc11, A1, B1, acc11);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint n_sg = n_base + sgitg * 16u;
+    if (m_base + 16u <= args.M && args.nb1 == (ulong) args.N * sizeof(float)) {
+        device float * yd = (device float *)(dst + (ulong) m_base * args.nb1);
+        simdgroup_store(acc00, yd + 0u * args.N + n_sg + 0u, args.N);
+        simdgroup_store(acc01, yd + 0u * args.N + n_sg + 8u, args.N);
+        simdgroup_store(acc10, yd + 8u * args.N + n_sg + 0u, args.N);
+        simdgroup_store(acc11, yd + 8u * args.N + n_sg + 8u, args.N);
+    } else {
+        // Bounds-safe tail store via threadgroup staging (0 out-of-bounds writes!)
+        threadgroup float out_sh[4][16 * 16];
+        simdgroup_store(acc00, out_sh[sgitg] + 0u * 16u + 0u, 16);
+        simdgroup_store(acc01, out_sh[sgitg] + 0u * 16u + 8u, 16);
+        if (has_m1) {
+            simdgroup_store(acc10, out_sh[sgitg] + 8u * 16u + 0u, 16);
+            simdgroup_store(acc11, out_sh[sgitg] + 8u * 16u + 8u, 16);
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint lane = tiitg & 31u;
+        for (uint idx = lane; idx < 256u; idx += 32u) {
+            const uint dm = idx >> 4;
+            const uint dn = idx & 15u;
+            if (m_base + dm < args.M) {
+                device float * yr = (device float *)(dst + (ulong)(m_base + dm) * args.nb1);
+                yr[n_sg + dn] = out_sh[sgitg][idx];
+            }
+        }
+    }
+}
+
+#if defined(GGML_METAL_HAS_BF16)
+kernel void kernel_mul_mm_bf16_f32_lossless_tex(
+        constant ggml_metal_kargs_lossless_mm & args,
+        texture2d<uint, access::read>           W_tex [[texture(0)]],
+        device const char                     * src1,
+        device       char                     * dst,
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        uint  tiitg [[thread_index_in_threadgroup]],
+        uint  sgitg [[simdgroup_index_in_threadgroup]]) {
+    const uint n_base = tgpig.x * 64u;
+    const uint m_base = tgpig.y * 8u;
+    if (n_base >= args.N || m_base >= args.M) return;
+
+    const uint r = tiitg >> 2; // 0..31
+    const uint c = tiitg & 3u; // 0..3
+    const uint K8 = args.K8;
+
+    // 64 rows x 32 K in FP32 would be 8 KiB; use 16 K per step -> 4 KiB W_sh + 512 B X_sh!
+    threadgroup float W_sh[64 * 16];
+    threadgroup float X_sh[8 * 16];
+
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k8 = 0; k8 < K8; k8 += 2u) {
+        const uint half_c = c & 1u;  // 0..1 (texel offset in k8..k8+1)
+        const uint row_off = (c >> 1) * 32u; // 0 or 32
+        const uint4 w = W_tex.read(uint2(k8 + half_c, n_base + r + row_off));
+        threadgroup float * wd = W_sh + (r + row_off) * 16u + half_c * 8u;
+        const bfloat4 b0 = as_type<bfloat4>(w.xy);
+        const bfloat4 b1 = as_type<bfloat4>(w.zw);
+        *(threadgroup float4 *)(wd + 0u) = float4(b0);
+        *(threadgroup float4 *)(wd + 4u) = float4(b1);
+
+        if (r < 8u && (c < 2u)) {
+            const uint m_row = m_base + r;
+            threadgroup float * xd = X_sh + r * 16u + c * 8u;
+            if (m_row < args.M) {
+                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + (k8 + c) * 8u;
+                *(threadgroup float4 *)(xd + 0u) = *(device const float4 *)(xs + 0u);
+                *(threadgroup float4 *)(xd + 4u) = *(device const float4 *)(xs + 4u);
+            } else {
+                *(threadgroup float4 *)(xd + 0u) = float4(0.0f);
+                *(threadgroup float4 *)(xd + 4u) = float4(0.0f);
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint n_sg = sgitg * 16u;
+        for (uint kk = 0; kk < 16u; kk += 8u) {
+            simdgroup_float8x8 B0, B1, A0;
+            simdgroup_load(B0, W_sh + (n_sg + 0u) * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B1, W_sh + (n_sg + 8u) * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(A0, X_sh + kk,                     16, ulong2(0, 0), false);
+            simdgroup_multiply_accumulate(acc0, A0, B0, acc0);
+            simdgroup_multiply_accumulate(acc1, A0, B1, acc1);
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint n_sg = n_base + sgitg * 16u;
+    if (m_base + 8u <= args.M && args.nb1 == (ulong) args.N * sizeof(float)) {
+        device float * yd = (device float *)(dst + (ulong) m_base * args.nb1);
+        simdgroup_store(acc0, yd + n_sg + 0u, args.N);
+        simdgroup_store(acc1, yd + n_sg + 8u, args.N);
+    } else {
+        threadgroup float out_sh[4][8 * 16];
+        simdgroup_store(acc0, out_sh[sgitg] + 0u, 16);
+        simdgroup_store(acc1, out_sh[sgitg] + 8u, 16);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint lane = tiitg & 31u;
+        for (uint idx = lane; idx < 128u; idx += 32u) {
+            const uint dm = idx >> 4;
+            const uint dn = idx & 15u;
+            if (m_base + dm < args.M) {
+                device float * yr = (device float *)(dst + (ulong)(m_base + dm) * args.nb1);
+                yr[n_sg + dn] = out_sh[sgitg][idx];
+            }
+        }
+    }
+}
+#endif

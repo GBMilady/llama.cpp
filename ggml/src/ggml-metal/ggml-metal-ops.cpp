@@ -4074,6 +4074,74 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
         return 1;
     }
 
+    // Patch 0100: Opt-in Apple9 Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) + 0xcf MMA GEMM
+    // for 2D F16/BF16 weights (GGML_METAL_LOSSLESS_TEX=1; populated strictly via Blit, bit-exact!).
+    {
+        static const int env_lossless_tex = []() {
+            const char * e = getenv("GGML_METAL_LOSSLESS_TEX");
+            return (e && atoi(e) > 0) ? 1 : 0;
+        }();
+        if (env_lossless_tex &&
+            (op->src[0]->type == GGML_TYPE_F16 || (op->src[0]->type == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
+            op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+            props_dev->has_simdgroup_mm &&
+            !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
+            ggml_is_contiguous(op->src[0]) &&
+            op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+            op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+            (op->src[0]->ne[0] & 31) == 0 && (op->src[0]->ne[1] & 63) == 0 &&
+            op->src[0]->ne[0] <= 131072 && op->src[0]->ne[1] <= 16384 &&
+            op->src[1]->ne[1] >= 4 &&
+            op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+            ggml_get_src_scale(op, 0) == nullptr) {
+            int n_f_chk = 0;
+            const bool has_fuse = ctx->use_fusion() && (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_f_chk) != nullptr);
+            if (!has_fuse) {
+                const uint32_t K = (uint32_t) op->src[0]->ne[0];
+                const uint32_t N = (uint32_t) op->src[0]->ne[1];
+                const uint32_t M = (uint32_t) op->src[1]->ne[1];
+                // Sample first/mid/last 64B of src0 so mutated/reused buffers never hit stale cached tiles
+                uint64_t h = 14695981039346656037ULL;
+                if (op->src[0]->data) {
+                    const uint8_t * base = (const uint8_t *) op->src[0]->data;
+                    const size_t nb = ggml_nbytes(op->src[0]);
+                    auto mix = [&](const uint8_t * p, size_t n) {
+                        for (size_t b = 0; b < n; ++b) { h ^= p[b]; h *= 1099511628211ULL; }
+                    };
+                    if (nb >= 64) {
+                        mix(base, 64);
+                        mix(base + (nb / 2) - 32, 64);
+                        mix(base + nb - 64, 64);
+                    }
+                }
+                ggml_metal_buffer_id bid_src0 = ggml_metal_get_buffer_id(op->src[0]);
+                void * w_tex = ggml_metal_device_lossless_tex_acquire(ctx->dev, bid_src0, K, N, op->src[0]->type, h);
+                if (w_tex) {
+                    auto p_lt = ggml_metal_library_get_pipeline_mul_mm_lossless_tex(lib, op->src[0]->type);
+                    if (p_lt.pipeline) {
+                        struct {
+                            uint32_t M;
+                            uint32_t N;
+                            uint32_t K;
+                            uint32_t K8;
+                            uint64_t nb11;
+                            uint64_t nb1;
+                        } kargs = { M, N, K, K >> 3, op->src[1]->nb[1], op->nb[1] };
+                        const uint32_t m_blk = (op->src[0]->type == GGML_TYPE_BF16) ? 8u : 16u;
+                        ggml_metal_encoder_set_pipeline(enc, p_lt);
+                        ggml_metal_encoder_set_bytes   (enc, &kargs, sizeof(kargs), 0);
+                        ggml_metal_encoder_set_texture (enc, w_tex, 0);
+                        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
+                        ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
+                        ggml_metal_encoder_dispatch_threadgroups(enc,
+                            (int) (N >> 6), (int) ((M + m_blk - 1u) / m_blk), 1, 128, 1, 1);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
     // Patch 0059: Barrier-free 128-bit float4 F32 router (ffn_gate_inp [2048,256]) & N=1 shexp gate ([2048,1])
     if (op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
         op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&

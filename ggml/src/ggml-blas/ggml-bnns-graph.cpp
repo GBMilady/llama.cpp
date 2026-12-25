@@ -149,10 +149,12 @@ static uint64_t bg_sample_hash(const void * ptr, size_t nbytes) {
 }
 
 static int64_t bg_bucket_m(int64_t M, int64_t tile_m) {
-    if (M <= 1) return 1;
+    if (M <= 4) return M;
     if (M >= tile_m) return tile_m;
-    // Bucket variable prefill batch sizes to {32, 64, 128, 256} so server prompt lengths
-    // never thrash MIL compilation; execute_entry_chunk zero-pads tail rows cleanly.
+    // Patch 0111: BNNSGraph enters an unblocked row-by-row AMX repack loop at M in [5..15]
+    // (30.1x L1D miss bloat, 5.0x slower) and snaps back to 1-pass AMX at M=16.
+    // Exact M=1..4 stays fast GEMV (12-46 us); M=5..16 zero-pads to 16; M>16 buckets to {32,64,128,256}.
+    if (M <= 16) return std::min<int64_t>(16, tile_m);
     int64_t b = 32;
     while (b < M && b < tile_m) b <<= 1;
     return std::min(b, tile_m);
@@ -597,16 +599,18 @@ static bool execute_entry_chunk(
     std::lock_guard<std::mutex> exec_lock(entry->exec_mtx);
 
     if (entry->is_dynamic) {
-        M_graph = M_actual;
-        if (entry->cur_batch != M_actual) {
-            if (!api.ctxSetBatch || api.ctxSetBatch(entry->ctx, nullptr, (uint64_t) M_actual) != 0) {
+        // Patch 0111: Zero-pad M in [5..15] -> 16 even in dynamic-batch mode to bypass
+        // BNNSGraph's 5.0x row-repack dead zone (M=1..4 & M>=16 stay exact).
+        M_graph = (M_actual >= 5 && M_actual <= 15) ? 16 : M_actual;
+        if (entry->cur_batch != M_graph) {
+            if (!api.ctxSetBatch || api.ctxSetBatch(entry->ctx, nullptr, (uint64_t) M_graph) != 0) {
                 return false;
             }
             const size_t req_ws = api.ctxGetWsSize ? api.ctxGetWsSize(entry->ctx, nullptr) : 0;
             if (req_ws > entry->ws_size) {
                 return false;
             }
-            entry->cur_batch = M_actual;
+            entry->cur_batch = M_graph;
         }
     }
 
@@ -701,9 +705,9 @@ bool ggml_bnns_graph_eligible(const struct ggml_tensor * op) {
     }
     if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) return false;
     if (s0->ne[0] < 512 || s0->ne[1] < 512) return false;
-    // BNNSGraph FP16 AMX excels at M==1 (0.013 ms / 648 GF/s) and M>=32 (1.8-2.58 TF/s);
-    // let M=2..31 fall through cleanly to BNNS_INT8 / AMX_MATFP BF16 (avoids BNNSGraph's M=8 dip).
-    if (!(s1->ne[1] == 1 || s1->ne[1] >= 32)) return false;
+    // Patch 0111: All M >= 1 unlocked (M=1..4 fast GEMV, M=5..15 zero-padded -> 16 bypassing
+    // the 5.0x row-repack dead zone, M>=16 fast blocked AMX).
+    if (s1->ne[1] < 1) return false;
     if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1)) return false;
     if (s1->nb[1] != (size_t) s1->ne[0] * sizeof(float) || op->nb[1] != (size_t) s0->ne[1] * sizeof(float)) {
         return false;

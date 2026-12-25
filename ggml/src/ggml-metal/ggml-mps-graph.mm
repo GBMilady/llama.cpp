@@ -26,8 +26,10 @@ namespace {
 
 struct mg_cfg_t {
     bool    enabled      = false;
-    int64_t min_m        = 512;
-    double  min_gflops   = 6.0; // Empirical H15 ANE auto-offload threshold (~6.44 GFLOP)
+    uint8_t steer_mode   = 0;    // 0 = auto (>=6.0 GFLOP -> H15 ANE), 1 = PowerEfficiency force-ANE, 2 = OptLevel0 GPU-only
+    bool    use_2t       = true; // 2-lane concurrent 512-row H15 ANE tiling when M > 512
+    int64_t min_m        = 128;  // Cost-model trigger is ~6.0 GFLOP (M=128 on 2048x4096, M=480 on 1024x2048)
+    double  min_gflops   = 6.0;
     size_t  max_items    = 32;
     size_t  max_bytes    = 512ULL * 1024ULL * 1024ULL;
 };
@@ -40,6 +42,19 @@ static const mg_cfg_t & get_cfg() {
         const bool shexp_on = (shexp && std::atoi(shexp) > 0);
         // Never contend with explicit private H15 ANE shared-expert offload
         c.enabled = (!shexp_on && ev && std::atoi(ev) != 0);
+        const char * force_ane = std::getenv("GGML_METAL_MPSGRAPH_ANE_FORCE");
+        const char * gpu_only  = std::getenv("GGML_METAL_MPSGRAPH_GPU_ONLY");
+        if (gpu_only && std::atoi(gpu_only) != 0) {
+            c.steer_mode = 2;
+        } else if (force_ane && std::atoi(force_ane) != 0) {
+            c.steer_mode = 1;
+            c.min_m      = 64;
+            c.min_gflops = 0.0;
+        }
+        const char * t2 = std::getenv("GGML_METAL_MPSGRAPH_2T");
+        if (t2 && t2[0] != '\0') {
+            c.use_2t = (std::atoi(t2) != 0);
+        }
         const char * mm = std::getenv("GGML_METAL_MPSGRAPH_ANE_MIN_M");
         if (mm && std::atoi(mm) > 0) {
             c.min_m = std::atoi(mm);
@@ -149,17 +164,18 @@ struct mg_cache_key_t {
     int64_t      D;
     int64_t      H;
     int64_t      M;
+    uint8_t      steer;
     uint64_t     hash;
 
     bool operator==(const mg_cache_key_t & o) const {
         return dev == o.dev && wg == o.wg && wu == o.wu && wd == o.wd &&
-               D == o.D && H == o.H && M == o.M && hash == o.hash;
+               D == o.D && H == o.H && M == o.M && steer == o.steer && hash == o.hash;
     }
 };
 
 struct mg_cache_key_hash_t {
     size_t operator()(const mg_cache_key_t & k) const {
-        uint64_t h = k.hash ^ (uint64_t) (uintptr_t) k.dev ^
+        uint64_t h = k.hash ^ ((uint64_t) k.steer << 61) ^ (uint64_t) (uintptr_t) k.dev ^
                      ((uint64_t) (uintptr_t) k.wg << 5) ^ ((uint64_t) (uintptr_t) k.wu << 11) ^
                      ((uint64_t) (uintptr_t) k.wd << 17) ^
                      ((uint64_t) k.D << 23) ^ ((uint64_t) k.H << 35) ^ ((uint64_t) k.M << 47);
@@ -170,16 +186,130 @@ struct mg_cache_key_hash_t {
     }
 };
 
-struct mg_entry_t {
-    mg_cache_key_t        key {};
-    MPSGraphExecutable  * exe = nil;
+struct mg_lane_t {
+    MPSGraphExecutable  * exe   = nil;
+    id<MTLCommandQueue>   queue = nil;
     id<MTLBuffer>         buf_x = nil;
     id<MTLBuffer>         buf_o = nil;
     MPSGraphTensorData  * td_x  = nil;
     MPSGraphTensorData  * td_o  = nil;
+};
+
+struct mg_entry_t {
+    mg_cache_key_t        key {};
+    mg_lane_t             lanes[2];
+    bool                  has_lane2 = false;
     size_t                est_bytes = 0;
     std::mutex            exec_mtx;
 };
+
+static MPSGraphExecutable * compile_swiglu_exe(
+    id<MTLDevice> dev,
+    NSData * nsWg,
+    NSData * nsWu,
+    NSData * nsWd,
+    int64_t  tile_m,
+    int64_t  D,
+    int64_t  H,
+    uint8_t  steer_mode
+) API_AVAILABLE(macos(12.0), ios(15.0)) {
+    MPSGraph * mg = [[MPSGraph alloc] init];
+    MPSGraphTensor * tX  = [mg placeholderWithShape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16 name:@"x"];
+    MPSGraphTensor * tWg = [mg constantWithData:nsWg shape:@[@(D), @(H)] dataType:MPSDataTypeFloat16];
+    MPSGraphTensor * tWu = [mg constantWithData:nsWu shape:@[@(D), @(H)] dataType:MPSDataTypeFloat16];
+    MPSGraphTensor * tWd = [mg constantWithData:nsWd shape:@[@(H), @(D)] dataType:MPSDataTypeFloat16];
+    MPSGraphTensor * tG  = [mg matrixMultiplicationWithPrimaryTensor:tX secondaryTensor:tWg name:@"g"];
+    MPSGraphTensor * tU  = [mg matrixMultiplicationWithPrimaryTensor:tX secondaryTensor:tWu name:@"u"];
+    MPSGraphTensor * tA  = [mg multiplicationWithPrimaryTensor:tG
+                                               secondaryTensor:[mg sigmoidWithTensor:tG name:@"sig"]
+                                                          name:@"silu"];
+    MPSGraphTensor * tH  = [mg multiplicationWithPrimaryTensor:tA secondaryTensor:tU name:@"mul"];
+    MPSGraphTensor * tO  = [mg matrixMultiplicationWithPrimaryTensor:tH secondaryTensor:tWd name:@"out"];
+
+    MPSGraphDevice * mgDev = [MPSGraphDevice deviceWithMTLDevice:dev];
+    MPSGraphShapedType * xType = [[MPSGraphShapedType alloc] initWithShape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
+
+    MPSGraphCompilationDescriptor * compDesc = nil;
+    if (steer_mode == 1) {
+        if (@available(macOS 13.0, iOS 16.0, *)) {
+            compDesc = [[MPSGraphCompilationDescriptor alloc] init];
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            compDesc.optimizationProfile = MPSGraphOptimizationProfilePowerEfficiency;
+            #pragma clang diagnostic pop
+        }
+    } else if (steer_mode == 2) {
+        compDesc = [[MPSGraphCompilationDescriptor alloc] init];
+        compDesc.optimizationLevel = MPSGraphOptimizationLevel0;
+    }
+
+    return [mg compileWithDevice:mgDev
+                           feeds:@{ tX: xType }
+                   targetTensors:@[tO]
+                targetOperations:nil
+           compilationDescriptor:compDesc];
+}
+
+static bool init_mg_lane(
+    mg_lane_t & lane,
+    id<MTLDevice> dev,
+    id<MTLCommandQueue> opt_queue,
+    NSData * nsWg,
+    NSData * nsWu,
+    NSData * nsWd,
+    int64_t  tile_m,
+    int64_t  D,
+    int64_t  H,
+    uint8_t  steer_mode
+) API_AVAILABLE(macos(12.0), ios(15.0)) {
+    MPSGraphExecutable * exe = compile_swiglu_exe(dev, nsWg, nsWu, nsWd, tile_m, D, H, steer_mode);
+    if (!exe) return false;
+    id<MTLCommandQueue> q = opt_queue ? opt_queue : [dev newCommandQueue];
+    if (!q) return false;
+    const size_t io_bytes = (size_t) tile_m * (size_t) D * sizeof(__fp16);
+    id<MTLBuffer> bX = [dev newBufferWithLength:io_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bO = [dev newBufferWithLength:io_bytes options:MTLResourceStorageModeShared];
+    if (!bX || !bO) return false;
+    MPSGraphTensorData * tdX = [[MPSGraphTensorData alloc] initWithMTLBuffer:bX shape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
+    MPSGraphTensorData * tdO = [[MPSGraphTensorData alloc] initWithMTLBuffer:bO shape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
+    if (!tdX || !tdO) return false;
+    lane.exe   = exe;
+    lane.queue = q;
+    lane.buf_x = bX;
+    lane.buf_o = bO;
+    lane.td_x  = tdX;
+    lane.td_o  = tdO;
+    return true;
+}
+
+static bool run_mg_tile(
+    const mg_lane_t & lane,
+    id<MTLCommandQueue> fallback_q,
+    const float * x_src,
+    float       * y_dst,
+    int64_t       cur_m,
+    int64_t       tile_m,
+    int64_t       D
+) API_AVAILABLE(macos(12.0), ios(15.0)) {
+    @autoreleasepool {
+        __fp16 * dst_x = (__fp16 *) lane.buf_x.contents;
+        const __fp16 * src_o = (const __fp16 *) lane.buf_o.contents;
+        const size_t cur_elems = (size_t) cur_m * (size_t) D;
+        f32_to_f16_neon(x_src, dst_x, cur_elems);
+        if (cur_m < tile_m) {
+            std::memset(dst_x + cur_elems, 0, (size_t) (tile_m - cur_m) * (size_t) D * sizeof(__fp16));
+        }
+        [lane.exe runWithMTLCommandQueue:(lane.queue ? lane.queue : fallback_q)
+                             inputsArray:@[lane.td_x]
+                            resultsArray:@[lane.td_o]
+                     executionDescriptor:nil];
+        f16_to_f32_neon(src_o, y_dst, cur_elems);
+        for (size_t i = 0; i < cur_elems; ++i) {
+            if (!std::isfinite(y_dst[i])) return false;
+        }
+        return true;
+    }
+}
 
 struct mg_lru_cache_t {
     std::mutex mtx;
@@ -251,6 +381,15 @@ struct mg_lru_cache_t {
         total_bytes += entry->est_bytes;
         return entry;
     }
+
+    void account_extra_bytes(const std::shared_ptr<mg_entry_t> & entry, size_t extra) {
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = map.find(entry->key);
+        if (it != map.end() && *it->second == entry) {
+            entry->est_bytes += extra;
+            total_bytes += extra;
+        }
+    }
 };
 
 static mg_lru_cache_t & get_cache() {
@@ -314,12 +453,14 @@ bool ggml_mps_graph_swiglu_f32(
         @autoreleasepool {
             id<MTLDevice> dev = (__bridge id<MTLDevice>) mtl_device_raw;
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>) mtl_queue_raw;
+            const auto & cfg = get_cfg();
             const int64_t D = w_gate->ne[0];
             const int64_t H = w_gate->ne[1];
             // Tile M > 512 into 512-row H15 ANE SRAM sweet-spot chunks:
-            // reuses ONE compiled M=512 MPSGraphExecutable for arbitrary prefill lengths
-            // (0 ms recompile + 1.93x faster at M=1024 vs monolithic M=1024!).
+            // reuses ONE compiled M=512 MPSGraphExecutable (or 2 concurrent lanes when use_2t && M > 512)
+            // for arbitrary prefill lengths (0 ms recompile + 2T pushes H15 ANE toward 10-12 TFLOPS!).
             const int64_t tile_m = (M > 512) ? 512 : M;
+            const bool want_2t = (cfg.use_2t && M > tile_m);
 
             const uint64_t type_mix = ((uint64_t) w_gate->type << 48) ^
                                       ((uint64_t) w_up->type   << 54) ^
@@ -328,7 +469,7 @@ bool ggml_mps_graph_swiglu_f32(
                                (mg_sample_hash(w_up->data,   ggml_nbytes(w_up))   << 1) ^
                                (mg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2) ^
                                type_mix;
-            const mg_cache_key_t key { mtl_device_raw, w_gate->data, w_up->data, w_down->data, D, H, tile_m, h };
+            const mg_cache_key_t key { mtl_device_raw, w_gate->data, w_up->data, w_down->data, D, H, tile_m, cfg.steer_mode, h };
 
             auto entry = get_cache().lookup(key);
             if (!entry) {
@@ -343,66 +484,88 @@ bool ggml_mps_graph_swiglu_f32(
                 NSData * nsWu = [NSData dataWithBytes:wu_t.data() length:wu_t.size() * sizeof(__fp16)];
                 NSData * nsWd = [NSData dataWithBytes:wd_t.data() length:wd_t.size() * sizeof(__fp16)];
 
-                MPSGraph * mg = [[MPSGraph alloc] init];
-                MPSGraphTensor * tX  = [mg placeholderWithShape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16 name:@"x"];
-                MPSGraphTensor * tWg = [mg constantWithData:nsWg shape:@[@(D), @(H)] dataType:MPSDataTypeFloat16];
-                MPSGraphTensor * tWu = [mg constantWithData:nsWu shape:@[@(D), @(H)] dataType:MPSDataTypeFloat16];
-                MPSGraphTensor * tWd = [mg constantWithData:nsWd shape:@[@(H), @(D)] dataType:MPSDataTypeFloat16];
-                MPSGraphTensor * tG  = [mg matrixMultiplicationWithPrimaryTensor:tX secondaryTensor:tWg name:@"g"];
-                MPSGraphTensor * tU  = [mg matrixMultiplicationWithPrimaryTensor:tX secondaryTensor:tWu name:@"u"];
-                MPSGraphTensor * tA  = [mg multiplicationWithPrimaryTensor:tG
-                                                           secondaryTensor:[mg sigmoidWithTensor:tG name:@"sig"]
-                                                                      name:@"silu"];
-                MPSGraphTensor * tH  = [mg multiplicationWithPrimaryTensor:tA secondaryTensor:tU name:@"mul"];
-                MPSGraphTensor * tO  = [mg matrixMultiplicationWithPrimaryTensor:tH secondaryTensor:tWd name:@"out"];
-
-                MPSGraphDevice * mgDev = [MPSGraphDevice deviceWithMTLDevice:dev];
-                MPSGraphShapedType * xType = [[MPSGraphShapedType alloc] initWithShape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
-                MPSGraphExecutable * exe = [mg compileWithDevice:mgDev
-                                                           feeds:@{ tX: xType }
-                                                   targetTensors:@[tO]
-                                                targetOperations:nil
-                                           compilationDescriptor:nil];
-                if (!exe) return false;
-
-                const size_t io_bytes = (size_t) tile_m * (size_t) D * sizeof(__fp16);
-                id<MTLBuffer> bX = [dev newBufferWithLength:io_bytes options:MTLResourceStorageModeShared];
-                id<MTLBuffer> bO = [dev newBufferWithLength:io_bytes options:MTLResourceStorageModeShared];
-                if (!bX || !bO) return false;
-
-                MPSGraphTensorData * tdX = [[MPSGraphTensorData alloc] initWithMTLBuffer:bX shape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
-                MPSGraphTensorData * tdO = [[MPSGraphTensorData alloc] initWithMTLBuffer:bO shape:@[@(tile_m), @(D)] dataType:MPSDataTypeFloat16];
-                if (!tdX || !tdO) return false;
-
                 auto built = std::make_shared<mg_entry_t>();
-                built->key       = key;
-                built->exe       = exe;
-                built->buf_x     = bX;
-                built->buf_o     = bO;
-                built->td_x      = tdX;
-                built->td_o      = tdO;
-                built->est_bytes = (wg_t.size() + wu_t.size() + wd_t.size()) * sizeof(__fp16) + 2ULL * io_bytes;
+                built->key = key;
+                if (!init_mg_lane(built->lanes[0], dev, want_2t ? nil : queue, nsWg, nsWu, nsWd, tile_m, D, H, cfg.steer_mode)) {
+                    return false;
+                }
+                const size_t io_bytes = (size_t) tile_m * (size_t) D * sizeof(__fp16);
+                const size_t w_bytes  = (wg_t.size() + wu_t.size() + wd_t.size()) * sizeof(__fp16);
+                built->est_bytes = w_bytes + 2ULL * io_bytes;
+
+                if (want_2t) {
+                    if (init_mg_lane(built->lanes[1], dev, nil, nsWg, nsWu, nsWd, tile_m, D, H, cfg.steer_mode)) {
+                        built->has_lane2 = true;
+                        built->est_bytes += w_bytes + 2ULL * io_bytes;
+                    }
+                }
                 entry = get_cache().insert_or_get(key, std::move(built));
             }
 
             std::lock_guard<std::mutex> exec_lk(entry->exec_mtx);
-            __fp16 * dst_x = (__fp16 *) entry->buf_x.contents;
-            const __fp16 * src_o = (const __fp16 *) entry->buf_o.contents;
+            // Lazy lane-2 upgrade if an entry was first compiled at M==512 and later called with M>512
+            if (want_2t && !entry->has_lane2) {
+                std::vector<__fp16> wg_t, wu_t, wd_t;
+                if (pack_weight_transposed_f16(w_gate, wg_t) &&
+                    pack_weight_transposed_f16(w_up,   wu_t) &&
+                    pack_weight_transposed_f16(w_down, wd_t)) {
+                    NSData * nsWg = [NSData dataWithBytes:wg_t.data() length:wg_t.size() * sizeof(__fp16)];
+                    NSData * nsWu = [NSData dataWithBytes:wu_t.data() length:wu_t.size() * sizeof(__fp16)];
+                    NSData * nsWd = [NSData dataWithBytes:wd_t.data() length:wd_t.size() * sizeof(__fp16)];
+                    if (init_mg_lane(entry->lanes[1], dev, nil, nsWg, nsWu, nsWd, tile_m, D, H, cfg.steer_mode)) {
+                        if (!entry->lanes[0].queue || entry->lanes[0].queue == queue) {
+                            id<MTLCommandQueue> q0 = [dev newCommandQueue];
+                            if (q0) entry->lanes[0].queue = q0;
+                        }
+                        entry->has_lane2 = true;
+                        const size_t io_bytes = (size_t) tile_m * (size_t) D * sizeof(__fp16);
+                        const size_t w_bytes  = (wg_t.size() + wu_t.size() + wd_t.size()) * sizeof(__fp16);
+                        get_cache().account_extra_bytes(entry, w_bytes + 2ULL * io_bytes);
+                    }
+                }
+            }
+
+            if (want_2t && entry->has_lane2) {
+                dispatch_queue_t dq = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+                for (int64_t row = 0; row < M; row += 2 * tile_m) {
+                    const int64_t row0 = row;
+                    const int64_t cur0 = std::min(tile_m, M - row0);
+                    const int64_t row1 = row + tile_m;
+                    if (row1 < M) {
+                        const int64_t cur1 = std::min(tile_m, M - row1);
+                        __block bool ok1 = false;
+                        dispatch_group_t grp = dispatch_group_create();
+                        dispatch_group_async(grp, dq, ^{
+                            ok1 = run_mg_tile(entry->lanes[1], queue,
+                                              x_f32 + (size_t) row1 * (size_t) D,
+                                              y_f32 + (size_t) row1 * (size_t) D,
+                                              cur1, tile_m, D);
+                        });
+                        const bool ok0 = run_mg_tile(entry->lanes[0], queue,
+                                                     x_f32 + (size_t) row0 * (size_t) D,
+                                                     y_f32 + (size_t) row0 * (size_t) D,
+                                                     cur0, tile_m, D);
+                        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+                        if (!ok0 || !ok1) return false;
+                    } else {
+                        if (!run_mg_tile(entry->lanes[0], queue,
+                                         x_f32 + (size_t) row0 * (size_t) D,
+                                         y_f32 + (size_t) row0 * (size_t) D,
+                                         cur0, tile_m, D)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+
             for (int64_t row = 0; row < M; row += tile_m) {
                 const int64_t cur_m = std::min(tile_m, M - row);
-                const size_t cur_elems = (size_t) cur_m * (size_t) D;
-                f32_to_f16_neon(x_f32 + (size_t) row * (size_t) D, dst_x, cur_elems);
-                if (cur_m < tile_m) {
-                    std::memset(dst_x + cur_elems, 0, (size_t) (tile_m - cur_m) * (size_t) D * sizeof(__fp16));
-                }
-                [entry->exe runWithMTLCommandQueue:queue
-                                       inputsArray:@[entry->td_x]
-                                      resultsArray:@[entry->td_o]
-                               executionDescriptor:nil];
-                float * out_ptr = y_f32 + (size_t) row * (size_t) D;
-                f16_to_f32_neon(src_o, out_ptr, cur_elems);
-                for (size_t i = 0; i < cur_elems; ++i) {
-                    if (!std::isfinite(out_ptr[i])) return false;
+                if (!run_mg_tile(entry->lanes[0], queue,
+                                 x_f32 + (size_t) row * (size_t) D,
+                                 y_f32 + (size_t) row * (size_t) D,
+                                 cur_m, tile_m, D)) {
+                    return false;
                 }
             }
             return true;

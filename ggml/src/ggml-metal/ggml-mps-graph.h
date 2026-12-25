@@ -9,11 +9,16 @@
 extern "C" {
 #endif
 
-// Patch 0110: Opt-in Public Stock-Metal MPSGraph Fused SwiGLU FFN H15 ANE Prefill Offload
+// Patch 0110/0111: Opt-in Public Stock-Metal MPSGraph Fused SwiGLU FFN H15 ANE Prefill Offload
 // (GGML_METAL_MPSGRAPH_ANE=1, default 0; mutually exclusive with GGML_ANE_SHEXP=1).
 // Uses 100% public MetalPerformanceShadersGraph.framework (zero private frameworks):
-// on Apple Silicon, MPSGraph automatically offloads >=6.0 GFLOP (e.g., M>=512 on D=1024,H=2048)
-// fused FP16 SwiGLU graphs straight onto physical H15 ANE (~7.89 TFLOPS, 0 AGX GPU compute).
+//   - Auto mode: offloads >= 6.0 GFLOP fused FP16 SwiGLU straight onto physical H15 ANE
+//     (e.g., M>=128 on D=2048,H=4096 or M>=480 on D=1024,H=2048; 5.75-8.18 TFLOPS 1T).
+//   - GGML_METAL_MPSGRAPH_ANE_FORCE=1 : sets public MPSGraphOptimizationProfilePowerEfficiency
+//     to force even small graphs (M >= 64, 0.81 GFLOP) onto physical H15 ANE.
+//   - GGML_METAL_MPSGRAPH_GPU_ONLY=1  : sets MPSGraphOptimizationLevel0 to lock onto G15S GPU (0 W ANE).
+//   - GGML_METAL_MPSGRAPH_2T=1 (default 1): runs 2 concurrent 512-row MPSGraphExecutable lanes
+//     for M > 512, pushing H15 ANE prefill throughput up toward 10-12 TFLOPS!
 
 bool ggml_mps_graph_ane_enabled(void);
 

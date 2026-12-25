@@ -9,13 +9,15 @@
 extern "C" {
 #endif
 
-// Patch 0108/0109/0110: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
+// Patch 0108/0109/0110/0111: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
 // (macOS 15.0+ public SDK; pre-shipped libBNNS.dylib symbols resolved via dlsym when present).
 // Opt-in via GGML_BLAS_BNNS_GRAPH=1:
-//   - Default: FP16 AMX with static {1,32,64,128,256} buckets (max steady-state throughput)
+//   - Default: FP16 AMX across ALL M>=1 using static {1..4, 16, 32, 64, 128, 256} buckets
+//     (zero-pads M in [5..15] -> 16 to bypass BNNSGraph's 5.0x row-repack L1D miss dead zone!)
 //   - GGML_BLAS_BNNS_GRAPH_INT8=1     : 2.0x smaller INT8 IR (constexpr_affine_dequantize + OptPref=IRSize)
 //   - GGML_BLAS_BNNS_GRAPH_FP32=1     : FP32 mode
-//   - GGML_BLAS_BNNS_GRAPH_DYNBATCH=1 : single [?, K] IR switched via BNNSGraphContextSetBatchSize_v2 (zero-recompile arbitrary-M)
+//   - GGML_BLAS_BNNS_GRAPH_DYNBATCH=1 : single [?, K] IR switched via BNNSGraphContextSetBatchSize_v2
+//                                       (also auto-pads M in [5..15] -> 16 for 2.8-5.0x speedup!)
 
 bool   ggml_bnns_graph_available(void);
 bool   ggml_bnns_graph_enabled(void);

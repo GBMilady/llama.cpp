@@ -34,7 +34,7 @@ struct ggml_backend_blas_context {
 #if defined(__APPLE__) && defined(__aarch64__)
 struct ggml_ane_blas_cfg {
     int mmproj_en    = 0;
-    int mmproj_mode  = (int) GGML_ANE_MODE_AUTO;
+    int mmproj_mode  = (int) GGML_ANE_MODE_INT8_W8A16;
     int dflash2_en   = 0;
     int dflash2_mode = (int) GGML_ANE_MODE_PALETTE256;
 };
@@ -45,11 +45,15 @@ static const ggml_ane_blas_cfg & ggml_ane_blas_get_cfg() {
         const char * ev = std::getenv("GGML_ANE_MMPROJ");
         c.mmproj_en = (ev && ev[0] != '\0') ? (std::atoi(ev) != 0 ? 1 : 0) : 1;
         const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
-        if (mv) {
-            if (std::strcmp(mv, "dense") == 0)     c.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
-            else if (std::strcmp(mv, "p256") == 0) c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
-            else if (std::strcmp(mv, "p16") == 0)  c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
-            else                                   c.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
+        if (mv && mv[0] != '\0') {
+            if (std::strcmp(mv, "dense") == 0)          c.mmproj_mode = (int) GGML_ANE_MODE_DENSE;
+            else if (std::strcmp(mv, "p256") == 0)      c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE256;
+            else if (std::strcmp(mv, "p16") == 0)       c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16;
+            else if (std::strcmp(mv, "int8") == 0 || std::strcmp(mv, "w8a16") == 0)
+                                                        c.mmproj_mode = (int) GGML_ANE_MODE_INT8_W8A16;
+            else if (std::strcmp(mv, "w8a8") == 0)      c.mmproj_mode = (int) GGML_ANE_MODE_INT8_W8A8;
+            else if (std::strcmp(mv, "p16sparse") == 0) c.mmproj_mode = (int) GGML_ANE_MODE_PALETTE16_SPARSE;
+            else if (std::strcmp(mv, "auto") == 0)      c.mmproj_mode = (int) GGML_ANE_MODE_AUTO;
         }
         const char * dv = std::getenv("GGML_ANE_DFLASH2");
         c.dflash2_en = (dv && dv[0] != '\0') ? (std::atoi(dv) != 0 ? 1 : 0) : 0;

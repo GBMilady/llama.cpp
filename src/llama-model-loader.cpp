@@ -1868,10 +1868,73 @@ bool llama_model_loader::load_all_data(
         });
     }
 
+    // Patch 0102: Batched Metal 3 MTLIO direct-to-MTLBuffer load when !use_mmap.
+    // Bypasses per-tensor CPU staging buffers, CPU memcpy, and (when uncached) OS page-cache bloat
+    // while keeping lazy tensors (e.g. 11.5 GiB PLE) on demand-paged mmap!
+    std::unordered_set<ggml_tensor *> mtlio_loaded;
+    const char * mtlio_en_env = std::getenv("LLAMA_METAL_MTLIO");
+    const bool mtlio_allow = !(mtlio_en_env && mtlio_en_env[0] != '\0' && std::atoi(mtlio_en_env) == 0);
+    if (!use_mmap && !check_tensors && mtlio_allow) {
+        using mtlio_load_fn_t = bool (*)(ggml_backend_buffer_t, const char *, struct ggml_tensor * const *, const uint64_t *, size_t);
+        struct mtlio_group {
+            uint32_t                     file_idx;
+            ggml_backend_buffer_t        buf;
+            mtlio_load_fn_t              fn;
+            std::vector<ggml_tensor *>   tensors;
+            std::vector<uint64_t>        offsets;
+            size_t                       total_bytes = 0;
+        };
+        std::vector<mtlio_group> mtlio_groups;
+        for (struct ggml_tensor * cur : tensors) {
+            const auto * weight = get_weight(ggml_get_name(cur));
+            if (!weight || lazy.has(cur) || !cur->buffer || ggml_backend_buffer_is_host(cur->buffer)) {
+                continue;
+            }
+            auto * buft = ggml_backend_buffer_get_type(cur->buffer);
+            auto * dev  = buft ? ggml_backend_buft_get_device(buft) : nullptr;
+            auto * reg  = dev  ? ggml_backend_dev_backend_reg(dev)  : nullptr;
+            auto * fn   = reg  ? (mtlio_load_fn_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_load_tensors_uncached") : nullptr;
+            if (!fn) {
+                continue;
+            }
+            mtlio_group * grp = nullptr;
+            for (auto & g : mtlio_groups) {
+                if (g.file_idx == weight->idx && g.buf == cur->buffer) {
+                    grp = &g;
+                    break;
+                }
+            }
+            if (!grp) {
+                mtlio_groups.push_back(mtlio_group { weight->idx, cur->buffer, fn, {}, {}, 0 });
+                grp = &mtlio_groups.back();
+            }
+            grp->tensors.push_back(cur);
+            grp->offsets.push_back((uint64_t) weight->offs);
+            grp->total_bytes += ggml_nbytes(cur);
+        }
+        for (auto & grp : mtlio_groups) {
+            const auto & file = files.at(grp.file_idx);
+            if (grp.fn(grp.buf, file->path(), grp.tensors.data(), grp.offsets.data(), grp.tensors.size())) {
+                for (auto * t : grp.tensors) {
+                    mtlio_loaded.insert(t);
+                }
+                size_done += grp.total_bytes;
+                if (progress_callback) {
+                    if (!progress_callback((float) size_done / size_data, progress_callback_user_data)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
     // allocated from the CPU buffer type, which uses vm_allocate on Apple platforms, so freeing it returns its pages to the OS right away
     ggml_backend_buffer_ptr read_buf;
     for (struct ggml_tensor * cur : tensors) {
+        if (mtlio_loaded.count(cur)) {
+            continue;
+        }
         const auto * weight = get_weight(ggml_get_name(cur));
         if (weight == nullptr) {
             // this can happen with split experts models

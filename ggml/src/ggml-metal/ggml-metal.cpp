@@ -755,6 +755,19 @@ bool ggml_backend_metal_read_file_uncached(
     return ggml_metal_device_read_file_uncached(ctx_dev, path, file_offset, n_bytes, dst_ptr, dst_size);
 }
 
+bool ggml_backend_metal_load_tensors_uncached(
+        ggml_backend_buffer_t        buf,
+        const char                 * path,
+        struct ggml_tensor * const * tensors,
+        const uint64_t             * file_offsets,
+        size_t                       n_tensors) {
+    if (!buf || !ggml_backend_buffer_is_metal(buf)) {
+        return false;
+    }
+    ggml_metal_buffer_t ctx = (ggml_metal_buffer_t) buf->context;
+    return ggml_metal_buffer_load_tensors_uncached(ctx, path, tensors, file_offsets, n_tensors);
+}
+
 // backend device
 
 static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {
@@ -1070,6 +1083,9 @@ static void * ggml_backend_metal_get_proc_address(ggml_backend_reg_t reg, const 
     }
     if (strcmp(name, "ggml_backend_fusion_stats_get") == 0) {
         return (void *)ggml_backend_metal_fusion_stats_get;
+    }
+    if (strcmp(name, "ggml_backend_metal_load_tensors_uncached") == 0) {
+        return (void *)ggml_backend_metal_load_tensors_uncached;
     }
     if (strcmp(name, "ggml_backend_fusion_set_enabled") == 0) {
         return (void *)ggml_backend_metal_fusion_set_enabled;

@@ -4969,12 +4969,17 @@ mtmd_models mtmd_model_load(const char * fname, const mtmd_model_params & params
             const char * fv = std::getenv("GGML_ANE_MMPROJ_FUSED");
             const bool ane_fused_en = (fv && fv[0] != '\0') ? (std::atoi(fv) != 0) : true;
             if (ane_mmproj_en) {
-                enum ggml_ane_weight_mode mode = GGML_ANE_MODE_AUTO;
+                enum ggml_ane_weight_mode mode = GGML_ANE_MODE_INT8_W8A16;
                 const char * mv = std::getenv("GGML_ANE_MMPROJ_MODE");
-                if (mv) {
-                    if (std::strcmp(mv, "dense") == 0)     mode = GGML_ANE_MODE_DENSE;
-                    else if (std::strcmp(mv, "p256") == 0) mode = GGML_ANE_MODE_PALETTE256;
-                    else if (std::strcmp(mv, "p16") == 0)  mode = GGML_ANE_MODE_PALETTE16;
+                if (mv && mv[0] != '\0') {
+                    if (std::strcmp(mv, "dense") == 0)          mode = GGML_ANE_MODE_DENSE;
+                    else if (std::strcmp(mv, "p256") == 0)      mode = GGML_ANE_MODE_PALETTE256;
+                    else if (std::strcmp(mv, "p16") == 0)       mode = GGML_ANE_MODE_PALETTE16;
+                    else if (std::strcmp(mv, "int8") == 0 || std::strcmp(mv, "w8a16") == 0)
+                                                                mode = GGML_ANE_MODE_INT8_W8A16;
+                    else if (std::strcmp(mv, "w8a8") == 0)      mode = GGML_ANE_MODE_INT8_W8A8;
+                    else if (std::strcmp(mv, "p16sparse") == 0) mode = GGML_ANE_MODE_PALETTE16_SPARSE;
+                    else if (std::strcmp(mv, "auto") == 0)      mode = GGML_ANE_MODE_AUTO;
                 }
                 std::unordered_set<const struct ggml_tensor *> fused_ws;
                 if (ane_fused_en && model->hparams.ffn_op == FFN_GELU) {

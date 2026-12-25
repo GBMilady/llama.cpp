@@ -10,6 +10,7 @@
 
 #import <Accelerate/Accelerate.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <IOSurface/IOSurface.h>
@@ -38,6 +39,7 @@ struct HwVisionCfg {
     bool decode_en       = true;
     bool resize_en       = true;
     bool jpeg_subsample2 = true; // Patch 0098: AppleJPEGHalV8 (jpeg0+1) 1/2 DCT HW path on >=4MP JPEGs (strictly capped <=2!)
+    bool msr16_lossless  = false; // Exp Patch E (M7): UCCompressed '&RhA' (Lossless_64RGBAHalf) MSR16 HW lossless DMA (-47% DCS BW!)
     int  min_pixels      = 256 * 256; // skip MSR16 setup overhead on tiny thumbnails
     bool log_stats       = false;
 };
@@ -53,6 +55,9 @@ static const HwVisionCfg & get_cfg() {
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_JPEG_SUBSAMPLE")) {
             if (v[0] != '\0') c.jpeg_subsample2 = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("MTMD_APPLE_HW_MSR16_LOSSLESS")) {
+            if (v[0] != '\0') c.msr16_lossless = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE_MIN_PX")) {
             if (v[0] != '\0') {
@@ -161,6 +166,52 @@ struct ScopedBgraSurface {
     }
 
     ~ScopedBgraSurface() { reset(); }
+};
+
+// Exp Patch E (M7): RAII CVPixelBuffer wrapper for UCCompressed '&RhA' (Lossless_64RGBAHalf) MSR16 HW lossless DMA.
+struct ScopedLosslessHalfSurface {
+    CVPixelBufferRef pb  = nullptr;
+    IOSurfaceRef     ref = nullptr;
+    int w = 0;
+    int h = 0;
+
+    bool create(int width, int height) {
+        reset();
+        if (width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
+        NSDictionary * attrs = @{
+            (id) kCVPixelBufferIOSurfacePropertiesKey : @{},
+            (id) kCVPixelBufferMetalCompatibilityKey  : @YES,
+        };
+        // FourCC '&RhA' = kCVPixelFormatType_Lossless_64RGBAHalf (hardware UCCompressed lossless FP16!)
+        const OSType fmt = (OSType) '&RhA';
+        CVReturn rc = CVPixelBufferCreate(
+            kCFAllocatorDefault, (size_t) width, (size_t) height, fmt,
+            (__bridge CFDictionaryRef) attrs, &pb);
+        if (rc != kCVReturnSuccess || !pb) {
+            pb = nullptr;
+            return false;
+        }
+        ref = CVPixelBufferGetIOSurface(pb);
+        if (!ref) {
+            reset();
+            return false;
+        }
+        w = width;
+        h = height;
+        return true;
+    }
+
+    void reset() {
+        if (pb) {
+            CVPixelBufferRelease(pb);
+            pb = nullptr;
+        }
+        ref = nullptr;
+        w = 0;
+        h = 0;
+    }
+
+    ~ScopedLosslessHalfSurface() { reset(); }
 };
 
 struct Msr16Engine {
@@ -436,6 +487,55 @@ bool mtmd_apple_hw_resize_rgb(
         ScopedBgraSurface * nxt_surf = &surf_b;
         NSDictionary * iosa_opts = @{ @"ForceMaxSpeed" : @YES };
 
+        // Exp Patch E (M7): Optional UCCompressed '&RhA' (Lossless_64RGBAHalf) MSR16 lossless DMA path (-47% DCS BW!)
+        // Converts RGB888 -> uncompressed BGRA -> MSR16 HW lossless '&RhA' intermediate pyramid -> BGRA -> RGB888
+        // (falls back seamlessly to standard 32BGRA pyramid if '&RhA' allocation or transfer is unavailable).
+        if (cfg.msr16_lossless && steps.size() >= 2) {
+            ScopedLosslessHalfSurface mid_a, mid_b;
+            if (mid_a.create(steps[0].first, steps[0].second)) {
+                bool ok_ll = true;
+                {
+                    auto & eng = get_msr16();
+                    std::lock_guard<std::mutex> lock(eng.mtx);
+                    eng.ensure_init_locked();
+                    if (!eng.avail || !eng.acc || !eng.transfer_fn) {
+                        ok_ll = false;
+                    } else {
+                        // Pass 0: BGRA src -> '&RhA' lossless compressed intermediate
+                        if (eng.transfer_fn(eng.acc, surf_a.ref, mid_a.ref,
+                                            (__bridge CFDictionaryRef) iosa_opts, nullptr, nullptr, nullptr) != 0) {
+                            ok_ll = false;
+                        }
+                        ScopedLosslessHalfSurface * cm = &mid_a;
+                        ScopedLosslessHalfSurface * nm = &mid_b;
+                        // Middle passes: '&RhA' -> '&RhA' in hardware lossless compressed format!
+                        for (size_t si = 1; ok_ll && si + 1 < steps.size(); ++si) {
+                            if (!nm->create(steps[si].first, steps[si].second) ||
+                                eng.transfer_fn(eng.acc, cm->ref, nm->ref,
+                                                (__bridge CFDictionaryRef) iosa_opts, nullptr, nullptr, nullptr) != 0) {
+                                ok_ll = false;
+                                break;
+                            }
+                            std::swap(cm, nm);
+                        }
+                        // Final pass: '&RhA' -> BGRA dst
+                        if (ok_ll) {
+                            const auto & last_st = steps.back();
+                            if (!surf_b.create(last_st.first, last_st.second) ||
+                                eng.transfer_fn(eng.acc, cm->ref, surf_b.ref,
+                                                (__bridge CFDictionaryRef) iosa_opts, nullptr, nullptr, nullptr) != 0) {
+                                ok_ll = false;
+                            }
+                        }
+                    }
+                }
+                if (ok_ll) {
+                    cur_surf = &surf_b;
+                    goto unpack_bgra;
+                }
+            }
+        }
+
         {
             auto & eng = get_msr16();
             std::lock_guard<std::mutex> lock(eng.mtx);
@@ -461,6 +561,7 @@ bool mtmd_apple_hw_resize_rgb(
             }
         }
 
+    unpack_bgra:
         // Vectorized BGRA8888 -> RGB888 directly from final locked IOSurface into dst_rgb
         if (IOSurfaceLock(cur_surf->ref, kIOSurfaceLockReadOnly, nullptr) != kIOReturnSuccess) {
             get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);

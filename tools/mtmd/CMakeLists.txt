@@ -146,6 +146,7 @@ if (APPLE)
         target_link_libraries (mtmd PRIVATE
             "-framework Foundation"
             "-framework CoreGraphics"
+            "-framework CoreVideo"
             "-framework ImageIO"
             "-framework IOSurface"
         )

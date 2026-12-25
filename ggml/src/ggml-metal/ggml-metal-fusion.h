@@ -57,6 +57,7 @@ typedef enum ggml_metal_fusion_id {
     GGML_METAL_FUSION_MUL_MAT_HC_SCALE_SILU,        // MUL_MAT(bf16/q8_0 w_down_inject) + SCALE + [VIEW] + UNARY(silu)
     GGML_METAL_FUSION_CONT_SSM_CONV_SILU_QK_L2,     // CONT(transpose) + SSM_CONV(nc=4) + UNARY(silu) + q/k RMS_NORM+SCALE
     GGML_METAL_FUSION_MUL_MAT_Q8_0_GATE_UP_SWIGLU, // MUL_MAT(q8_0/q4_K gate) + MUL_MAT(q8_0/q4_K up) + GLU(swiglu)
+    GGML_METAL_FUSION_MUL_MAT_DUALPIPE_SWIGLU,     // Exp Patch D (M2): prefill MUL_MAT(f16/bf16/q8_0 gate+up) + GLU(swiglu) dual-pipe 0xcf MMA + FP16 ALU
     GGML_METAL_FUSION_TOP_K_ROWS_DUAL,             // CUSTOM(top_k_rows I32) + CUSTOM(top_k_rows F16) in 1 bitonic sort
     GGML_METAL_FUSION_DSV4_HC_PRE_RMS_NORM_MUL,    // DSV4_HC_PRE + RMS_NORM + MUL(1D weight) in registers
     GGML_METAL_FUSION_LIGHTNING_INDEXER_TOP_K,     // LIGHTNING_INDEXER + TOP_K (+ optional EXPAND + causal score mark)

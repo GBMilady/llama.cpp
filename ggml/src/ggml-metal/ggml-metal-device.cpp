@@ -153,6 +153,25 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_lossless_
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_swiglu_dualpipe(ggml_metal_library_t lib, enum ggml_type type) {
+    const char * name = nullptr;
+    switch (type) {
+        case GGML_TYPE_F16:  name = "kernel_mul_mm_f16_f32_swiglu_dualpipe";  break;
+        case GGML_TYPE_Q8_0: name = "kernel_mul_mm_q8_0_f32_swiglu_dualpipe"; break;
+        case GGML_TYPE_BF16: name = "kernel_mul_mm_bf16_f32_swiglu_dualpipe"; break;
+        default: GGML_ABORT("unsupported type for dualpipe swiglu");
+    }
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    res.nsg  = 4;
+    res.nr0  = 32;
+    res.nr1  = 32;
+    res.smem = 0;
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d(ggml_metal_library_t lib, const ggml_tensor * op, ggml_op_pool op_pool) {
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 && op->src[0]->type == op->type);

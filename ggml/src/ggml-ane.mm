@@ -77,6 +77,7 @@ struct AneRuntime {
     bool  stats           = false;
     bool  cache_inference = true;
     bool  async_pipe      = true;
+    int   pipe_slots      = 3;
 
     std::atomic<bool>     load_broken{false};
     std::atomic<uint64_t> use_clock{1};
@@ -111,6 +112,7 @@ static void ane_init_once() {
         rt.stats           = ane_env_int("GGML_ANE_STATS", 0) != 0;
         rt.cache_inference = ane_env_int("GGML_ANE_CACHE_INFERENCE", 1) != 0;
         rt.async_pipe      = ane_env_int("GGML_ANE_ASYNC_PIPE", 1) != 0;
+        rt.pipe_slots      = std::clamp(ane_env_int("GGML_ANE_PIPE_SLOTS", 3), 2, 4);
 
         if (ane_env_int("GGML_ANE_DISABLE", 0) != 0) {
             rt.available = false;
@@ -391,10 +393,10 @@ static PackedWeightSlice ane_pack_weight_slice(
 }
 
 // Multi-procedure ANE model bundle: holds N >= 1 procedures sharing ONE loaded _ANEInMemoryModel slot
-// and a 2-slot double-buffered IOSurface ring (slot 0 cached for H11ANEIn::ANE_ProgramSendCachedRequest_gated;
-// slots 0..1 enable rolling IOSurfaceSharedEvent async pipelining overlapping CPU pack/unpack with H15 ANE!).
+// and a 4-slot rolling IOSurface ring (slot 0 cached for H11ANEIn::ANE_ProgramSendCachedRequest_gated on
+// single-proc sync; slots 0..3 keep >=2-3 requests in flight to eliminate H11ANEIn cmd 0x2d DVFS wakes!).
 struct AneBundle {
-    static constexpr int kPipeSlots = 2;
+    static constexpr int kPipeSlots = 4;
 
     int64_t cin          = 0;
     int64_t cout         = 0;
@@ -405,10 +407,10 @@ struct AneBundle {
 
     id                model = nil;
     std::atomic<bool> loaded{false};
-    IOSurfaceRef      in_s[kPipeSlots]  = { nullptr, nullptr };
-    IOSurfaceRef      out_s[kPipeSlots] = { nullptr, nullptr };
-    id                io_in[kPipeSlots]  = { nil, nil };
-    id                io_out[kPipeSlots] = { nil, nil };
+    IOSurfaceRef      in_s[kPipeSlots]  = { nullptr, nullptr, nullptr, nullptr };
+    IOSurfaceRef      out_s[kPipeSlots] = { nullptr, nullptr, nullptr, nullptr };
+    id                io_in[kPipeSlots]  = { nil, nil, nil, nil };
+    id                io_out[kPipeSlots] = { nil, nil, nil, nil };
 
     std::vector<id>                 reqs;            // per-procedure cached _ANERequest bound to slot 0
     std::vector<uint8_t>            req_mapped;      // 1 if mapIOSurfacesWithRequest:cacheInference:YES active
@@ -985,9 +987,16 @@ static bool ane_eval_tiles_locked(
     auto & b = *bundle;
     if (!b.in_s[0] || !b.out_s[0] || proc_idx < 0 || (size_t) proc_idx >= b.reqs.size()) return false;
 
+    const int active_slots = std::clamp(rt.pipe_slots, 2, AneBundle::kPipeSlots);
+    bool slots_ready = true;
+    for (int s = 0; s < active_slots; ++s) {
+        if (b.in_s[s] == nullptr || b.out_s[s] == nullptr || b.io_in[s] == nil || b.io_out[s] == nil) {
+            slots_ready = false;
+            break;
+        }
+    }
     const int64_t n_tiles = (n_tokens + w_tile - 1) / w_tile;
-    const bool can_pipe = (n_tiles >= 2) && rt.async_pipe &&
-                          b.in_s[1] != nullptr && b.out_s[1] != nullptr &&
+    const bool can_pipe = (n_tiles >= 2) && rt.async_pipe && slots_ready &&
                           b.shared_ev != nil && rt.cls_ane_evs != Nil && rt.cls_ane_sig != Nil &&
                           rt.key_disable_fences != nil;
 
@@ -1055,9 +1064,9 @@ static bool ane_eval_tiles_locked(
         };
 
         NSMutableArray * inflight = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
-        uint64_t slot_sig[AneBundle::kPipeSlots]   = { 0, 0 };
-        int64_t  slot_tile[AneBundle::kPipeSlots]  = { -1, -1 };
-        float    slot_scale[AneBundle::kPipeSlots] = { 1.0f, 1.0f };
+        uint64_t slot_sig[AneBundle::kPipeSlots]   = { 0, 0, 0, 0 };
+        int64_t  slot_tile[AneBundle::kPipeSlots]  = { -1, -1, -1, -1 };
+        float    slot_scale[AneBundle::kPipeSlots] = { 1.0f, 1.0f, 1.0f, 1.0f };
         int      submitted = 0;
         bool     all_ok    = true;
 
@@ -1074,8 +1083,8 @@ static bool ane_eval_tiles_locked(
         };
 
         for (int64_t ti = 0; ti < n_tiles; ++ti) {
-            const int slot = (int) (ti & 1);
-            // If this slot holds tile (ti - 2), wait for its HW signal and unpack it before refilling
+            const int slot = (int) (ti % active_slots);
+            // Wait for tile (ti - active_slots) on this slot while keeping (active_slots - 1) tiles in flight!
             if (!wait_and_unpack_slot(slot)) { all_ok = false; break; }
 
             float x_sc = 1.0f;

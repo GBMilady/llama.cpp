@@ -35,10 +35,11 @@ typedef int32_t (*fn_iosa_transfer_t)(IOSurfaceAcceleratorRef, IOSurfaceRef, IOS
                                       CFDictionaryRef, void *, void *, void *);
 
 struct HwVisionCfg {
-    bool decode_en   = true;
-    bool resize_en   = true;
-    int  min_pixels  = 256 * 256; // skip MSR16 setup overhead on tiny thumbnails
-    bool log_stats   = false;
+    bool decode_en       = true;
+    bool resize_en       = true;
+    bool jpeg_subsample2 = true; // Patch 0098: AppleJPEGHalV8 (jpeg0+1) 1/2 DCT HW path on >=4MP JPEGs (strictly capped <=2!)
+    int  min_pixels      = 256 * 256; // skip MSR16 setup overhead on tiny thumbnails
+    bool log_stats       = false;
 };
 
 static const HwVisionCfg & get_cfg() {
@@ -49,6 +50,9 @@ static const HwVisionCfg & get_cfg() {
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE")) {
             if (v[0] != '\0') c.resize_en = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("MTMD_APPLE_HW_JPEG_SUBSAMPLE")) {
+            if (v[0] != '\0') c.jpeg_subsample2 = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE_MIN_PX")) {
             if (v[0] != '\0') {
@@ -257,10 +261,23 @@ bool mtmd_apple_hw_decode_rgb(
             return true;
         }
 
-        NSDictionary * opts = @{
-            (id) kCGImageSourceShouldCacheImmediately : @YES,
-            (id) kCGImageSourceShouldCache            : @NO,
-        };
+        // Patch 0098: Probe 36 + Ring-0 AppleJPEGHalV8 proof: hardware DCT subsampling fires ONLY on
+        // 1/1 and 1/2 (138 FPS @ 2.6 W CPU); 1/4 and 1/8 silently fall back to CPU software (3.6-4.6x watts).
+        // Enable strictly @2 (NEVER >2) on large >=4MP JPEGs (>=2560x1440) where downstream VLM resizes anyway.
+        const bool is_jpeg = (len >= 3 && buf[0] == 0xFF && buf[1] == 0xD8 && buf[2] == 0xFF);
+        const bool use_sub2 = is_jpeg && get_cfg().jpeg_subsample2 &&
+                              width >= 2560 && height >= 1440 &&
+                              (int64_t) width * (int64_t) height >= 4000000LL;
+        NSDictionary * opts = use_sub2
+            ? @{
+                (id) kCGImageSourceShouldCacheImmediately : @YES,
+                (id) kCGImageSourceShouldCache            : @NO,
+                (id) kCGImageSourceSubsampleFactor        : @2,
+              }
+            : @{
+                (id) kCGImageSourceShouldCacheImmediately : @YES,
+                (id) kCGImageSourceShouldCache            : @NO,
+              };
         CGImageRef cg_img = CGImageSourceCreateImageAtIndex(isrc, 0, (__bridge CFDictionaryRef) opts);
         CFRelease(isrc);
         CFRelease(cf_data);

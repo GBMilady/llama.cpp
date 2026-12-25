@@ -35,6 +35,7 @@ namespace {
 struct AmxCfg {
     bool    enabled    = true;
     bool    force_f32  = false;
+    bool    vec_m1     = true;
     size_t  max_bytes  = 512ULL * 1024ULL * 1024ULL;
     int64_t min_m      = 8;
     int64_t blas_max_m = 1024;
@@ -49,6 +50,9 @@ static const AmxCfg & get_cfg() {
         }
         if (const char * v = std::getenv("GGML_AMX_GENLUT_F32")) {
             if (v[0] != '\0') c.force_f32 = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("GGML_AMX_GENLUT_VEC_M1")) {
+            if (v[0] != '\0') c.vec_m1 = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("GGML_AMX_GENLUT_CACHE_MB")) {
             if (v[0] != '\0') {
@@ -159,6 +163,15 @@ static inline uint64_t op_genlut_x(uint64_t mode, uint64_t table_yreg, uint64_t 
 }
 static inline uint64_t op_fma16_mat(uint64_t y_off, uint64_t x_off, uint64_t z_row, int skip_z) {
     uint64_t v = 0;
+    v |= (y_off & 511ULL);
+    v |= (x_off & 511ULL) << 10;
+    v |= (z_row & 63ULL) << 20;
+    if (skip_z) v |= (1ULL << 27);
+    return v;
+}
+// Patch 0098: AMX_FMA16 Vector Mode (bit 63 = 1): Z[z_row][j] += Y[y_off][j] * X[x_off][j] (j=0..31)
+static inline uint64_t op_fma16_vec(uint64_t y_off, uint64_t x_off, uint64_t z_row, int skip_z) {
+    uint64_t v = (1ULL << 63);
     v |= (y_off & 511ULL);
     v |= (x_off & 511ULL) << 10;
     v |= (z_row & 63ULL) << 20;
@@ -925,6 +938,53 @@ static bool pack_activations_range(
         float    * sc = act.X_sc    + idx * 32;
         float    * sm = act.X_sum   + idx * 32;
 
+        if (mc == 1) {
+            const float * xr = X + (size_t) m0 * (size_t) src1_stride + (size_t) kb * (size_t) ks;
+            float32x4_t vmax = vdupq_n_f32(0.0f);
+            float32x4_t vsum = vdupq_n_f32(0.0f);
+            for (int l = 0; l < ks; l += 4) {
+                float32x4_t v = vld1q_f32(xr + l);
+                vmax = vmaxq_f32(vmax, vabsq_f32(v));
+                vsum = vaddq_f32(vsum, v);
+            }
+            const float amax = vmaxvq_f32(vmax);
+            const float rsum = vaddvq_f32(vsum);
+            if (!std::isfinite(amax) || !std::isfinite(rsum)) {
+                return false;
+            }
+            sm[0] = rsum;
+            float scale, inv;
+            if (amax == 0.0f) {
+                scale = 0.0f;
+                inv   = 0.0f;
+            } else if (amax >= 0.0625f && amax <= 8.0f) {
+                scale = 1.0f;
+                inv   = 1.0f;
+            } else {
+                scale = amax * 0.125f;
+                inv   = 8.0f / amax;
+            }
+            sc[0] = scale;
+            const float32x4_t vinv = vdupq_n_f32(inv);
+            // Pre-splat all 32 lanes of each K-row ONCE so M=1 AMX_FMA16 Vector Mode
+            // loads Y0..Y3 directly with zero per-tile stack broadcast / store-forward stalls.
+            // Matrix Mode (mc==1) only reads lane 0 (Z[0..1]), so lanes 1..31 are harmless.
+            for (int l = 0; l < ks; l += 4) {
+                float32x4_t vx = vld1q_f32(xr + l);
+                float16x4_t h4 = vcvt_f16_f32(scale == 1.0f ? vx : vmulq_f32(vx, vinv));
+                uint16_t tmp[4];
+                vst1_u16(tmp, vreinterpret_u16_f16(h4));
+                for (int j = 0; j < 4; j++) {
+                    uint16x8_t sv = vdupq_n_u16(tmp[j]);
+                    uint16_t * dst = xt + (size_t) (l + j) * 32;
+                    vst1q_u16(dst +  0, sv);
+                    vst1q_u16(dst +  8, sv);
+                    vst1q_u16(dst + 16, sv);
+                    vst1q_u16(dst + 24, sv);
+                }
+            }
+            continue;
+        }
         if (mc < 32) {
             std::memset(xt, 0, (size_t) ks * 32 * sizeof(uint16_t));
         }
@@ -1348,12 +1408,285 @@ static void amx_genlut_f32_worker(
     amx_clr();
 }
 
+// ---------------------------------------------------------------------------
+// Worker A-M1: 4-Tile (256-Col) Batched AMX_FMA16 Vector Mode (bit 63 = 1) for M == 1
+// Shares Y0..Y3 loads across 4 independent 64-col tiles (4x fewer amx_ldy,
+// 8 independent Z-rows Z[0..7], zero stack broadcast stalls, exact same
+// RepackedSlab across all 6 quants with 0 extra weight RAM!).
+// ---------------------------------------------------------------------------
+static void amx_genlut_f16_m1_vec_worker(
+    const RepackedSlab & W,
+    const PackedAct    & act,
+    int nt_start, int nt_end,
+    float * Y
+) {
+    alignas(64) uint16_t lut_buf[32];
+    std::memset(lut_buf, 0, sizeof(lut_buf));
+    switch (W.type) {
+        case GGML_TYPE_Q4_0:
+            for (int i = 0; i < 16; i++) { __fp16 h = (__fp16) (float) (i - 8);  std::memcpy(&lut_buf[i], &h, 2); }
+            break;
+        case GGML_TYPE_Q4_K:
+            for (int i = 0; i < 16; i++) { __fp16 h = (__fp16) (float) i;        std::memcpy(&lut_buf[i], &h, 2); }
+            break;
+        case GGML_TYPE_Q5_0:
+            for (int i = 0; i < 32; i++) { __fp16 h = (__fp16) (float) (i - 16); std::memcpy(&lut_buf[i], &h, 2); }
+            break;
+        case GGML_TYPE_Q5_K:
+            for (int i = 0; i < 32; i++) { __fp16 h = (__fp16) (float) i;        std::memcpy(&lut_buf[i], &h, 2); }
+            break;
+        case GGML_TYPE_Q2_K:
+            for (int i = 0; i < 4;  i++) { __fp16 h = (__fp16) (float) i;        std::memcpy(&lut_buf[i], &h, 2); }
+            break;
+        case GGML_TYPE_TQ2_0:
+            for (int i = 0; i < 4;  i++) { __fp16 h = (__fp16) (float) (i - 1);  std::memcpy(&lut_buf[i], &h, 2); }
+            break;
+        default:
+            return;
+    }
+
+    const uint64_t gl4_lo[4] = {
+        op_genlut_x(12, 7, 0, 128 +  0), op_genlut_x(12, 7, 4, 128 + 32),
+        op_genlut_x(12, 7, 0, 128 + 64), op_genlut_x(12, 7, 4, 128 + 96),
+    };
+    const uint64_t gl4_hi[4] = {
+        op_genlut_x(12, 7, 1, 128 + 16), op_genlut_x(12, 7, 5, 128 + 48),
+        op_genlut_x(12, 7, 1, 128 + 80), op_genlut_x(12, 7, 5, 128 + 112),
+    };
+    uint64_t gl5_lo[8], gl5_hi[8], gl2_lo[8], gl2_hi[8];
+    for (int s = 0; s < 8; s++) {
+        gl5_lo[s] = op_genlut_x(14, 7, 0, 128 + (uint64_t) s * 40 +  0);
+        gl5_hi[s] = op_genlut_x(14, 7, 1, 128 + (uint64_t) s * 40 + 20);
+        const uint64_t dlo = (s & 1) ? 4 : 0;
+        const uint64_t dhi = (s & 1) ? 5 : 1;
+        gl2_lo[s] = op_genlut_x(8,  7, dlo, 128 + (uint64_t) s * 16 + 0);
+        gl2_hi[s] = op_genlut_x(8,  7, dhi, 128 + (uint64_t) s * 16 + 8);
+    }
+
+    const int    nb_k     = W.nb_k;
+    const int    ks       = W.k_sub;
+    const size_t sb_bytes = W.slab_bytes;
+    const size_t w_off    = W.w_bytes;
+    const size_t nt_bytes = (size_t) nb_k * sb_bytes;
+
+    alignas(64) float  acc[4][64];
+    alignas(64) __fp16 ztmp[2][4][64];
+
+    amx_set();
+    amx_ldy(op_ldst_xy(lut_buf, 7, 0));
+
+    for (int nt0 = nt_start; nt0 < nt_end; nt0 += 4) {
+        const int ng = (nt0 + 4 <= nt_end) ? 4 : (nt_end - nt0);
+        const uint8_t * w_base[4];
+        for (int t = 0; t < ng; t++) {
+            w_base[t] = W.data + (size_t) (nt0 + t) * nt_bytes;
+            std::memset(acc[t], 0, sizeof(acc[t]));
+        }
+
+        auto drain_prev = [&](int kb_prev) {
+            const float sc0 = act.X_sc[(size_t) kb_prev * 32];
+            const float sm0 = act.X_sum[(size_t) kb_prev * 32];
+            for (int t = 0; t < ng; t++) {
+                const uint8_t * slab_p = w_base[t] + (size_t) kb_prev * sb_bytes;
+                const __fp16  * dh     = (const __fp16 *) (slab_p + w_off);
+                const __fp16  * zp     = ztmp[kb_prev & 1][t];
+                float         * at     = acc[t];
+                if (W.has_min) {
+                    const __fp16 * mh = (const __fp16 *) (slab_p + w_off + 128);
+                    if (sc0 == 1.0f && std::fabs(sm0) <= 512.0f) {
+                        const float16x8_t vsmh = vdupq_n_f16((__fp16) sm0);
+                        for (int i = 0; i < 8; i++) {
+                            float16x8_t zh = vld1q_f16(zp + i * 8);
+                            float16x8_t dv = vld1q_f16(dh + i * 8);
+                            float16x8_t mv = vld1q_f16(mh + i * 8);
+                            float32x4_t a0 = vld1q_f32(at + i * 8);
+                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
+                            a0 = vfmlalq_low_f16 (a0, zh,   dv);
+                            a1 = vfmlalq_high_f16(a1, zh,   dv);
+                            a0 = vfmlslq_low_f16 (a0, vsmh, mv);
+                            a1 = vfmlslq_high_f16(a1, vsmh, mv);
+                            vst1q_f32(at + i * 8,     a0);
+                            vst1q_f32(at + i * 8 + 4, a1);
+                        }
+                    } else {
+                        const float32x4_t vsc = vdupq_n_f32(sc0);
+                        const float32x4_t vsm = vdupq_n_f32(sm0);
+                        for (int i = 0; i < 8; i++) {
+                            float16x8_t zh = vld1q_f16(zp + i * 8);
+                            float16x8_t dv = vld1q_f16(dh + i * 8);
+                            float16x8_t mv = vld1q_f16(mh + i * 8);
+                            float32x4_t z0 = vmulq_f32(vcvt_f32_f16(vget_low_f16(zh)),  vsc);
+                            float32x4_t z1 = vmulq_f32(vcvt_f32_f16(vget_high_f16(zh)), vsc);
+                            float32x4_t a0 = vld1q_f32(at + i * 8);
+                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
+                            a0 = vfmaq_f32(a0, z0,  vcvt_f32_f16(vget_low_f16(dv)));
+                            a1 = vfmaq_f32(a1, z1,  vcvt_f32_f16(vget_high_f16(dv)));
+                            a0 = vfmsq_f32(a0, vsm, vcvt_f32_f16(vget_low_f16(mv)));
+                            a1 = vfmsq_f32(a1, vsm, vcvt_f32_f16(vget_high_f16(mv)));
+                            vst1q_f32(at + i * 8,     a0);
+                            vst1q_f32(at + i * 8 + 4, a1);
+                        }
+                    }
+                } else {
+                    if (sc0 == 1.0f) {
+                        for (int i = 0; i < 8; i++) {
+                            float16x8_t zh = vld1q_f16(zp + i * 8);
+                            float16x8_t dv = vld1q_f16(dh + i * 8);
+                            float32x4_t a0 = vld1q_f32(at + i * 8);
+                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
+                            a0 = vfmlalq_low_f16 (a0, zh, dv);
+                            a1 = vfmlalq_high_f16(a1, zh, dv);
+                            vst1q_f32(at + i * 8,     a0);
+                            vst1q_f32(at + i * 8 + 4, a1);
+                        }
+                    } else {
+                        const float32x4_t vsc = vdupq_n_f32(sc0);
+                        for (int i = 0; i < 8; i++) {
+                            float16x8_t zh = vld1q_f16(zp + i * 8);
+                            float16x8_t dv = vld1q_f16(dh + i * 8);
+                            float32x4_t z0 = vmulq_f32(vcvt_f32_f16(vget_low_f16(zh)),  vsc);
+                            float32x4_t z1 = vmulq_f32(vcvt_f32_f16(vget_high_f16(zh)), vsc);
+                            float32x4_t a0 = vld1q_f32(at + i * 8);
+                            float32x4_t a1 = vld1q_f32(at + i * 8 + 4);
+                            a0 = vfmaq_f32(a0, z0, vcvt_f32_f16(vget_low_f16(dv)));
+                            a1 = vfmaq_f32(a1, z1, vcvt_f32_f16(vget_high_f16(dv)));
+                            vst1q_f32(at + i * 8,     a0);
+                            vst1q_f32(at + i * 8 + 4, a1);
+                        }
+                    }
+                }
+            }
+        };
+
+        for (int kb = 0; kb < nb_k; kb++) {
+            const uint8_t  * wp[4];
+            for (int t = 0; t < ng; t++) {
+                wp[t] = w_base[t] + (size_t) kb * sb_bytes;
+                if (kb + 1 < nb_k) {
+                    __builtin_prefetch(wp[t] + sb_bytes, 0, 1);
+                }
+            }
+            const uint16_t * xp = act.X_T_f16 + (size_t) kb * (size_t) ks * 32;
+
+            if (W.mode == AMX_MODE_U4_F16) {
+                for (int kk = 0; kk < 32; kk += 4) {
+                    const int first = (kk == 0);
+                    amx_ldy(op_ldst_xy(xp,      0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
+                    xp += 128;
+                    for (int t = 0; t < ng; t++) {
+                        amx_ldx(op_ldst_xy(wp[t], 2, 1)); wp[t] += 128;
+                        const uint64_t z0 = (uint64_t) (2 * t + 0);
+                        const uint64_t z1 = (uint64_t) (2 * t + 1);
+                        for (int s = 0; s < 4; s++) {
+                            const uint64_t xlo = (s & 1) ? 4 * 64 : 0;
+                            const uint64_t xhi = (s & 1) ? 5 * 64 : 64;
+                            amx_genlut(gl4_lo[s]);
+                            amx_genlut(gl4_hi[s]);
+                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xlo, z0, first && s == 0));
+                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xhi, z1, first && s == 0));
+                        }
+                    }
+                }
+            } else if (W.mode == AMX_MODE_U5_F16) {
+                for (int kk = 0; kk < 32; kk += 8) {
+                    const int first = (kk == 0);
+                    amx_ldy(op_ldst_xy(xp,      0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
+                    xp += 128;
+                    for (int t = 0; t < ng; t++) {
+                        amx_ldx(op_ldst_xy(wp[t],       2, 1));
+                        amx_ldx(op_ldst_xy(wp[t] + 128, 4, 1));
+                        const uint64_t z0 = (uint64_t) (2 * t + 0);
+                        const uint64_t z1 = (uint64_t) (2 * t + 1);
+                        for (int s = 0; s < 4; s++) {
+                            amx_genlut(gl5_lo[s]);
+                            amx_genlut(gl5_hi[s]);
+                            amx_fma16(op_fma16_vec((uint64_t) s * 64, 0,  z0, first && s == 0));
+                            amx_fma16(op_fma16_vec((uint64_t) s * 64, 64, z1, first && s == 0));
+                        }
+                    }
+                    amx_ldy(op_ldst_xy(xp,      0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
+                    xp += 128;
+                    for (int t = 0; t < ng; t++) {
+                        amx_ldx(op_ldst_xy(wp[t] + 128, 4, 1));
+                        amx_ldx(op_ldst_xy(wp[t] + 256, 6, 0));
+                        wp[t] += 320;
+                        const uint64_t z0 = (uint64_t) (2 * t + 0);
+                        const uint64_t z1 = (uint64_t) (2 * t + 1);
+                        for (int s = 4; s < 8; s++) {
+                            amx_genlut(gl5_lo[s]);
+                            amx_genlut(gl5_hi[s]);
+                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, 0,  z0, 0));
+                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, 64, z1, 0));
+                        }
+                    }
+                }
+            } else { // AMX_MODE_U2_F16
+                for (int kk = 0; kk < ks; kk += 8) {
+                    const int first = (kk == 0);
+                    amx_ldy(op_ldst_xy(xp,      0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
+                    xp += 128;
+                    for (int t = 0; t < ng; t++) {
+                        amx_ldx(op_ldst_xy(wp[t], 2, 1));
+                        const uint64_t z0 = (uint64_t) (2 * t + 0);
+                        const uint64_t z1 = (uint64_t) (2 * t + 1);
+                        for (int s = 0; s < 4; s++) {
+                            const uint64_t xlo = (s & 1) ? 4 * 64 : 0;
+                            const uint64_t xhi = (s & 1) ? 5 * 64 : 64;
+                            amx_genlut(gl2_lo[s]);
+                            amx_genlut(gl2_hi[s]);
+                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xlo, z0, first && s == 0));
+                            amx_fma16(op_fma16_vec((uint64_t) s * 64, xhi, z1, first && s == 0));
+                        }
+                    }
+                    amx_ldy(op_ldst_xy(xp,      0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64, 2, 1));
+                    xp += 128;
+                    for (int t = 0; t < ng; t++) {
+                        amx_ldx(op_ldst_xy(wp[t], 2, 1)); wp[t] += 128;
+                        const uint64_t z0 = (uint64_t) (2 * t + 0);
+                        const uint64_t z1 = (uint64_t) (2 * t + 1);
+                        for (int s = 4; s < 8; s++) {
+                            const uint64_t xlo = (s & 1) ? 4 * 64 : 0;
+                            const uint64_t xhi = (s & 1) ? 5 * 64 : 64;
+                            amx_genlut(gl2_lo[s]);
+                            amx_genlut(gl2_hi[s]);
+                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, xlo, z0, 0));
+                            amx_fma16(op_fma16_vec((uint64_t) (s - 4) * 64, xhi, z1, 0));
+                        }
+                    }
+                }
+            }
+
+            if (kb > 0) drain_prev(kb - 1);
+
+            for (int t = 0; t < ng; t++) {
+                amx_stz(op_ldst_z(ztmp[kb & 1][t] +  0, (uint64_t) (2 * t + 0)));
+                amx_stz(op_ldst_z(ztmp[kb & 1][t] + 32, (uint64_t) (2 * t + 1)));
+            }
+        }
+
+        if (nb_k > 0) drain_prev(nb_k - 1);
+        for (int t = 0; t < ng; t++) {
+            const int col0  = (nt0 + t) * 64;
+            const int ncols = (col0 + 64 <= W.N) ? 64 : (W.N - col0);
+            std::memcpy(Y + (size_t) col0, acc[t], (size_t) ncols * sizeof(float));
+        }
+    }
+    amx_clr();
+}
+
 static inline void amx_genlut_worker_dispatch(
     const RepackedSlab & W, const PackedAct & act,
     int M, int nt0, int nt1, float * Y, int64_t ldY
 ) {
     if (W.mode == AMX_MODE_U4_F32) {
         amx_genlut_f32_worker(W, act, M, nt0, nt1, Y, ldY);
+    } else if (M == 1 && get_cfg().vec_m1) {
+        amx_genlut_f16_m1_vec_worker(W, act, nt0, nt1, Y);
     } else {
         amx_genlut_f16_worker(W, act, M, nt0, nt1, Y, ldY);
     }

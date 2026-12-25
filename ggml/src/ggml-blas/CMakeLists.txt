@@ -13,6 +13,8 @@ if (BLAS_FOUND)
 
     ggml_add_backend_library(ggml-blas
                              ggml-blas.cpp
+                             ggml-bnns-graph.cpp
+                             ggml-bnns-graph.h
                             )
 
     if (${GGML_BLAS_VENDOR} MATCHES "Apple")

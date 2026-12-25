@@ -2,6 +2,7 @@
 #include "ggml-impl.h"
 #include "ggml-ane.h"
 #include "ggml-amx-genlut.h"
+#include "ggml-bnns-graph.h"
 #include "ggml-blas.h"
 #include "ggml-backend-impl.h"
 
@@ -399,6 +400,11 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
         }
     }
 #if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
+    if (ggml_bnns_graph_eligible(dst)) {
+        if (ggml_bnns_graph_mul_mat_f32(src0, (const float *) src1->data, (float *) dst->data, ne11)) {
+            return;
+        }
+    }
     if (ggml_bnns_i8_eligible(dst)) {
         if (ggml_bnns_i8_get_cache().mul_mat(src0, (const float *) src1->data, (float *) dst->data, ne11)) {
             return;
@@ -819,7 +825,7 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
             }
 
 #if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
-            if (ggml_bnns_i8_eligible(op)) {
+            if (ggml_bnns_graph_eligible(op) || ggml_bnns_i8_eligible(op)) {
                 return true;
             }
 #endif

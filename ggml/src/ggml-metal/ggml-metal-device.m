@@ -7,8 +7,8 @@
 #import "ggml-metal-common.h"
 
 #include <Foundation/Foundation.h>
-
 #include <Metal/Metal.h>
+#include <objc/message.h>
 
 #include <stdatomic.h>
 #include <sys/sysctl.h>
@@ -2145,6 +2145,67 @@ void * ggml_metal_device_lossless_tex_acquire(
         [c->lock unlock];
         return res;
     }
+}
+
+// Patch 0101: Uncached Metal 3 MTLIO cold file read directly into page-aligned shared GPU memory.
+// Uses MTLIOAccelDevice::newUncachedIOFileHandleWithURL:error: via respondsToSelector: (zero OS page-cache
+// bloat, zero CPU memcpy), falling back cleanly to standard newIOFileHandleWithURL:error: or false.
+bool ggml_metal_device_read_file_uncached(
+        ggml_metal_device_t dev,
+        const char        * path,
+        uint64_t            file_offset,
+        size_t              n_bytes,
+        void              * dst_ptr,
+        size_t              dst_size) {
+    if (!dev || !dev->mtl_device || !path || !dst_ptr || n_bytes == 0 || n_bytes > dst_size) {
+        return false;
+    }
+    if (((uintptr_t) dst_ptr & 16383u) != 0 || (dst_size & 16383u) != 0) {
+        return false;
+    }
+    if (@available(macOS 13.0, iOS 16.0, *)) {
+        @autoreleasepool {
+            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+            if (!url) return false;
+            NSError * err = nil;
+            id<MTLIOFileHandle> fh = nil;
+            SEL sel_uncached = NSSelectorFromString(@"newUncachedIOFileHandleWithURL:error:");
+            if ([dev->mtl_device respondsToSelector:sel_uncached]) {
+                fh = ((id<MTLIOFileHandle> (*)(id, SEL, NSURL *, NSError **)) objc_msgSend)(
+                    dev->mtl_device, sel_uncached, url, &err);
+            }
+            if (!fh) {
+                err = nil;
+                fh = [dev->mtl_device newIOFileHandleWithURL:url error:&err];
+            }
+            if (!fh) return false;
+
+            MTLIOCommandQueueDescriptor * qd = [[MTLIOCommandQueueDescriptor alloc] init];
+            qd.type     = MTLIOCommandQueueTypeConcurrent;
+            qd.priority = MTLIOPriorityHigh;
+            id<MTLIOCommandQueue> ioq = [dev->mtl_device newIOCommandQueueWithDescriptor:qd error:&err];
+            [qd release];
+            if (!ioq) { [fh release]; return false; }
+
+            id<MTLBuffer> buf = [dev->mtl_device newBufferWithBytesNoCopy:dst_ptr
+                                                                   length:dst_size
+                                                                  options:MTLResourceStorageModeShared
+                                                              deallocator:nil];
+            if (!buf) { [ioq release]; [fh release]; return false; }
+
+            id<MTLIOCommandBuffer> iocb = [ioq commandBuffer];
+            [iocb loadBuffer:buf offset:0 size:n_bytes sourceHandle:fh sourceHandleOffset:file_offset];
+            [iocb commit];
+            [iocb waitUntilCompleted];
+            const bool ok = (iocb.status == MTLIOStatusComplete);
+
+            [buf release];
+            [ioq release];
+            [fh  release];
+            return ok;
+        }
+    }
+    return false;
 }
 
 bool ggml_metal_device_bp_q8_0_acquire(

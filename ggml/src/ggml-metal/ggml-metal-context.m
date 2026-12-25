@@ -1226,6 +1226,11 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                     [mtl_in release];
                     [cmd_buf encodeSignalEvent:ctx->ane_hw_events[sl] value:hw_sig_in[k]];
                     [cmd_buf commit];
+                    // On the very first cold layer of a fresh Metal context, wait for cmd_buf_0 to complete cold
+                    // residency/mmap faulting before arming H11ANEIn's ~3s FWToFWSignal hardware watchdog!
+                    if (k == 0 && hw_sig_in[k] == 1) {
+                        [cmd_buf waitUntilCompleted];
+                    }
                     sub_ok = ggml_ane_swiglu_ffn_submit_hw_event_slot(
                         job.w_gate, job.w_up, job.w_down, 512, shexp_mode, sl,
                         ctx->ane_hw_io_evs[sl], hw_sig_in[k], hw_sig_ane[k], ggml_metal_ane_hw_on_error, ctx);

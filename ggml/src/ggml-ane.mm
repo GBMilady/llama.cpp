@@ -86,6 +86,7 @@ struct AneRuntime {
     std::atomic<uint64_t> use_clock{1};
     std::atomic<uint64_t> hw_tx_seq{1};
     std::atomic<int>      hw_inflight{0};
+    dispatch_semaphore_t  hw_slot_sem[4] = { nullptr, nullptr, nullptr, nullptr };
 
     dispatch_queue_t async_q = nullptr;
 
@@ -166,6 +167,10 @@ static void ane_init_once() {
             rt.async_q = dispatch_queue_create("com.ggml.ane.async", attr);
             if (rt.async_q) {
                 dispatch_queue_set_specific(rt.async_q, &g_ane_async_q_key, &g_ane_async_q_key, nullptr);
+            }
+            // Strictly 1 in-flight H11ANEIn SharedEvent request per (IOSurface, IOSurfaceSharedEvent) slot (S=4 overlap!)
+            for (int s = 0; s < 4; ++s) {
+                rt.hw_slot_sem[s] = dispatch_semaphore_create(1);
             }
             std::atexit([]() {
                 if (ane_rt().stats) {
@@ -1354,7 +1359,7 @@ static bool ane_eval_tiles_locked(
         // Drain remaining in-flight slots in submission order
         for (int pass = 0; pass < AneBundle::kPipeSlots; ++pass) {
             int oldest = -1;
-            for (int s = 0; s < AneBundle::kPipeSlots; ++s) {
+            for (int s = 0; s < 4; ++s) {
                 if (slot_tile[s] >= 0 && (oldest < 0 || slot_tile[s] < slot_tile[oldest])) oldest = s;
             }
             if (oldest < 0) break;
@@ -2742,10 +2747,21 @@ bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
     }
     if (!ane_ensure_loaded(bundle)) return false;
 
+    // Guarantee at most 1 in-flight H11ANEIn FWToFWSignal request per (IOSurface, IOSurfaceSharedEvent) slot
+    dispatch_semaphore_t s_sem = rt.hw_slot_sem[slot];
+    if (s_sem) {
+        if (dispatch_semaphore_wait(s_sem, dispatch_time(DISPATCH_TIME_NOW, 5LL * NSEC_PER_SEC)) != 0) {
+            GGML_LOG_WARN("[ggml-ane] hw_event slot_sem TIMEOUT slot=%d proc=%d inflight=%d\n",
+                          slot, proc_idx, rt.hw_inflight.load(std::memory_order_relaxed));
+            return false;
+        }
+    }
+
     @autoreleasepool {
         std::lock_guard<std::mutex> elk(bundle->eval_mtx);
         // Never use a model that was previously mapped with cacheInference:YES for FWToFWSignal SharedEvents!
         if (!bundle->req_mapped.empty() && bundle->req_mapped[0]) {
+            if (s_sem) dispatch_semaphore_signal(s_sem);
             return false;
         }
         id evObj = (__bridge id) io_ev;
@@ -2754,14 +2770,20 @@ bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
         id sEv = ((id(*)(id, SEL, uint64_t, uint32_t, int64_t, id)) objc_msgSend)(
             (id) rt.cls_ane_sig, @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:),
             signal_val, 0u, 0LL, evObj);
-        if (!wEv || !sEv) return false;
+        if (!wEv || !sEv) {
+            if (s_sem) dispatch_semaphore_signal(s_sem);
+            return false;
+        }
         id evs = ((id(*)(id, SEL, id, id)) objc_msgSend)(
             (id) rt.cls_ane_evs, @selector(sharedEventsWithSignalEvents:waitEvents:), @[sEv], @[wEv]);
         id rq = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
             (id) rt.cls_req,
             @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
             @[bundle->io_in[slot]], @[@0], @[bundle->io_out[slot]], @[@0], nil, nil, @(proc_idx));
-        if (!evs || !rq) return false;
+        if (!evs || !rq) {
+            if (s_sem) dispatch_semaphore_signal(s_sem);
+            return false;
+        }
 
         const uint64_t tx_id = rt.hw_tx_seq.fetch_add(1, std::memory_order_relaxed);
         struct HwInflight {
@@ -2775,8 +2797,11 @@ bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
         st->keep_ev     = evObj;
 
         rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
-        void (^cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
+        void (^cb)(BOOL, NSError *) = ^(BOOL ok, NSError * cb_err) {
             if (!ok) {
+                GGML_LOG_WARN("[ggml-ane] hw_event cb failed slot=%d proc=%d wait=%llu sig=%llu: %s\n",
+                              slot, proc_idx, (unsigned long long) wait_val, (unsigned long long) signal_val,
+                              cb_err ? cb_err.localizedDescription.UTF8String : "nil");
                 ane_rt().load_broken.store(true, std::memory_order_release);
                 if (st->keep_ev != nil && [st->keep_ev respondsToSelector:@selector(setSignaledValue:)]) {
                     ((void(*)(id, SEL, uint64_t)) objc_msgSend)(st->keep_ev, @selector(setSignaledValue:), signal_val);
@@ -2784,6 +2809,7 @@ bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
                 if (on_error) on_error(userdata);
             }
             ane_rt().hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            if (s_sem) dispatch_semaphore_signal(s_sem);
             (void) st;
         };
         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
@@ -2798,10 +2824,10 @@ bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
             bundle->model, @selector(evaluateWithQoS:options:request:error:), 21u, opts, rq, &err);
         if (!ok) {
             rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
-            if (rt.stats) {
-                GGML_LOG_WARN("[ggml-ane] hw_event slot=%d proc=%d failed: %s\n",
-                              slot, proc_idx, err ? err.localizedDescription.UTF8String : "nil");
-            }
+            if (s_sem) dispatch_semaphore_signal(s_sem);
+            GGML_LOG_WARN("[ggml-ane] hw_event submit failed slot=%d proc=%d inflight=%d: %s\n",
+                          slot, proc_idx, rt.hw_inflight.load(std::memory_order_relaxed),
+                          err ? err.localizedDescription.UTF8String : "nil");
             return false;
         }
         rt.n_evals.fetch_add(1, std::memory_order_relaxed);

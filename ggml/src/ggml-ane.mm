@@ -84,6 +84,7 @@ struct AneRuntime {
 
     std::atomic<bool>     load_broken{false};
     std::atomic<uint64_t> use_clock{1};
+    std::atomic<uint64_t> hw_tx_seq{1};
     std::atomic<int>      hw_inflight{0};
 
     dispatch_queue_t async_q = nullptr;
@@ -513,6 +514,7 @@ struct AneBundle {
 
     std::vector<id>                 reqs;            // per-procedure cached _ANERequest bound to slot 0
     std::vector<uint8_t>            req_mapped;      // 1 if mapIOSurfacesWithRequest:cacheInference:YES active
+    bool                            allow_cache_map = true; // MUST stay false for FWToFWSignal HW SharedEvent models!
     id                              shared_ev = nil; // persistent IOSurfaceSharedEvent for multi-tile pipeline
     uint64_t                        ev_seq    = 0;
     std::vector<std::vector<float>> row_scales;      // per-procedure output scales
@@ -528,7 +530,7 @@ struct AneBundle {
         // binds the loaded model to a single (procedureIndex, in_surface, out_surface) tuple; any other
         // procedureIndex or second IOSurface slot returns status=0x2:statusType=0x9. Therefore only map
         // single-procedure bundles (reqs.size() == 1) when using the single-slot sync path.
-        if (!rt.cache_inference || !loaded.load(std::memory_order_acquire) || model == nil || reqs.size() != 1) {
+        if (!allow_cache_map || !rt.cache_inference || !loaded.load(std::memory_order_acquire) || model == nil || reqs.size() != 1) {
             return;
         }
         if (![model respondsToSelector:@selector(mapIOSurfacesWithRequest:cacheInference:error:)]) {
@@ -1550,7 +1552,8 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
         int64_t cin,
         int64_t cout,
         int32_t w_tile,
-        size_t n_procs) {
+        size_t n_procs,
+        bool allow_cache_map = true) {
     auto & rt = ane_rt();
     if (!rt.available || rt.load_broken.load(std::memory_order_acquire) || n_procs == 0 || !wBlob) {
         return nullptr;
@@ -1559,12 +1562,13 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
     @autoreleasepool {
         const double t0 = ane_now_us();
         auto bundle = std::make_shared<AneBundle>();
-        bundle->cin          = cin;
-        bundle->cout         = cout;
-        bundle->w_tile       = w_tile;
-        bundle->mode         = GGML_ANE_MODE_DENSE;
-        bundle->row_stride_b = w_tile * 2;
-        bundle->row_stride_h = w_tile;
+        bundle->cin             = cin;
+        bundle->cout            = cout;
+        bundle->w_tile          = w_tile;
+        bundle->mode            = GGML_ANE_MODE_DENSE;
+        bundle->row_stride_b    = w_tile * 2;
+        bundle->row_stride_h    = w_tile;
+        bundle->allow_cache_map = allow_cache_map;
         bundle->row_scales.resize(n_procs); // empty vectors -> scale 1.0 (exact FP16)
 
         NSData * milData = [NSData dataWithBytes:mil_text.data() length:mil_text.size()];
@@ -2490,7 +2494,9 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
         }
         ss << "}\n";
         NSData * wBlob = bb.finish();
-        auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, K, K, w_tile, cnt);
+        // M4 H11ANEIn driver invariant: SwiGLU models may execute FWToFWSignal SharedEvent rings,
+        // so NEVER call mapIOSurfacesWithRequest:cacheInference:YES on them (prevents status=0xf:0x9 timeouts!).
+        auto bundle = ane_compile_mil_bundle(ss.str(), wBlob, K, K, w_tile, cnt, /*allow_cache_map=*/false);
         if (!bundle) {
             std::lock_guard<std::mutex> lk(g_swiglu_cache_mtx);
             for (size_t k = 0; k < cnt; ++k) g_failed_swiglu_keys.insert(keys[off + k]);
@@ -2670,23 +2676,24 @@ bool ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_m
     }
 }
 
-bool ggml_ane_swiglu_ffn_get_hw_io(
+bool ggml_ane_swiglu_ffn_get_hw_io_slot(
         const struct ggml_tensor * w_gate,
         const struct ggml_tensor * w_up,
         const struct ggml_tensor * w_down,
         int32_t                    w_tile,
         enum ggml_ane_weight_mode  mode,
+        int32_t                    slot,
         struct ggml_ane_hw_io    * out_io) {
     ane_init_once();
-    if (!ggml_ane_available() || !out_io || w_tile <= 0) return false;
+    if (!ggml_ane_available() || !out_io || w_tile <= 0 || slot < 0 || slot >= AneBundle::kPipeSlots) return false;
     auto pair = ane_get_or_compile_swiglu(w_gate, w_up, w_down, w_tile, mode);
     if (!pair || !pair->fused.bundle) return false;
     auto & b = *pair->fused.bundle;
-    if (!b.in_s[0] || !b.out_s[0]) return false;
-    void * in_p  = IOSurfaceGetBaseAddress(b.in_s[0]);
-    void * out_p = IOSurfaceGetBaseAddress(b.out_s[0]);
-    size_t in_b  = IOSurfaceGetAllocSize(b.in_s[0]);
-    size_t out_b = IOSurfaceGetAllocSize(b.out_s[0]);
+    if (!b.in_s[slot] || !b.out_s[slot]) return false;
+    void * in_p  = IOSurfaceGetBaseAddress(b.in_s[slot]);
+    void * out_p = IOSurfaceGetBaseAddress(b.out_s[slot]);
+    size_t in_b  = IOSurfaceGetAllocSize(b.in_s[slot]);
+    size_t out_b = IOSurfaceGetAllocSize(b.out_s[slot]);
     if (!in_p || !out_p || (in_b & 16383u) != 0 || (out_b & 16383u) != 0) return false;
     out_io->in_base      = in_p;
     out_io->in_bytes     = in_b;
@@ -2697,12 +2704,23 @@ bool ggml_ane_swiglu_ffn_get_hw_io(
     return true;
 }
 
-bool ggml_ane_swiglu_ffn_submit_hw_event(
+bool ggml_ane_swiglu_ffn_get_hw_io(
         const struct ggml_tensor * w_gate,
         const struct ggml_tensor * w_up,
         const struct ggml_tensor * w_down,
         int32_t                    w_tile,
         enum ggml_ane_weight_mode  mode,
+        struct ggml_ane_hw_io    * out_io) {
+    return ggml_ane_swiglu_ffn_get_hw_io_slot(w_gate, w_up, w_down, w_tile, mode, 0, out_io);
+}
+
+bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        int32_t                    slot,
         void                     * io_ev,
         uint64_t                   wait_val,
         uint64_t                   signal_val,
@@ -2710,7 +2728,7 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
         void                     * userdata) {
     ane_init_once();
     auto & rt = ane_rt();
-    if (!ggml_ane_available() || !io_ev || w_tile <= 0 ||
+    if (!ggml_ane_available() || !io_ev || w_tile <= 0 || slot < 0 || slot >= AneBundle::kPipeSlots ||
         rt.cls_ane_evs == Nil || rt.cls_ane_sig == Nil || rt.cls_ane_wait == Nil ||
         rt.key_disable_fences == nil) {
         return false;
@@ -2719,15 +2737,16 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
     if (!pair || !pair->fused.bundle) return false;
     auto & bundle = pair->fused.bundle;
     const int proc_idx = pair->fused.proc_idx;
-    if (!bundle->io_in[0] || !bundle->io_out[0] || proc_idx < 0 || (size_t) proc_idx >= bundle->reqs.size()) {
+    if (!bundle->io_in[slot] || !bundle->io_out[slot] || proc_idx < 0 || (size_t) proc_idx >= bundle->reqs.size()) {
         return false;
     }
     if (!ane_ensure_loaded(bundle)) return false;
 
     @autoreleasepool {
         std::lock_guard<std::mutex> elk(bundle->eval_mtx);
+        // Never use a model that was previously mapped with cacheInference:YES for FWToFWSignal SharedEvents!
         if (!bundle->req_mapped.empty() && bundle->req_mapped[0]) {
-            bundle->unmap_reqs_locked();
+            return false;
         }
         id evObj = (__bridge id) io_ev;
         id wEv = ((id(*)(id, SEL, uint64_t, id)) objc_msgSend)(
@@ -2741,9 +2760,10 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
         id rq = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
             (id) rt.cls_req,
             @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
-            @[bundle->io_in[0]], @[@0], @[bundle->io_out[0]], @[@0], nil, nil, @(proc_idx));
+            @[bundle->io_in[slot]], @[@0], @[bundle->io_out[slot]], @[@0], nil, nil, @(proc_idx));
         if (!evs || !rq) return false;
 
+        const uint64_t tx_id = rt.hw_tx_seq.fetch_add(1, std::memory_order_relaxed);
         struct HwInflight {
             std::shared_ptr<AneBundle> keep_bundle;
             id                         keep_req = nil;
@@ -2767,7 +2787,7 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
             (void) st;
         };
         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
-        ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(signal_val));
+        ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(tx_id));
         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setCompletionHandler:), cb);
 
         NSDictionary * opts = rt.key_fw_to_fw
@@ -2779,8 +2799,8 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
         if (!ok) {
             rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
             if (rt.stats) {
-                GGML_LOG_WARN("[ggml-ane] hw_event eval proc=%d failed: %s\n",
-                              proc_idx, err ? err.localizedDescription.UTF8String : "nil");
+                GGML_LOG_WARN("[ggml-ane] hw_event slot=%d proc=%d failed: %s\n",
+                              slot, proc_idx, err ? err.localizedDescription.UTF8String : "nil");
             }
             return false;
         }
@@ -2788,6 +2808,21 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
         rt.n_hw_ev_evals.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
+}
+
+bool ggml_ane_swiglu_ffn_submit_hw_event(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        void                     * io_ev,
+        uint64_t                   wait_val,
+        uint64_t                   signal_val,
+        void                    (* on_error)(void *),
+        void                     * userdata) {
+    return ggml_ane_swiglu_ffn_submit_hw_event_slot(
+        w_gate, w_up, w_down, w_tile, mode, 0, io_ev, wait_val, signal_val, on_error, userdata);
 }
 
 } // extern "C"

@@ -177,9 +177,13 @@ struct ggml_metal {
     bool has_error;
 
     // ANE async co-execution state (lazy-initialized only when GGML_ANE_SHEXP=1)
+    // M4 S=4 per-slot Mach-port bridged MTLSharedEvent <-> IOSurfaceSharedEvent ring
     id<MTLSharedEvent>       ane_event;
-    MTLSharedEventHandle   * ane_event_handle;
-    void                   * ane_io_ev;
+    id<MTLSharedEvent>       ane_hw_events[4];
+    MTLSharedEventHandle   * ane_hw_handles[4];
+    void                   * ane_hw_io_evs[4];
+    uint64_t                 ane_hw_seqs[4];
+    uint64_t                 ane_hw_done_vals[4];
     MTLSharedEventListener * ane_listener;
     dispatch_queue_t         ane_listen_q;
     uint64_t                 ane_event_seq;
@@ -360,13 +364,19 @@ void ggml_metal_free(ggml_metal_t ctx) {
     if (ctx->ane_listen_q) {
         dispatch_sync(ctx->ane_listen_q, ^{});
     }
-    if (ctx->ane_io_ev) {
-        ggml_ane_shared_event_release(ctx->ane_io_ev);
-        ctx->ane_io_ev = NULL;
-    }
-    if (ctx->ane_event_handle) {
-        [ctx->ane_event_handle release];
-        ctx->ane_event_handle = nil;
+    for (int s = 0; s < 4; ++s) {
+        if (ctx->ane_hw_io_evs[s]) {
+            ggml_ane_shared_event_release(ctx->ane_hw_io_evs[s]);
+            ctx->ane_hw_io_evs[s] = NULL;
+        }
+        if (ctx->ane_hw_handles[s]) {
+            [ctx->ane_hw_handles[s] release];
+            ctx->ane_hw_handles[s] = nil;
+        }
+        if (ctx->ane_hw_events[s]) {
+            [ctx->ane_hw_events[s] release];
+            ctx->ane_hw_events[s] = nil;
+        }
     }
     if (ctx->ane_event) {
         [ctx->ane_event release];
@@ -925,21 +935,28 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         ctx->ane_listen_q = dispatch_queue_create("com.ggml.metal.ane.listen", qa);
         ctx->ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ane_listen_q];
-        // Patch 0099: Bridge MTLSharedEvent Mach port -> IOSurfaceSharedEvent for zero-CPU-bounce HW handoff
-        if (ctx->ane_event && [ctx->ane_event respondsToSelector:@selector(newSharedEventHandle)]) {
-            MTLSharedEventHandle * h = [ctx->ane_event newSharedEventHandle];
-            if (h && [h respondsToSelector:@selector(eventPort)]) {
-                uint32_t port = ((uint32_t(*)(id, SEL)) objc_msgSend)(h, @selector(eventPort));
-                void * io_ev = ggml_ane_shared_event_from_mtl_port(port);
-                if (io_ev) {
-                    ctx->ane_event_handle = h;
-                    ctx->ane_io_ev = io_ev;
-                } else {
+        // M4 S=4 per-slot Mach-port bridged MTLSharedEvent <-> IOSurfaceSharedEvent ring
+        for (int s = 0; s < 4; ++s) {
+            id<MTLSharedEvent> me = [dev_obj newSharedEvent];
+            if (me && [me respondsToSelector:@selector(newSharedEventHandle)]) {
+                MTLSharedEventHandle * h = [me newSharedEventHandle];
+                if (h && [h respondsToSelector:@selector(eventPort)]) {
+                    uint32_t port = ((uint32_t(*)(id, SEL)) objc_msgSend)(h, @selector(eventPort));
+                    void * io_ev = ggml_ane_shared_event_from_mtl_port(port);
+                    if (io_ev) {
+                        ctx->ane_hw_events[s]  = me;
+                        ctx->ane_hw_handles[s] = h;
+                        ctx->ane_hw_io_evs[s]  = io_ev;
+                        ctx->ane_hw_seqs[s]    = 0;
+                        ctx->ane_hw_done_vals[s] = 0;
+                        continue;
+                    }
+                    [h release];
+                } else if (h) {
                     [h release];
                 }
-            } else if (h) {
-                [h release];
             }
+            if (me) [me release];
         }
     }
 
@@ -1041,18 +1058,27 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         job_states[k] = st;
     }
 
-    // Patch 0099: Zero-CPU-bounce Hardware SharedEvent GPU <-> ANE bridge (single-tile n_tokens <= 512)
-    bool use_hw_ev = (env_hw_ev != 0 && ctx->ane_io_ev != NULL);
+    // M4 S=4 Zero-CPU-Bounce Hardware SharedEvent Ring GPU <-> ANE bridge (single-tile n_tokens <= 512)
+    bool use_hw_ev = (env_hw_ev != 0 &&
+                      ctx->ane_hw_io_evs[0] != NULL && ctx->ane_hw_io_evs[1] != NULL &&
+                      ctx->ane_hw_io_evs[2] != NULL && ctx->ane_hw_io_evs[3] != NULL);
     struct ggml_ane_hw_io hw_ios[128];
+    uint64_t hw_sig_in[128];
+    uint64_t hw_sig_ane[128];
+    uint64_t hw_sig_done[128];
     struct ggml_metal_pipeline_with_params pipe_ane_pack   = { 0 };
     struct ggml_metal_pipeline_with_params pipe_ane_unpack = { 0 };
     if (use_hw_ev) {
         for (int k = 0; k < n_jobs; ++k) {
+            const int sl = k & 3;
             if (jobs[k].cur->ne[1] > 512 ||
-                !ggml_ane_swiglu_ffn_get_hw_io(jobs[k].w_gate, jobs[k].w_up, jobs[k].w_down, 512, shexp_mode, &hw_ios[k])) {
+                !ggml_ane_swiglu_ffn_get_hw_io_slot(jobs[k].w_gate, jobs[k].w_up, jobs[k].w_down, 512, shexp_mode, sl, &hw_ios[k])) {
                 use_hw_ev = false;
                 break;
             }
+            hw_sig_in[k]   = ++ctx->ane_hw_seqs[sl];
+            hw_sig_ane[k]  = ++ctx->ane_hw_seqs[sl];
+            hw_sig_done[k] = ++ctx->ane_hw_seqs[sl];
         }
         if (use_hw_ev) {
             pipe_ane_pack   = ggml_metal_library_get_pipeline_ane_io(ctx->lib, false);
@@ -1078,6 +1104,7 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             const int k = wait_job[i];
             if (use_hw_ev) {
                 const shexp_job_t job = jobs[k];
+                const int sl = k & 3;
                 [cmd_buf commit];
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
                 ctx->cmd_buf_last = cmd_buf;
@@ -1085,9 +1112,9 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                 cmd_buf = [queue commandBufferWithUnretainedReferences];
                 [cmd_buf retain];
                 [cmd_buf enqueue];
-                [cmd_buf encodeWaitForEvent:ctx->ane_event value:sig_out[k]];
+                [cmd_buf encodeWaitForEvent:ctx->ane_hw_events[sl] value:hw_sig_ane[k]];
 
-                // Zero-copy Metal unpack directly from H15 ANE output IOSurface -> job.out!
+                // Zero-copy Metal unpack directly from H15 ANE slot `sl` output IOSurface -> job.out!
                 id<MTLBuffer> mtl_out = [dev_obj newBufferWithBytesNoCopy:hw_ios[k].out_base
                                                                    length:hw_ios[k].out_bytes
                                                                   options:MTLResourceStorageModeShared
@@ -1115,6 +1142,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                     g_ane_shexp_latched_off = true;
                     __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
                 }
+                [cmd_buf encodeSignalEvent:ctx->ane_hw_events[sl] value:hw_sig_done[k]];
+                ctx->ane_hw_done_vals[sl] = hw_sig_done[k];
             } else {
                 ggml_metal_ane_done_t * st = job_states[k];
                 const uint64_t v_copy = sig_copy[k];
@@ -1161,7 +1190,12 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             const shexp_job_t job = jobs[k];
             const uint64_t v_in = sig_in[k];
             if (use_hw_ev) {
-                // Zero-copy Metal pack directly from job.cur -> H15 ANE input IOSurface, then HW signal!
+                const int sl = k & 3;
+                // Hardware-throttle slot reuse: wait for prior unpack on slot `sl` before packing new input!
+                if (ctx->ane_hw_done_vals[sl] > 0) {
+                    [cmd_buf encodeWaitForEvent:ctx->ane_hw_events[sl] value:ctx->ane_hw_done_vals[sl]];
+                }
+                // Zero-copy Metal pack directly from job.cur -> H15 ANE slot `sl` input IOSurface, then HW signal!
                 id<MTLBuffer> mtl_in = [dev_obj newBufferWithBytesNoCopy:hw_ios[k].in_base
                                                                   length:hw_ios[k].in_bytes
                                                                  options:MTLResourceStorageModeShared
@@ -1185,17 +1219,17 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                     ggml_metal_encoder_free(enc);
                     [ctx->buf_refs addObject:mtl_in];
                     [mtl_in release];
-                    [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
+                    [cmd_buf encodeSignalEvent:ctx->ane_hw_events[sl] value:hw_sig_in[k]];
                     [cmd_buf commit];
-                    sub_ok = ggml_ane_swiglu_ffn_submit_hw_event(
-                        job.w_gate, job.w_up, job.w_down, 512, shexp_mode,
-                        ctx->ane_io_ev, v_in, sig_out[k], ggml_metal_ane_hw_on_error, ctx);
+                    sub_ok = ggml_ane_swiglu_ffn_submit_hw_event_slot(
+                        job.w_gate, job.w_up, job.w_down, 512, shexp_mode, sl,
+                        ctx->ane_hw_io_evs[sl], hw_sig_in[k], hw_sig_ane[k], ggml_metal_ane_hw_on_error, ctx);
                 } else {
                     if (mtl_in) [mtl_in release];
                     [cmd_buf commit];
                 }
                 if (!sub_ok) {
-                    ctx->ane_event.signaledValue = sig_out[k];
+                    ctx->ane_hw_events[sl].signaledValue = hw_sig_ane[k];
                     g_ane_shexp_latched_off = true;
                     __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
                 }

@@ -157,7 +157,7 @@ GGML_API void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port);
 GGML_API void   ggml_ane_shared_event_release(void * io_ev);
 GGML_API bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms);
 
-// Queries zero-copy IOSurface base/size/stride for a prewarmed single-tile SwiGLU FFN bundle.
+// Queries zero-copy IOSurface base/size/stride for a prewarmed single-tile SwiGLU FFN bundle (slot 0..3).
 GGML_API bool ggml_ane_swiglu_ffn_get_hw_io(
         const struct ggml_tensor * w_gate,
         const struct ggml_tensor * w_up,
@@ -166,8 +166,29 @@ GGML_API bool ggml_ane_swiglu_ffn_get_hw_io(
         enum ggml_ane_weight_mode  mode,
         struct ggml_ane_hw_io    * out_io);
 
+GGML_API bool ggml_ane_swiglu_ffn_get_hw_io_slot(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        int32_t                    slot,
+        struct ggml_ane_hw_io    * out_io);
+
 // Submits a single-tile SwiGLU FFN directly to H15 ANE waiting in hardware on (io_ev, wait_val)
 // and signaling (io_ev, signal_val) directly back to AGX Metal (zero CPU bounce).
+GGML_API bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        int32_t                    slot,
+        void                     * io_ev,
+        uint64_t                   wait_val,
+        uint64_t                   signal_val,
+        void                    (* on_error)(void *),
+        void                     * userdata);
 // If H15 faults, on_error(userdata) is called and (io_ev, signal_val) is advanced fail-safe so
 // Metal never deadlocks on encodeWaitForEvent.
 GGML_API bool ggml_ane_swiglu_ffn_submit_hw_event(
@@ -324,11 +345,23 @@ static inline bool ggml_ane_swiglu_ffn_get_hw_io(
         int32_t w_tile, enum ggml_ane_weight_mode mode, struct ggml_ane_hw_io * out_io) {
     (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode; (void) out_io; return false;
 }
+static inline bool ggml_ane_swiglu_ffn_get_hw_io_slot(
+        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
+        int32_t w_tile, enum ggml_ane_weight_mode mode, int32_t slot, struct ggml_ane_hw_io * out_io) {
+    (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode; (void) slot; (void) out_io; return false;
+}
 static inline bool ggml_ane_swiglu_ffn_submit_hw_event(
         const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
         int32_t w_tile, enum ggml_ane_weight_mode mode, void * io_ev,
         uint64_t wait_val, uint64_t signal_val, void (* on_error)(void *), void * userdata) {
     (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode;
+    (void) io_ev; (void) wait_val; (void) signal_val; (void) on_error; (void) userdata; return false;
+}
+static inline bool ggml_ane_swiglu_ffn_submit_hw_event_slot(
+        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
+        int32_t w_tile, enum ggml_ane_weight_mode mode, int32_t slot, void * io_ev,
+        uint64_t wait_val, uint64_t signal_val, void (* on_error)(void *), void * userdata) {
+    (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode; (void) slot;
     (void) io_ev; (void) wait_val; (void) signal_val; (void) on_error; (void) userdata; return false;
 }
 

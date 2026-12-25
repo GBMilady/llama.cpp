@@ -255,18 +255,41 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
 }
 
-static std::mutex g_host_buf_free_hooks_mtx;
-static ggml_backend_host_buffer_free_cb_t g_host_buf_free_hooks[8] = {};
-static size_t g_n_host_buf_free_hooks = 0;
+struct ggml_host_buf_free_registry {
+    std::mutex mtx;
+    ggml_backend_host_buffer_free_cb_t hooks[8] = {};
+    size_t n_hooks = 0;
+};
+
+static ggml_host_buf_free_registry & ggml_host_buf_free_reg() {
+    // Function-local static guarantees registry outlives any registrant constructed after first call
+    static ggml_host_buf_free_registry reg;
+    return reg;
+}
 
 void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb) {
     if (!cb) return;
-    std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
-    for (size_t i = 0; i < g_n_host_buf_free_hooks; ++i) {
-        if (g_host_buf_free_hooks[i] == cb) return;
+    auto & reg = ggml_host_buf_free_reg();
+    std::lock_guard<std::mutex> lk(reg.mtx);
+    for (size_t i = 0; i < reg.n_hooks; ++i) {
+        if (reg.hooks[i] == cb) return;
     }
-    if (g_n_host_buf_free_hooks < 8) {
-        g_host_buf_free_hooks[g_n_host_buf_free_hooks++] = cb;
+    if (reg.n_hooks < 8) {
+        reg.hooks[reg.n_hooks++] = cb;
+    }
+}
+
+void ggml_backend_unregister_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb) {
+    if (!cb) return;
+    auto & reg = ggml_host_buf_free_reg();
+    std::lock_guard<std::mutex> lk(reg.mtx);
+    for (size_t i = 0; i < reg.n_hooks; ++i) {
+        if (reg.hooks[i] == cb) {
+            reg.hooks[i] = reg.hooks[reg.n_hooks - 1];
+            reg.hooks[reg.n_hooks - 1] = nullptr;
+            reg.n_hooks--;
+            return;
+        }
     }
 }
 
@@ -283,9 +306,10 @@ void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
         ggml_backend_host_buffer_free_cb_t hooks[8];
         size_t n_hooks = 0;
         {
-            std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
-            n_hooks = g_n_host_buf_free_hooks;
-            for (size_t i = 0; i < n_hooks; ++i) hooks[i] = g_host_buf_free_hooks[i];
+            auto & reg = ggml_host_buf_free_reg();
+            std::lock_guard<std::mutex> lk(reg.mtx);
+            n_hooks = reg.n_hooks;
+            for (size_t i = 0; i < n_hooks; ++i) hooks[i] = reg.hooks[i];
         }
         for (size_t i = 0; i < n_hooks; ++i) {
             hooks[i](base, buffer->size);

@@ -726,9 +726,19 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
             for (auto & sp : live) g_loaded_bundles.push_back(sp);
         }
 
+        std::vector<std::shared_ptr<AneBundle>> spared;
         for (auto & victim : victims) {
             std::lock_guard<std::mutex> elk(victim->eval_mtx);
+            // Re-check hw_inflight under victim->eval_mtx to close TOCTOU race after dropping g_loaded_mtx
+            if (victim->hw_inflight.load(std::memory_order_acquire) > 0) {
+                spared.push_back(victim);
+                continue;
+            }
             victim->unload_locked();
+        }
+        if (!spared.empty()) {
+            std::lock_guard<std::mutex> lk(g_loaded_mtx);
+            for (auto & sp : spared) g_loaded_bundles.push_back(sp);
         }
     }
 }
@@ -1337,15 +1347,21 @@ static bool ane_eval_tiles_locked(
         struct AneAsyncState {
             std::shared_ptr<AneBundle> keep_bundle;
             NSMutableArray           * keep_reqs = nil;
+            std::mutex                 reqs_mtx;
             std::atomic<int>           done{0};
             std::atomic<int>           err{0};
+            std::atomic<int>           expected{INT32_MAX};
         };
         auto st = std::make_shared<AneAsyncState>();
         st->keep_bundle = bundle;
         st->keep_reqs   = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
         void (^done_cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
             if (!ok) st->err.fetch_add(1, std::memory_order_relaxed);
-            st->done.fetch_add(1, std::memory_order_release);
+            const int cur_done = st->done.fetch_add(1, std::memory_order_acq_rel) + 1;
+            if (cur_done >= st->expected.load(std::memory_order_acquire)) {
+                std::lock_guard<std::mutex> rlk(st->reqs_mtx);
+                [st->keep_reqs removeAllObjects];
+            }
             st->keep_bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
             auto & r = ane_rt();
             if (r.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1442,15 +1458,17 @@ static bool ane_eval_tiles_locked(
         }
 
         // Wait for H11ANEFrameReceiver::FrameDone callbacks; if any lag beyond 0.5s, latch load_broken
-        // and leave st->keep_reqs + bundle->hw_inflight retained in done_cb until callbacks actually finish!
+        // and leave st->keep_reqs retained until the last late callback sees cur_done >= expected and breaks the cycle!
         for (int sp = 0; sp < 100000 && st->done.load(std::memory_order_acquire) < submitted; ++sp) {
             usleep(5);
         }
-        if (st->done.load(std::memory_order_acquire) < submitted) {
+        st->expected.store(submitted, std::memory_order_release);
+        if (st->done.load(std::memory_order_acquire) >= submitted) {
+            std::lock_guard<std::mutex> rlk(st->reqs_mtx);
+            [st->keep_reqs removeAllObjects];
+        } else {
             all_ok = false;
             rt.load_broken.store(true, std::memory_order_release);
-        } else {
-            [st->keep_reqs removeAllObjects];
         }
         if (st->err.load(std::memory_order_relaxed) != 0) all_ok = false;
         return all_ok;

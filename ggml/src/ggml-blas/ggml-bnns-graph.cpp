@@ -432,6 +432,10 @@ struct bg_lru_cache_t {
         ggml_backend_register_host_buffer_free_hook(&bg_lru_cache_t::on_host_buffer_free);
     }
 
+    ~bg_lru_cache_t() {
+        ggml_backend_unregister_host_buffer_free_hook(&bg_lru_cache_t::on_host_buffer_free);
+    }
+
     void unregister_range(const void * base, size_t size) {
         if (!base || size == 0) return;
         const uintptr_t lo = (uintptr_t) base;

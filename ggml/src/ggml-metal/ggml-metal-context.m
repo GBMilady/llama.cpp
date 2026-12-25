@@ -1197,6 +1197,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                 // Serialize slot-0 HW requests so two FWToFWSignal submissions never collide on in_s[0]/out_s[0]
                 if (prev_hw_sig_out > 0 && !hw_failed) {
                     if (!ggml_ane_shared_event_wait(ctx->ane_io_ev, prev_hw_sig_out, 5000)) {
+                        // Unblock earlier GPU wait on prev_hw_sig_out so the command queue never hangs
+                        ctx->ane_event.signaledValue = prev_hw_sig_out;
                         hw_failed = true;
                         g_ane_shexp_latched_off = true;
                         __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
@@ -1382,7 +1384,7 @@ static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf,
                 n_ffn++;
             }
         }
-        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 32, df2_mode)) {
+        if (n_ffn > 0 && !ggml_ane_swiglu_ffn_prewarm_batch(gs, us, ds, (size_t) n_ffn, 32, GGML_ANE_MODE_DENSE)) {
             free(skip);
             free(exec_map);
             return 0;
@@ -1404,7 +1406,7 @@ static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf,
             } else {
                 ane_ok = ggml_ane_swiglu_ffn_f32(j->w0, j->w1, j->w2,
                                                  (const float *) j->x->data, (float *) j->out->data,
-                                                 j->x->ne[1], 32, df2_mode);
+                                                 j->x->ne[1], 32, GGML_ANE_MODE_DENSE);
             }
             if (!ane_ok) {
                 GGML_LOG_WARN("[ggml-ane] DFlash2 ANE eval failed; latching GGML_ANE_DFLASH2 off (non-sticky)\n");

@@ -93,8 +93,17 @@ static bool ggml_ane_blas_eligible_mmproj(const struct ggml_tensor * node) {
 
 static bool ggml_ane_blas_eligible_dflash2(const struct ggml_tensor * node) {
     if (!node || node->op != GGML_OP_MUL_MAT || !node->src[0] || !node->src[1]) return false;
+    if (!ggml_ane_available()) return false;
     const auto * s0 = node->src[0];
     const auto * s1 = node->src[1];
+    if (s0->op != GGML_OP_NONE || (s0->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || s0->view_src != nullptr) {
+        return false;
+    }
+    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
+    if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1)) return false;
+    if (s0->type != GGML_TYPE_F32 && ggml_get_type_traits(s0->type)->to_float == nullptr) return false;
     return s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
            s1->type == GGML_TYPE_F32 &&
            s1->nb[1] == (size_t) s1->ne[0] * sizeof(float) &&
@@ -166,7 +175,8 @@ static bool ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, floa
         }
         float amax = vmaxvq_f32(vmax);
         for (; k < K; ++k) {
-            amax = std::max(amax, std::fabs(x[k]));
+            const float ax = std::fabs(x[k]);
+            if (!(ax <= amax)) amax = ax; // propagates NaN (unlike std::max)
         }
         if (!std::isfinite(amax)) {
             return false;
@@ -268,6 +278,10 @@ struct ggml_bnns_i8_cache {
 
     ggml_bnns_i8_cache() {
         ggml_backend_register_host_buffer_free_hook(&ggml_bnns_i8_cache::on_host_buffer_free);
+    }
+
+    ~ggml_bnns_i8_cache() {
+        ggml_backend_unregister_host_buffer_free_hook(&ggml_bnns_i8_cache::on_host_buffer_free);
     }
 
     void unregister_range(const void * base, size_t size) {

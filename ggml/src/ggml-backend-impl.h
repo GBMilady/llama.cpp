@@ -96,10 +96,11 @@ extern "C" {
     // do not use directly, use ggml_backend_tensor_copy instead
     GGML_API bool ggml_backend_buffer_copy_tensor(const struct ggml_tensor * src, struct ggml_tensor * dst);
 
-    // Patch 0109: register a callback invoked whenever a host backend buffer is freed
+    // Patch 0109/0109b: register/unregister a callback invoked whenever a host backend buffer is freed
     // (used by ggml-blas BNNS/BNNSGraph weight caches to invalidate freed address ranges without circular linking)
     typedef void (*ggml_backend_host_buffer_free_cb_t)(const void * base, size_t size);
     GGML_API void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb);
+    GGML_API void ggml_backend_unregister_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb);
 
     // multi-buffer
     // buffer that contains a collection of buffers

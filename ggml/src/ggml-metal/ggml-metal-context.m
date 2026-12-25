@@ -3,6 +3,7 @@
 
 #import "ggml-impl.h"
 #import "ggml-ane.h"
+#import "ggml-mps-graph.h"
 #import "ggml-backend-impl.h"
 
 #import "ggml-metal-impl.h"
@@ -188,6 +189,10 @@ struct ggml_metal {
     _Atomic bool             ane_graph_failed;
     bool                     ane_hw_warmed;
 
+    // Public stock-Metal MPSGraph H15 ANE shared-expert offload state (lazy-initialized only when GGML_METAL_MPSGRAPH_ANE=1)
+    id<MTLCommandQueue>      mps_queue;
+    dispatch_queue_t         mps_dispatch_q;
+
     // Per-context GGML_METAL_PROFILE=2 hardware counter state (zero global static races)
     void                   * prof2_csb;
     double                   prof2_gpu_hz;
@@ -347,6 +352,9 @@ void ggml_metal_free(ggml_metal_t ctx) {
     if (ctx->ane_listen_q) {
         dispatch_sync(ctx->ane_listen_q, ^{});
     }
+    if (ctx->mps_dispatch_q) {
+        dispatch_sync(ctx->mps_dispatch_q, ^{});
+    }
 
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
@@ -402,6 +410,14 @@ void ggml_metal_free(ggml_metal_t ctx) {
         free(ctx->ane_staging);
         ctx->ane_staging = NULL;
         ctx->ane_staging_bytes = 0;
+    }
+    if (ctx->mps_dispatch_q) {
+        dispatch_release(ctx->mps_dispatch_q);
+        ctx->mps_dispatch_q = nil;
+    }
+    if (ctx->mps_queue) {
+        [ctx->mps_queue release];
+        ctx->mps_queue = nil;
     }
 
     if (ggml_metal_fusion_info_debug(ctx->finfo) > 0) {
@@ -1301,6 +1317,281 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
     return true;
 }
 
+// Patch 0110: Public stock-Metal MPSGraph H15 ANE shared-expert offload (opt-in GGML_METAL_MPSGRAPH_ANE=1).
+// Zero private frameworks: MPSGraph auto-offloads FP16 SwiGLU >= ~6 GFLOP (M >= 512) directly onto H15 ANE,
+// overlapping behind Metal G15S GPU routed MoE experts!
+static _Atomic bool g_mps_graph_shexp_latched_off = false;
+
+static bool ggml_metal_tensor_is_shared_cpu_visible(const struct ggml_tensor * t) {
+    if (!t || !t->data) return false;
+    struct ggml_metal_buffer_id bid = ggml_metal_get_buffer_id((struct ggml_tensor *) (uintptr_t) t);
+    id<MTLBuffer> buf = (id<MTLBuffer>) bid.metal;
+    if (!buf || buf.storageMode != MTLStorageModeShared) return false;
+    const uint8_t * base = (const uint8_t *) [buf contents];
+    if (!base) return false;
+    return (const uint8_t *) t->data == base + bid.offs;
+}
+
+static bool ggml_metal_tensor_ranges_overlap(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (!a || !b || !a->data || !b->data) return false;
+    const uintptr_t a0 = (uintptr_t) a->data;
+    const uintptr_t a1 = a0 + ggml_nbytes(a);
+    const uintptr_t b0 = (uintptr_t) b->data;
+    const uintptr_t b1 = b0 + ggml_nbytes(b);
+    return a0 < b1 && b0 < a1;
+}
+
+// Returns: 0 = not matched (run normal Metal), 1 = handled OK, -1 = eval failed (latched off; fail this graph once).
+static int ggml_metal_try_mps_graph_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
+    if (!ggml_mps_graph_ane_enabled() ||
+        __c11_atomic_load(&g_mps_graph_shexp_latched_off, __ATOMIC_ACQUIRE) ||
+        gf->n_nodes < 64) {
+        return 0;
+    }
+
+    typedef struct {
+        int cur_idx;
+        int d_idx;
+        int wait_idx;
+        const struct ggml_tensor * w_gate;
+        const struct ggml_tensor * w_up;
+        const struct ggml_tensor * w_down;
+        const struct ggml_tensor * cur;
+        struct ggml_tensor       * out;
+    } mps_shexp_job_t;
+
+    mps_shexp_job_t jobs[128];
+    int n_jobs = 0;
+    uint8_t * skip = (uint8_t *) calloc((size_t) gf->n_nodes, 1);
+    if (!skip) return 0;
+
+    for (int d_idx = 0; d_idx < gf->n_nodes && n_jobs < 128; ++d_idx) {
+        struct ggml_tensor * nd = gf->nodes[d_idx];
+        if (nd->op != GGML_OP_MUL_MAT || !nd->src[0] || !strstr(nd->src[0]->name, "ffn_down_shexp")) {
+            continue;
+        }
+        if (!ggml_metal_tensor_is_f32_2d_contig(nd) || !ggml_metal_tensor_is_shared_cpu_visible(nd)) {
+            continue;
+        }
+        int g_idx = -1, u_idx = -1, m0 = -1, m1 = -1;
+        const struct ggml_tensor * cur = NULL;
+        if (!ggml_metal_match_swiglu_block(gf, d_idx, "ffn_gate_shexp", "ffn_up_shexp",
+                                           &g_idx, &u_idx, &m0, &m1, &cur)) {
+            continue;
+        }
+        if (!ggml_metal_tensor_is_f32_2d_contig(cur) || !ggml_metal_tensor_is_shared_cpu_visible(cur)) {
+            continue;
+        }
+        const struct ggml_tensor * w_gate = gf->nodes[g_idx]->src[0];
+        const struct ggml_tensor * w_up   = gf->nodes[u_idx]->src[0];
+        const struct ggml_tensor * w_down = nd->src[0];
+        if (!ggml_metal_tensor_is_shared_cpu_visible(w_gate) ||
+            !ggml_metal_tensor_is_shared_cpu_visible(w_up)   ||
+            !ggml_metal_tensor_is_shared_cpu_visible(w_down)) {
+            continue;
+        }
+        if (!ggml_mps_graph_swiglu_eligible(w_gate, w_up, w_down, nd->ne[1])) {
+            continue;
+        }
+        int cur_idx = -1;
+        for (int i = MIN(g_idx, u_idx) - 1; i >= 0; --i) {
+            if (gf->nodes[i] == cur) { cur_idx = i; break; }
+        }
+        int wait_idx = -1;
+        for (int i = d_idx + 1; i < gf->n_nodes; ++i) {
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (gf->nodes[i]->src[s] == nd) { wait_idx = i; break; }
+            }
+            if (wait_idx >= 0) break;
+        }
+        if (cur_idx < 0 || wait_idx < 0 || cur_idx + 4 >= wait_idx) {
+            continue;
+        }
+        // Guard against graph-allocator aliasing of cur or out while routed experts overlap on GPU
+        bool alias_conflict = ggml_metal_tensor_ranges_overlap(cur, nd);
+        for (int i = cur_idx + 1; !alias_conflict && i < wait_idx; ++i) {
+            if (i == g_idx || i == u_idx || i == m0 || i == m1 || i == d_idx) continue;
+            const struct ggml_tensor * n = gf->nodes[i];
+            if (ggml_op_is_empty(n->op) || ggml_is_empty(n)) continue;
+            if (ggml_metal_tensor_ranges_overlap(cur, n) || ggml_metal_tensor_ranges_overlap(nd, n)) {
+                alias_conflict = true;
+            }
+        }
+        if (alias_conflict) {
+            continue;
+        }
+
+        skip[g_idx] = 1;
+        skip[u_idx] = 1;
+        skip[m0]    = 1;
+        if (m1 >= 0) skip[m1] = 1;
+        skip[d_idx] = 1;
+
+        jobs[n_jobs].cur_idx  = cur_idx;
+        jobs[n_jobs].d_idx    = d_idx;
+        jobs[n_jobs].wait_idx = wait_idx;
+        jobs[n_jobs].w_gate   = w_gate;
+        jobs[n_jobs].w_up     = w_up;
+        jobs[n_jobs].w_down   = w_down;
+        jobs[n_jobs].cur      = cur;
+        jobs[n_jobs].out      = nd;
+        n_jobs++;
+    }
+
+    if (n_jobs == 0) {
+        free(skip);
+        return 0;
+    }
+
+    int * trig_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
+    int * wait_job = (int *) malloc((size_t) gf->n_nodes * sizeof(int));
+    if (!trig_job || !wait_job) {
+        free(trig_job);
+        free(wait_job);
+        free(skip);
+        return 0;
+    }
+    for (int i = 0; i < gf->n_nodes; ++i) { trig_job[i] = -1; wait_job[i] = -1; }
+    int max_wait_idx = -1;
+    for (int k = 0; k < n_jobs; ++k) {
+        if (trig_job[jobs[k].cur_idx] >= 0 || wait_job[jobs[k].wait_idx] >= 0 ||
+            (max_wait_idx >= 0 && jobs[k].cur_idx < max_wait_idx)) {
+            free(trig_job);
+            free(wait_job);
+            free(skip);
+            return 0;
+        }
+        trig_job[jobs[k].cur_idx]  = k;
+        wait_job[jobs[k].wait_idx] = k;
+        if (jobs[k].wait_idx > max_wait_idx) max_wait_idx = jobs[k].wait_idx;
+    }
+
+    id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
+    if (!ctx->mps_queue) {
+        ctx->mps_queue = [dev_obj newCommandQueue];
+    }
+    if (!ctx->mps_dispatch_q) {
+        dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
+        ctx->mps_dispatch_q = dispatch_queue_create("com.ggml.metal.mpsgraph.ane", qa);
+    }
+    if (!ctx->mps_queue || !ctx->mps_dispatch_q) {
+        free(trig_job);
+        free(wait_job);
+        free(skip);
+        return 0;
+    }
+
+    id<MTLCommandQueue> mps_queue = ctx->mps_queue;
+    dispatch_queue_t    mps_q     = ctx->mps_dispatch_q;
+    dispatch_group_t    job_grps[128] = { 0 };
+    _Atomic int         job_ok[128];
+    bool                job_waited[128] = { false };
+    for (int k = 0; k < n_jobs; ++k) {
+        job_grps[k] = dispatch_group_create();
+        __c11_atomic_init(&job_ok[k], 0);
+    }
+
+    bool any_failed = false;
+    id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+    [cmd_buf retain];
+    [cmd_buf enqueue];
+
+    int i = 0;
+    while (i < gf->n_nodes) {
+        if (skip[i]) {
+            i++;
+            continue;
+        }
+        if (wait_job[i] >= 0) {
+            const int k = wait_job[i];
+            [cmd_buf commit];
+            [ctx->cmd_bufs_ext addObject:cmd_buf];
+            ctx->cmd_buf_last = cmd_buf;
+
+            dispatch_group_wait(job_grps[k], DISPATCH_TIME_FOREVER);
+            job_waited[k] = true;
+            if (__c11_atomic_load(&job_ok[k], __ATOMIC_ACQUIRE) != 1) {
+                any_failed = true;
+            }
+
+            cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            [cmd_buf enqueue];
+        }
+        int seg_end = i + 1;
+        while (seg_end < gf->n_nodes && !skip[seg_end] && wait_job[seg_end] < 0 && trig_job[seg_end - 1] < 0) {
+            seg_end++;
+        }
+        ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i, seg_end,
+                ctx->use_concurrency, false, ctx->debug_graph);
+        for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
+            const int res = ggml_metal_op_encode(ctx_op, idx);
+            if (res == 0) break;
+            idx += res - 1;
+        }
+        ggml_metal_op_free(ctx_op);
+
+        if (trig_job[seg_end - 1] >= 0) {
+            const int k = trig_job[seg_end - 1];
+            const mps_shexp_job_t job = jobs[k];
+            dispatch_group_t grp = job_grps[k];
+            _Atomic int * ok_ptr = &job_ok[k];
+            dispatch_group_enter(grp);
+            [cmd_buf addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                const bool cb_ok = (cb.status == MTLCommandBufferStatusCompleted);
+                dispatch_async(mps_q, ^{
+                    bool ok = false;
+                    if (cb_ok && !__c11_atomic_load(&g_mps_graph_shexp_latched_off, __ATOMIC_ACQUIRE)) {
+                        ok = ggml_mps_graph_swiglu_f32(
+                            (__bridge void *) dev_obj,
+                            (__bridge void *) mps_queue,
+                            job.w_gate, job.w_up, job.w_down,
+                            (const float *) job.cur->data,
+                            (float *) job.out->data,
+                            job.cur->ne[1]);
+                    }
+                    __c11_atomic_store(ok_ptr, ok ? 1 : -1, __ATOMIC_RELEASE);
+                    dispatch_group_leave(grp);
+                });
+            }];
+            [cmd_buf commit];
+            [ctx->cmd_bufs_ext addObject:cmd_buf];
+            ctx->cmd_buf_last = cmd_buf;
+
+            cmd_buf = [queue commandBufferWithUnretainedReferences];
+            [cmd_buf retain];
+            [cmd_buf enqueue];
+        }
+        i = seg_end;
+    }
+
+    [cmd_buf commit];
+    [ctx->cmd_bufs_ext addObject:cmd_buf];
+    ctx->cmd_buf_last = cmd_buf;
+
+    for (int k = 0; k < n_jobs; ++k) {
+        if (!job_waited[k]) {
+            dispatch_group_wait(job_grps[k], DISPATCH_TIME_FOREVER);
+            if (__c11_atomic_load(&job_ok[k], __ATOMIC_ACQUIRE) != 1) {
+                any_failed = true;
+            }
+        }
+        dispatch_release(job_grps[k]);
+    }
+
+    free(trig_job);
+    free(wait_job);
+    free(skip);
+
+    if (any_failed) {
+        GGML_LOG_WARN("[ggml-mps-graph] shexp ANE offload failed; latching GGML_METAL_MPSGRAPH_ANE off (non-sticky Metal recovery)\n");
+        __c11_atomic_store(&g_mps_graph_shexp_latched_off, true, __ATOMIC_RELEASE);
+        return -1;
+    }
+    return 1;
+}
+
 // Target #1: DFlash2 drafter heavy dense projection & fused SwiGLU ANE offload (opt-in GGML_ANE_DFLASH2=1).
 // Returns: 0 = not handled (run on Metal), 1 = handled OK, -1 = ANE eval failed (latched off; fail this graph only).
 static int ggml_metal_try_ane_dflash2(ggml_metal_t ctx, struct ggml_cgraph * gf, id<MTLCommandQueue> queue) {
@@ -1585,6 +1876,13 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                     return GGML_STATUS_FAILED;
                 }
                 return GGML_STATUS_SUCCESS;
+            }
+            const int mps_rc = ggml_metal_try_mps_graph_shexp(ctx, gf, queue);
+            if (mps_rc > 0) {
+                return GGML_STATUS_SUCCESS;
+            }
+            if (mps_rc < 0) {
+                return GGML_STATUS_FAILED;
             }
             const int df2_rc = ggml_metal_try_ane_dflash2(ctx, gf, queue);
             if (df2_rc > 0) {

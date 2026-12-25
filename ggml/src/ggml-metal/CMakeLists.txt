@@ -1,5 +1,7 @@
 find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
 find_library(METAL_FRAMEWORK    Metal      REQUIRED)
+find_library(MPS_FRAMEWORK      MetalPerformanceShaders)
+find_library(MPSG_FRAMEWORK     MetalPerformanceShadersGraph)
 
 message(STATUS "Metal framework found")
 
@@ -12,12 +14,20 @@ ggml_add_backend_library(ggml-metal
                          ggml-metal-fusion.cpp
                          ggml-metal-ops.cpp
                          ggml-metal-tuning.cpp
+                         ggml-mps-graph.mm
+                         ggml-mps-graph.h
                         )
+
+set_source_files_properties(ggml-mps-graph.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 
 target_link_libraries(ggml-metal PRIVATE
                       ${FOUNDATION_LIBRARY}
                       ${METAL_FRAMEWORK}
                       )
+if (MPS_FRAMEWORK AND MPSG_FRAMEWORK)
+    target_link_libraries(ggml-metal PRIVATE ${MPS_FRAMEWORK} ${MPSG_FRAMEWORK})
+    target_compile_definitions(ggml-metal PRIVATE GGML_METAL_HAS_MPSGRAPH=1)
+endif()
 
 if (GGML_METAL_NDEBUG)
     add_compile_definitions(GGML_METAL_NDEBUG)

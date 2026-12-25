@@ -9,14 +9,18 @@
 extern "C" {
 #endif
 
-// Patch 0108/0109: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
+// Patch 0108/0109/0110: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
 // (macOS 15.0+ public SDK; pre-shipped libBNNS.dylib symbols resolved via dlsym when present).
-// Opt-in via GGML_BLAS_BNNS_GRAPH=1 (FP16 default, GGML_BLAS_BNNS_GRAPH_FP32=1 for FP32).
-// Compiles pre-packed BLOBFILE v2 MIL 1.3 graphs in ~2.7-3.6 ms with zero CoreML/ANE/GPU residency.
+// Opt-in via GGML_BLAS_BNNS_GRAPH=1:
+//   - Default: FP16 AMX with static {1,32,64,128,256} buckets (max steady-state throughput)
+//   - GGML_BLAS_BNNS_GRAPH_INT8=1     : 2.0x smaller INT8 IR (constexpr_affine_dequantize + OptPref=IRSize)
+//   - GGML_BLAS_BNNS_GRAPH_FP32=1     : FP32 mode
+//   - GGML_BLAS_BNNS_GRAPH_DYNBATCH=1 : single [?, K] IR switched via BNNSGraphContextSetBatchSize_v2 (zero-recompile arbitrary-M)
 
-bool ggml_bnns_graph_available(void);
-bool ggml_bnns_graph_enabled(void);
-bool ggml_bnns_graph_eligible(const struct ggml_tensor * op);
+bool   ggml_bnns_graph_available(void);
+bool   ggml_bnns_graph_enabled(void);
+bool   ggml_bnns_graph_eligible(const struct ggml_tensor * op);
+size_t ggml_bnns_graph_last_ir_bytes(void);
 
 // Execute C[M, N] = X[M, K] * W[N, K]^T via cached BNNSGraph (FP16 default or FP32).
 // Returns true on verified rc == 0 execution; false cleanly to fall back to AMX / cblas_sgemm.

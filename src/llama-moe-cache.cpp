@@ -34,6 +34,8 @@
 #elif defined(__APPLE__)
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -660,7 +662,15 @@ struct moe_cache_reader {
             }
         }
         for (int32_t i = 0; i < n_threads; ++i) {
-            workers.emplace_back([this] { worker(); });
+            workers.emplace_back([this] {
+#if defined(__APPLE__)
+                const char * qos_env = std::getenv("LLAMA_APPLE_BG_IO_QOS");
+                if (!qos_env || std::atoi(qos_env) != 0) {
+                    pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+                }
+#endif
+                worker();
+            });
         }
         LLAMA_LOG_INFO("%s: reading the uploaded experts with direct I/O, %d threads, %d pinned slots of %zu MiB per device\n", __func__, n_threads, n_slots, slot_size/1024/1024);
 #else

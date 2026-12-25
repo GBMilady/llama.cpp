@@ -35,6 +35,7 @@ typedef int32_t (*fn_iosa_create_t)(CFAllocatorRef, CFDictionaryRef, IOSurfaceAc
 typedef int32_t (*fn_iosa_transfer_t)(IOSurfaceAcceleratorRef, IOSurfaceRef, IOSurfaceRef,
                                       CFDictionaryRef, void *, void *, void *);
 typedef int32_t (*fn_iosa_get_hist_t)(IOSurfaceAcceleratorRef, void *);
+typedef CFTypeRef (*fn_iose_from_port_t)(uint32_t);
 
 struct HwVisionCfg {
     bool decode_en       = true;
@@ -42,6 +43,7 @@ struct HwVisionCfg {
     bool jpeg_subsample2 = true;  // Patch 0098: AppleJPEGHalV8 (jpeg0+1) 1/2 DCT HW path on >=4MP JPEGs (strictly capped <=2!)
     bool msr16_lossless  = false; // Exp Patch E (M7): UCCompressed '&RhA' (Lossless_64RGBAHalf) MSR16 HW lossless DMA (-47% DCS BW!)
     bool msr_ase         = true;  // Patch 0105: Default-ON upscale-only MSR_ASE_CORE DirectionalScalingEnable=@YES (29->0 LSB, >=32px crops!)
+    bool pseudo_linear   = false; // Patch 0106: Default OFF (DisablePseudoLinearScaling=@YES) to match PyTorch/PIL coded-space VLM scaling (+41.5 dB!)
     int  min_pixels      = 256 * 256; // skip MSR16 setup overhead on tiny downscale thumbnails (bypassed for ASE upscales >=32x32)
     bool log_stats       = false;
 };
@@ -63,6 +65,9 @@ static const HwVisionCfg & get_cfg() {
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_MSR_ASE")) {
             if (v[0] != '\0') c.msr_ase = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("MTMD_APPLE_HW_PSEUDO_LINEAR")) {
+            if (v[0] != '\0') c.pseudo_linear = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE_MIN_PX")) {
             if (v[0] != '\0') {
@@ -233,9 +238,10 @@ struct Msr16Engine {
     std::mutex                mtx;
     bool                      probed      = false;
     bool                      avail       = false;
-    fn_iosa_transfer_t        transfer_fn = nullptr;
-    fn_iosa_get_hist_t        get_hist_fn = nullptr;
-    IOSurfaceAcceleratorRef   acc         = nullptr;
+    fn_iosa_transfer_t        transfer_fn   = nullptr;
+    fn_iosa_get_hist_t        get_hist_fn   = nullptr;
+    fn_iose_from_port_t       iose_port_fn  = nullptr;
+    IOSurfaceAcceleratorRef   acc           = nullptr;
     // Cached reusable surfaces (protected by mtx) — eliminates per-frame IOSurfaceCreate / CFRelease churn!
     ScopedBgraSurface         bgra_pool[3]; // [0]=src upload, [1..2]=ping-pong cascade / dst
     ScopedLosslessHalfSurface ll_pool[2];   // '&RhA' lossless intermediates
@@ -251,6 +257,7 @@ struct Msr16Engine {
         auto create_fn = (fn_iosa_create_t)   dlsym(handle, "IOSurfaceAcceleratorCreate");
         transfer_fn    = (fn_iosa_transfer_t) dlsym(handle, "IOSurfaceAcceleratorTransferSurface");
         get_hist_fn    = (fn_iosa_get_hist_t) dlsym(handle, "IOSurfaceAcceleratorGetHistogram");
+        iose_port_fn   = (fn_iose_from_port_t) dlsym(RTLD_DEFAULT, "IOSurfaceSharedEventCreateWithMachPort");
         if (!create_fn || !transfer_fn) return;
         if (create_fn(kCFAllocatorDefault, nullptr, &acc) != 0 || !acc) {
             acc = nullptr;
@@ -313,6 +320,7 @@ static bool run_msr16_cascade_locked(
     int roi_x, int roi_y, int roi_w, int roi_h,
     uint32_t * out_hist384,
     bool enhance_nv12,
+    int transform,
     ScopedBgraSurface ** out_final_bgra,
     bool * out_used_ase,
     bool * out_hist_ok
@@ -320,24 +328,37 @@ static bool run_msr16_cascade_locked(
     eng.ensure_init_locked();
     if (!eng.avail || !eng.acc || !eng.transfer_fn) return false;
 
-    const bool want_hist = (out_hist384 != nullptr && eng.get_hist_fn != nullptr);
-    const bool allow_enh = enhance_nv12 && is_ycbcr_nv12_format(src_fmt);
-    NSDictionary * opts_std = @{ @"ForceMaxSpeed" : @YES };
+    const bool want_hist   = (out_hist384 != nullptr && eng.get_hist_fn != nullptr);
+    const bool allow_enh   = enhance_nv12 && is_ycbcr_nv12_format(src_fmt);
+    const bool coded_space = !cfg.pseudo_linear;
+    const int  xform_clean = (transform >= 0 && transform <= 7) ? transform : 0;
+    NSDictionary * opts_std = coded_space
+        ? @{ @"ForceMaxSpeed" : @YES, @"DisablePseudoLinearScaling" : @YES }
+        : @{ @"ForceMaxSpeed" : @YES };
     bool any_ase_used = false;
     bool hist_ok      = false;
 
     auto transfer_pass = [&](IOSurfaceRef in_s, IOSurfaceRef out_s, int in_w, int in_h, int out_w, int out_h, bool first_pass) -> int32_t {
-        const bool pass_up = (out_w > in_w || out_h > in_h) && in_w >= 32 && in_h >= 32;
+        const bool do_xform = first_pass && (xform_clean != 0);
+        const int  eff_in_w = (do_xform && (xform_clean & 4)) ? in_h : in_w;
+        const int  eff_in_h = (do_xform && (xform_clean & 4)) ? in_w : in_h;
+        const bool pass_up  = (out_w > eff_in_w || out_h > eff_in_h) && eff_in_w >= 32 && eff_in_h >= 32;
         const bool want_ase = cfg.msr_ase && pass_up;
         const bool do_hist  = first_pass && want_hist;
         const bool do_enh   = first_pass && allow_enh;
 
-        if (!want_ase && !do_hist && !do_enh) {
+        if (!want_ase && !do_hist && !do_enh && !do_xform) {
             return eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts_std, nullptr, nullptr, nullptr);
         }
 
-        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:10];
+        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:12];
         opts[@"ForceMaxSpeed"] = @YES;
+        if (coded_space) {
+            opts[@"DisablePseudoLinearScaling"] = @YES;
+        }
+        if (do_xform) {
+            opts[@"Transform"] = @(xform_clean);
+        }
         if (want_ase) {
             opts[@"DirectionalScalingEnable"] = @YES;
         }
@@ -362,7 +383,7 @@ static bool run_msr16_cascade_locked(
         int32_t rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
         bool used_ase_here = (rc == 0 && want_ase);
 
-        // Graceful fallback ladder: drop Enhance -> drop ASE -> drop Histogram -> plain ForceMaxSpeed
+        // Graceful fallback ladder: drop Enhance -> drop ASE -> drop Histogram -> plain opts_std (+Transform if requested)
         if (rc != 0 && do_enh) {
             [opts removeObjectForKey:@"EnhanceEnable"];
             [opts removeObjectForKey:@"NoiseEstimationEnable"];
@@ -375,7 +396,11 @@ static bool run_msr16_cascade_locked(
             used_ase_here = false;
         }
         if (rc != 0 && do_hist) {
-            rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) opts_std, nullptr, nullptr, nullptr);
+            NSDictionary * fb_opts = do_xform
+                ? (coded_space ? @{ @"ForceMaxSpeed" : @YES, @"DisablePseudoLinearScaling" : @YES, @"Transform" : @(xform_clean) }
+                               : @{ @"ForceMaxSpeed" : @YES, @"Transform" : @(xform_clean) })
+                : opts_std;
+            rc = eng.transfer_fn(eng.acc, in_s, out_s, (__bridge CFDictionaryRef) fb_opts, nullptr, nullptr, nullptr);
             if (out_hist384) std::memset(out_hist384, 0, 384 * sizeof(uint32_t));
             return rc;
         }
@@ -674,7 +699,7 @@ bool mtmd_apple_hw_resize_rgb(
 
         ScopedBgraSurface * final_surf = nullptr;
         if (!run_msr16_cascade_locked(eng, surf_in.ref, src_w, src_h, (uint32_t) 'BGRA',
-                                      steps, cfg, 0, 0, 0, 0, nullptr, false,
+                                      steps, cfg, 0, 0, 0, 0, nullptr, false, 0,
                                       &final_surf, nullptr, nullptr) || !final_surf) {
             get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -719,22 +744,26 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
     uint32_t * out_hist384,
     bool enhance_nv12,
     bool * out_used_ase,
-    bool * out_hist_ok
+    bool * out_hist_ok,
+    int transform
 ) {
     const auto & cfg = get_cfg();
     if (!cfg.resize_en || !src_iosurface || !dst_rgb) return false;
     if (dst_w < 16 || dst_h < 16 || dst_w > 16384 || dst_h > 16384) return false;
+    if (transform < 0 || transform > 7) return false;
 
     IOSurfaceRef src_ref = (IOSurfaceRef) src_iosurface;
     const int src_w = (int) IOSurfaceGetWidth(src_ref);
     const int src_h = (int) IOSurfaceGetHeight(src_ref);
     if (src_w < 32 || src_h < 32 || src_w > 16384 || src_h > 16384) return false;
-    if (dst_w > src_w * 4 || dst_h > src_h * 4) return false;
+    const int eff_w = (transform & 4) ? src_h : src_w;
+    const int eff_h = (transform & 4) ? src_w : src_h;
+    if (dst_w > eff_w * 4 || dst_h > eff_h * 4) return false;
 
     const uint64_t t0 = now_us();
 
     std::vector<std::pair<int, int>> steps;
-    if (!build_msr16_pyramid(src_w, src_h, dst_w, dst_h, steps)) {
+    if (!build_msr16_pyramid(eff_w, eff_h, dst_w, dst_h, steps)) {
         get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -747,7 +776,7 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
         ScopedBgraSurface * final_surf = nullptr;
         if (!run_msr16_cascade_locked(eng, src_ref, src_w, src_h, src_fmt,
                                       steps, cfg, roi_x, roi_y, roi_w, roi_h,
-                                      out_hist384, enhance_nv12,
+                                      out_hist384, enhance_nv12, transform,
                                       &final_surf, out_used_ase, out_hist_ok) || !final_surf) {
             get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
             return false;
@@ -774,6 +803,128 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
 
         get_stats().resizes.fetch_add(1, std::memory_order_relaxed);
         get_stats().resize_passes.fetch_add((uint64_t) steps.size(), std::memory_order_relaxed);
+        get_stats().resize_us.fetch_add(now_us() - t0, std::memory_order_relaxed);
+        return true;
+    }
+}
+
+bool mtmd_apple_hw_transfer_iosurface_fence(
+    void * src_iosurface,
+    void * dst_iosurface,
+    uint32_t wait_mach_port,
+    uint64_t wait_val,
+    uint32_t signal_mach_port,
+    uint64_t signal_val,
+    int transform,
+    bool enhance_nv12,
+    bool * out_used_ase
+) {
+    const auto & cfg = get_cfg();
+    if (!cfg.resize_en || !src_iosurface || !dst_iosurface) return false;
+    if (transform < 0 || transform > 7) return false;
+
+    IOSurfaceRef src_ref = (IOSurfaceRef) src_iosurface;
+    IOSurfaceRef dst_ref = (IOSurfaceRef) dst_iosurface;
+    const int src_w = (int) IOSurfaceGetWidth(src_ref);
+    const int src_h = (int) IOSurfaceGetHeight(src_ref);
+    const int dst_w = (int) IOSurfaceGetWidth(dst_ref);
+    const int dst_h = (int) IOSurfaceGetHeight(dst_ref);
+    if (src_w < 32 || src_h < 32 || dst_w < 16 || dst_h < 16) return false;
+    const int eff_w = (transform & 4) ? src_h : src_w;
+    const int eff_h = (transform & 4) ? src_w : src_h;
+    if ((double) eff_w > (double) dst_w * 4.0 || (double) eff_h > (double) dst_h * 4.0) return false;
+    if (dst_w > eff_w * 4 || dst_h > eff_h * 4) return false;
+
+    const uint64_t t0 = now_us();
+
+    @autoreleasepool {
+        auto & eng = get_msr16();
+        std::lock_guard<std::mutex> lock(eng.mtx);
+        eng.ensure_init_locked();
+        if (!eng.avail || !eng.acc || !eng.transfer_fn) {
+            get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if ((wait_mach_port != 0 || signal_mach_port != 0) && !eng.iose_port_fn) {
+            get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
+        CFTypeRef se_src = nullptr;
+        CFTypeRef se_dst = nullptr;
+        const bool same_port = (wait_mach_port != 0 && wait_mach_port == signal_mach_port);
+        if (wait_mach_port != 0) {
+            se_src = eng.iose_port_fn(wait_mach_port);
+            if (!se_src) {
+                get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        }
+        if (signal_mach_port != 0 && !same_port) {
+            se_dst = eng.iose_port_fn(signal_mach_port);
+            if (!se_dst) {
+                if (se_src) CFRelease(se_src);
+                get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        }
+
+        const bool pass_up     = (dst_w > eff_w || dst_h > eff_h);
+        const bool want_ase    = cfg.msr_ase && pass_up;
+        const bool allow_enh   = enhance_nv12 && is_ycbcr_nv12_format((uint32_t) IOSurfaceGetPixelFormat(src_ref));
+        const bool coded_space = !cfg.pseudo_linear;
+
+        NSMutableDictionary * opts = [NSMutableDictionary dictionaryWithCapacity:12];
+        opts[@"ForceMaxSpeed"] = @YES;
+        if (coded_space) {
+            opts[@"DisablePseudoLinearScaling"] = @YES;
+        }
+        if (transform != 0) {
+            opts[@"Transform"] = @(transform);
+        }
+        if (want_ase) {
+            opts[@"DirectionalScalingEnable"] = @YES;
+        }
+        if (allow_enh) {
+            opts[@"EnhanceEnable"]         = @YES;
+            opts[@"NoiseEstimationEnable"] = @YES;
+        }
+        if (se_src) {
+            opts[@"SharedEventSrcRef"]  = @((uint64_t) (uintptr_t) se_src);
+            opts[@"SharedEventSrcWait"] = @(wait_val);
+            if (same_port) {
+                opts[@"SharedEventSrcSignal"] = @(signal_val);
+            }
+        }
+        if (se_dst) {
+            opts[@"SharedEventDstRef"]    = @((uint64_t) (uintptr_t) se_dst);
+            opts[@"SharedEventDstSignal"] = @(signal_val);
+        }
+
+        int32_t rc = eng.transfer_fn(eng.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+        bool used_ase = (rc == 0 && want_ase);
+        if (rc != 0 && allow_enh) {
+            [opts removeObjectForKey:@"EnhanceEnable"];
+            [opts removeObjectForKey:@"NoiseEstimationEnable"];
+            rc = eng.transfer_fn(eng.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+            used_ase = (rc == 0 && want_ase);
+        }
+        if (rc != 0 && want_ase) {
+            [opts removeObjectForKey:@"DirectionalScalingEnable"];
+            rc = eng.transfer_fn(eng.acc, src_ref, dst_ref, (__bridge CFDictionaryRef) opts, nullptr, nullptr, nullptr);
+            used_ase = false;
+        }
+
+        if (se_src) CFRelease(se_src);
+        if (se_dst) CFRelease(se_dst);
+
+        if (rc != 0) {
+            get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        if (out_used_ase) *out_used_ase = used_ase;
+        get_stats().resizes.fetch_add(1, std::memory_order_relaxed);
+        get_stats().resize_passes.fetch_add(1, std::memory_order_relaxed);
         get_stats().resize_us.fetch_add(now_us() - t0, std::memory_order_relaxed);
         return true;
     }

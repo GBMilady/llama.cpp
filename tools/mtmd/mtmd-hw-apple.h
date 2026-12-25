@@ -35,9 +35,11 @@ bool mtmd_apple_hw_resize_rgb(
     int dst_h);
 
 // Direct zero-copy IOSurfaceRef (32BGRA or 420v/420f NV12) -> RGB888 hardware resize via MSR16 / MSR_ASE_CORE
-// with optional single-pass IosaColorManager 3x128-bin hardware ROI histogram (out_hist384 != nullptr;
-// roi_x/y/w/h are in first-pass output coordinates, or 0 for full frame) and optional YCbCr-only NV12
-// hardware enhancement + denoise (enhance_nv12 == true, ignored safely on BGRA).
+// with coded-space scaling (DisablePseudoLinearScaling=@YES by default for PyTorch/PIL VLM parity),
+// optional single-pass IosaColorManager 3x128-bin hardware ROI histogram (out_hist384 != nullptr;
+// roi_x/y/w/h are in first-pass output coordinates, or 0 for full frame), optional YCbCr-only NV12
+// hardware enhancement + denoise (enhance_nv12 == true, ignored safely on BGRA), and optional D4
+// hardware geometry Transform (0..7: bit0=HFlip, bit1=VFlip, bit2=90degCW transpose).
 // src_iosurface is an IOSurfaceRef passed as void* to keep C++ headers Objective-C-free.
 bool mtmd_apple_hw_resize_iosurface_to_rgb(
     void * src_iosurface,
@@ -51,7 +53,23 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
     uint32_t * out_hist384 = nullptr,
     bool enhance_nv12 = false,
     bool * out_used_ase = nullptr,
-    bool * out_hist_ok = nullptr);
+    bool * out_hist_ok = nullptr,
+    int transform = 0);
+
+// Zero-CPU hardware G15S Metal <-> MSR16/MSR17 IOSurface transfer fenced via MTLSharedEvent Mach ports
+// (pass wait_mach_port=0 / signal_mach_port=0 to omit wait or signal; if both equal, uses single
+// SharedEventSrcRef Wait+Signal). Executes single-pass resize/format-convert/D4-transform with
+// coded-space DisablePseudoLinearScaling=@YES and upscale-scoped MSR_ASE_CORE.
+bool mtmd_apple_hw_transfer_iosurface_fence(
+    void * src_iosurface,
+    void * dst_iosurface,
+    uint32_t wait_mach_port = 0,
+    uint64_t wait_val = 0,
+    uint32_t signal_mach_port = 0,
+    uint64_t signal_val = 0,
+    int transform = 0,
+    bool enhance_nv12 = false,
+    bool * out_used_ase = nullptr);
 
 // Compute exact L1 difference between two 3x128-bin hardware ROI histograms (384 uint32_t bins).
 // Recommended change-gating threshold on static desktop frames: l1 >= 6.
@@ -76,7 +94,14 @@ inline bool mtmd_apple_hw_resize_iosurface_to_rgb(
     void *, int, int, uint8_t *,
     int = 0, int = 0, int = 0, int = 0,
     uint32_t * = nullptr, bool = false,
-    bool * = nullptr, bool * = nullptr) {
+    bool * = nullptr, bool * = nullptr,
+    int = 0) {
+    return false;
+}
+
+inline bool mtmd_apple_hw_transfer_iosurface_fence(
+    void *, void *, uint32_t = 0, uint64_t = 0,
+    uint32_t = 0, uint64_t = 0, int = 0, bool = false, bool * = nullptr) {
     return false;
 }
 

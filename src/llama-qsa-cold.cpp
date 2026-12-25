@@ -302,7 +302,11 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         for (size_t tid = 0; tid < n_io_workers; ++tid) {
             io_workers.emplace_back([this, tid]() {
 #if defined(__APPLE__)
-                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+                // UMA QoS isolation: pin background NVMe cold-KV I/O workers to BACKGROUND QoS so
+                // foreground P-core decode/AMX retains full UMA DRAM bandwidth (disable via LLAMA_APPLE_BG_IO_QOS=0).
+                const char * bg_env = std::getenv("LLAMA_APPLE_BG_IO_QOS");
+                const bool use_bg_qos = (bg_env == nullptr || bg_env[0] == '\0') ? true : (std::atoi(bg_env) != 0);
+                pthread_set_qos_class_self_np(use_bg_qos ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
                 size_t local_epoch = 0;
                 while (true) {

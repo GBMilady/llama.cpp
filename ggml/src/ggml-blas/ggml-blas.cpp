@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <future>
 #include <list>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -140,6 +141,12 @@ static bool ggml_bnns_i8_eligible(const struct ggml_tensor * op) {
     const auto * s1 = op->src[1];
     if (op->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
     if (!ggml_bnns_i8_type_ok(s0->type)) return false;
+    if (s0->op != GGML_OP_NONE || (s0->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || s0->view_src != nullptr) {
+        return false;
+    }
+    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
     if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) return false;
     if (s0->ne[0] < 512 || s0->ne[1] < 512) return false;
     if (s1->ne[1] < 1 || s1->ne[1] > cfg.max_m) return false;
@@ -148,7 +155,7 @@ static bool ggml_bnns_i8_eligible(const struct ggml_tensor * op) {
     return true;
 }
 
-static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, float * row_scales, int64_t rows, int64_t K) {
+static bool ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, float * row_scales, int64_t rows, int64_t K) {
     for (int64_t r = 0; r < rows; ++r) {
         const float * x = src + (size_t) r * K;
         int8_t * q = dst + (size_t) r * K;
@@ -160,6 +167,9 @@ static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, floa
         float amax = vmaxvq_f32(vmax);
         for (; k < K; ++k) {
             amax = std::max(amax, std::fabs(x[k]));
+        }
+        if (!std::isfinite(amax)) {
+            return false;
         }
         const float scale = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
         const float inv   = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
@@ -179,6 +189,7 @@ static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, floa
             q[k] = (int8_t) std::clamp(v, -127, 127);
         }
     }
+    return true;
 }
 
 static void ggml_bnns_apply_scales_neon(float * y, const float * x_scales, const float * w_scales, int64_t M, int64_t N) {
@@ -201,7 +212,8 @@ static uint64_t ggml_bnns_sample_hash(const void * ptr, size_t nbytes) {
     const uint8_t * b = (const uint8_t *) ptr;
     uint64_t h = 14695981039346656037ULL ^ (uint64_t) nbytes;
     if (!b || nbytes < 8) return h;
-    const size_t offs[5] = { 0, nbytes / 4, nbytes / 2, (3 * nbytes) / 4, nbytes - 8 };
+    const size_t max_off = nbytes - 8;
+    const size_t offs[5] = { 0, std::min(nbytes / 4, max_off), std::min(nbytes / 2, max_off), std::min((3 * nbytes) / 4, max_off), max_off };
     for (size_t off : offs) {
         uint64_t w = 0;
         std::memcpy(&w, b + off, 8);
@@ -231,27 +243,49 @@ struct ggml_bnns_i8_key_hash {
 };
 
 struct ggml_bnns_i8_entry {
-    ggml_bnns_i8_key   key;
-    BNNSFilter         filter = nullptr;
-    std::vector<float> w_scales;
-    size_t             est_bytes = 0;
+    ggml_bnns_i8_key    key;
+    BNNSFilter          filter = nullptr;
+    std::vector<int8_t> w_i8; // kept alive defensively for the lifetime of filter
+    std::vector<float>  w_scales;
+    size_t              est_bytes = 0;
+    std::mutex          exec_mtx;
+
+    ~ggml_bnns_i8_entry() {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        if (filter) BNNSFilterDestroy(filter);
+        #pragma clang diagnostic pop
+    }
 };
 
 struct ggml_bnns_i8_cache {
     std::mutex mtx;
-    std::list<ggml_bnns_i8_entry> lru;
-    std::unordered_map<ggml_bnns_i8_key, std::list<ggml_bnns_i8_entry>::iterator, ggml_bnns_i8_key_hash> map;
+    std::list<std::shared_ptr<ggml_bnns_i8_entry>> lru;
+    std::unordered_map<ggml_bnns_i8_key, std::list<std::shared_ptr<ggml_bnns_i8_entry>>::iterator, ggml_bnns_i8_key_hash> map;
     size_t total_bytes = 0;
 
-    ~ggml_bnns_i8_cache() {
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        for (auto & e : lru) {
-            if (e.filter) BNNSFilterDestroy(e.filter);
+    static void on_host_buffer_free(const void * base, size_t size);
+
+    ggml_bnns_i8_cache() {
+        ggml_backend_register_host_buffer_free_hook(&ggml_bnns_i8_cache::on_host_buffer_free);
+    }
+
+    void unregister_range(const void * base, size_t size) {
+        if (!base || size == 0) return;
+        const uintptr_t lo = (uintptr_t) base;
+        const uintptr_t hi = lo + size;
+        std::lock_guard<std::mutex> lock(mtx);
+        for (auto it = lru.begin(); it != lru.end(); ) {
+            const uintptr_t addr = (uintptr_t) (*it)->key.data;
+            if (addr >= lo && addr < hi) {
+                const size_t eb = (*it)->est_bytes;
+                total_bytes = (total_bytes >= eb) ? (total_bytes - eb) : 0;
+                map.erase((*it)->key);
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
         }
-        #pragma clang diagnostic pop
-        lru.clear();
-        map.clear();
     }
 
     bool mul_mat(const struct ggml_tensor * src0, const float * x_f32, float * y_f32, int64_t M) {
@@ -260,34 +294,39 @@ struct ggml_bnns_i8_cache {
         const size_t src_bytes = ggml_nbytes(src0);
         const ggml_bnns_i8_key key { src0->data, K, N, src0->type, ggml_bnns_sample_hash(src0->data, src_bytes) };
 
-        std::lock_guard<std::mutex> lock(mtx);
-        auto it = map.find(key);
-        if (it == map.end()) {
-            const auto & cfg = ggml_bnns_i8_get_cfg();
-            const size_t est = (size_t) K * (size_t) N;
-            if (est > cfg.max_bytes) return false;
-            while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + est > cfg.max_bytes)) {
-                auto & victim = lru.back();
-                #pragma clang diagnostic push
-                #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                if (victim.filter) BNNSFilterDestroy(victim.filter);
-                #pragma clang diagnostic pop
-                total_bytes -= victim.est_bytes;
-                map.erase(victim.key);
-                lru.pop_back();
+        std::shared_ptr<ggml_bnns_i8_entry> entry;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            auto it = map.find(key);
+            if (it != map.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                entry = *it->second;
             }
+        }
 
-            std::vector<int8_t> w_i8((size_t) N * (size_t) K);
-            std::vector<float>  w_sc((size_t) N);
+        if (!entry) {
+            const auto & cfg = ggml_bnns_i8_get_cfg();
+            const size_t est = 2ULL * (size_t) K * (size_t) N;
+            if (est > cfg.max_bytes) return false;
+
+            auto built = std::make_shared<ggml_bnns_i8_entry>();
+            built->key = key;
+            built->est_bytes = est;
+            built->w_i8.resize((size_t) N * (size_t) K);
+            built->w_scales.resize((size_t) N);
             if (src0->type == GGML_TYPE_F32) {
-                ggml_bnns_quant_f32_to_i8_neon((const float *) src0->data, w_i8.data(), w_sc.data(), N, K);
+                if (!ggml_bnns_quant_f32_to_i8_neon((const float *) src0->data, built->w_i8.data(), built->w_scales.data(), N, K)) {
+                    return false;
+                }
             } else {
                 const auto * traits = ggml_get_type_traits(src0->type);
                 if (!traits || !traits->to_float) return false;
                 std::vector<float> row_f32((size_t) K);
                 for (int64_t n = 0; n < N; ++n) {
                     traits->to_float((const char *) src0->data + (size_t) n * src0->nb[1], row_f32.data(), K);
-                    ggml_bnns_quant_f32_to_i8_neon(row_f32.data(), w_i8.data() + (size_t) n * K, &w_sc[(size_t) n], 1, K);
+                    if (!ggml_bnns_quant_f32_to_i8_neon(row_f32.data(), built->w_i8.data() + (size_t) n * K, &built->w_scales[(size_t) n], 1, K)) {
+                        return false;
+                    }
                 }
             }
 
@@ -305,7 +344,7 @@ struct ggml_bnns_i8_cache {
             fc.w_desc.size[1]   = (size_t) N;
             fc.w_desc.stride[0] = 1;
             fc.w_desc.stride[1] = (size_t) K;
-            fc.w_desc.data      = w_i8.data();
+            fc.w_desc.data      = built->w_i8.data();
             fc.w_desc.data_type = BNNSDataTypeInt8;
             fc.w_desc.data_scale = 1.0f;
 
@@ -316,37 +355,48 @@ struct ggml_bnns_i8_cache {
             fc.o_desc.data_scale = 1.0f;
             fc.activation.function = BNNSActivationFunctionIdentity;
 
-            BNNSFilter flt = BNNSFilterCreateLayerFullyConnected(&fc, nullptr);
+            built->filter = BNNSFilterCreateLayerFullyConnected(&fc, nullptr);
             #pragma clang diagnostic pop
-            if (!flt) return false;
+            if (!built->filter) return false;
 
-            ggml_bnns_i8_entry entry;
-            entry.key       = key;
-            entry.filter    = flt;
-            entry.w_scales  = std::move(w_sc);
-            entry.est_bytes = est;
-            lru.push_front(std::move(entry));
-            map[key] = lru.begin();
-            total_bytes += est;
-            it = map.find(key);
-        } else {
-            lru.splice(lru.begin(), lru, it->second);
+            std::lock_guard<std::mutex> lock(mtx);
+            auto it = map.find(key);
+            if (it != map.end()) {
+                lru.splice(lru.begin(), lru, it->second);
+                entry = *it->second;
+            } else {
+                while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + est > cfg.max_bytes)) {
+                    auto victim = lru.back();
+                    total_bytes = (total_bytes >= victim->est_bytes) ? (total_bytes - victim->est_bytes) : 0;
+                    map.erase(victim->key);
+                    lru.pop_back();
+                }
+                lru.push_front(built);
+                map[key] = lru.begin();
+                total_bytes += est;
+                entry = built;
+            }
         }
 
-        auto & entry = *it->second;
         thread_local std::vector<int8_t> tl_x_i8;
         thread_local std::vector<float>  tl_x_sc;
         tl_x_i8.resize((size_t) M * (size_t) K);
         tl_x_sc.resize((size_t) M);
-        ggml_bnns_quant_f32_to_i8_neon(x_f32, tl_x_i8.data(), tl_x_sc.data(), M, K);
+        if (!ggml_bnns_quant_f32_to_i8_neon(x_f32, tl_x_i8.data(), tl_x_sc.data(), M, K)) {
+            return false;
+        }
 
-        #pragma clang diagnostic push
-        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        const int rc = BNNSFilterApplyBatch(entry.filter, (size_t) M, tl_x_i8.data(), (size_t) K, y_f32, (size_t) N);
-        #pragma clang diagnostic pop
+        int rc = -1;
+        {
+            std::lock_guard<std::mutex> exec_lk(entry->exec_mtx);
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            rc = BNNSFilterApplyBatch(entry->filter, (size_t) M, tl_x_i8.data(), (size_t) K, y_f32, (size_t) N);
+            #pragma clang diagnostic pop
+        }
         if (rc != 0) return false;
 
-        ggml_bnns_apply_scales_neon(y_f32, tl_x_sc.data(), entry.w_scales.data(), M, N);
+        ggml_bnns_apply_scales_neon(y_f32, tl_x_sc.data(), entry->w_scales.data(), M, N);
         return true;
     }
 };
@@ -354,6 +404,10 @@ struct ggml_bnns_i8_cache {
 static ggml_bnns_i8_cache & ggml_bnns_i8_get_cache() {
     static ggml_bnns_i8_cache cache;
     return cache;
+}
+
+void ggml_bnns_i8_cache::on_host_buffer_free(const void * base, size_t size) {
+    ggml_bnns_i8_get_cache().unregister_range(base, size);
 }
 #endif
 
@@ -826,6 +880,11 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
 
 #if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
             if (ggml_bnns_graph_eligible(op) || ggml_bnns_i8_eligible(op)) {
+                return true;
+            }
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+            if (ggml_ane_blas_get_cfg().dflash2_en > 0 && ggml_ane_blas_eligible_dflash2(op)) {
                 return true;
             }
 #endif

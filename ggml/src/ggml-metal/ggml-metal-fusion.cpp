@@ -1646,8 +1646,14 @@ static bool ggml_metal_fusion_check_mul_mat_dualpipe_swiglu(
     if (x->nb[0] != sizeof(float) || !ggml_is_contiguous(glu)) {
         return false;
     }
-    // Prefill batch (ne11 >= 9) — disjoint from few-row MMA (2 <= ne11 <= 8)
-    if (x->ne[1] <= 8 || x->ne[2] != 1 || x->ne[3] != 1 || w0->ne[2] != 1 || w0->ne[3] != 1) {
+    // Enforce contiguous inner weight stride & 16-byte float4 / 8-byte half4 alignment required by MSL loads
+    if (w0->nb[0] != ggml_type_size(w0->type) ||
+        (w0->nb[1] & 7) != 0 || ((uintptr_t) w0->data & 7) != 0 || ((uintptr_t) w1->data & 7) != 0 ||
+        (x->nb[1] & 15) != 0 || ((uintptr_t) x->data & 15) != 0) {
+        return false;
+    }
+    // Prefill batch (ne11 > 16) — strictly disjoint from few-row MMA (GGML_METAL_MMA_ROWS_MAX = 16)
+    if (x->ne[1] <= 16 || x->ne[2] != 1 || x->ne[3] != 1 || w0->ne[2] != 1 || w0->ne[3] != 1) {
         return false;
     }
     if (w0->ne[0] < 64 || (w0->ne[0] % 32) != 0) {

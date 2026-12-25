@@ -10,6 +10,7 @@
 #include <array>
 #include <cinttypes>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <future>
 #include <regex>
@@ -1873,7 +1874,7 @@ bool llama_model_loader::load_all_data(
     // while keeping lazy tensors (e.g. 11.5 GiB PLE) on demand-paged mmap!
     std::unordered_set<ggml_tensor *> mtlio_loaded;
     const char * mtlio_en_env = std::getenv("LLAMA_METAL_MTLIO");
-    const bool mtlio_allow = !(mtlio_en_env && mtlio_en_env[0] != '\0' && std::atoi(mtlio_en_env) == 0);
+    const bool mtlio_allow = (mtlio_en_env && mtlio_en_env[0] != '\0' && std::atoi(mtlio_en_env) != 0);
     if (!use_mmap && !check_tensors && mtlio_allow) {
         using mtlio_load_fn_t = bool (*)(ggml_backend_buffer_t, const char *, struct ggml_tensor * const *, const uint64_t *, size_t);
         struct mtlio_group {

@@ -87,6 +87,7 @@ void ggml_metal_encoder_set_pipeline(ggml_metal_encoder_t encoder, struct ggml_m
 void ggml_metal_encoder_set_bytes (ggml_metal_encoder_t encoder, void * data, size_t size, int idx);
 void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_metal_buffer_id buffer, int idx);
 void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx);
+void ggml_metal_encoder_set_texture_retained(ggml_metal_encoder_t encoder, void * texture, int idx);
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx);
 
@@ -491,7 +492,9 @@ void   ggml_metal_buffer_clear        (ggml_metal_buffer_t buf, uint8_t value);
 //
 struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, const struct ggml_tensor * t);
 
-// Patch 0100: Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) Blit-populated texture cache
+// Patch 0100/0109: Hardware MTLTextureCompressionTypeLossless (RGBA32Uint) Blit-populated texture cache.
+// Returns a +1 retained texture handle; transfer ownership to ggml_metal_encoder_set_texture_retained()
+// or release via ggml_metal_device_lossless_tex_release().
 void * ggml_metal_device_lossless_tex_acquire(
         ggml_metal_device_t dev,
         struct ggml_metal_buffer_id src0,
@@ -499,6 +502,7 @@ void * ggml_metal_device_lossless_tex_acquire(
         uint32_t N,
         enum ggml_type type,
         uint64_t content_hash);
+void ggml_metal_device_lossless_tex_release(void * texture);
 
 // Patch 0101: Uncached Metal 3 MTLIO cold file read directly into a page-aligned host/shared GPU buffer
 bool ggml_metal_device_read_file_uncached(

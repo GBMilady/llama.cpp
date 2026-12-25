@@ -36,11 +36,23 @@ bool mtmd_apple_hw_resize_rgb(
 
 // Direct zero-copy IOSurfaceRef (32BGRA or 420v/420f NV12) -> RGB888 hardware resize via MSR16 / MSR_ASE_CORE
 // with coded-space scaling (DisablePseudoLinearScaling=@YES by default for PyTorch/PIL VLM parity),
-// optional single-pass IosaColorManager 3x128-bin hardware ROI histogram (out_hist384 != nullptr;
-// roi_x/y/w/h are in first-pass output coordinates, or 0 for full frame), optional YCbCr-only NV12
+// optional final-pass IosaColorManager 3x128-bin hardware ROI histogram (out_hist384 != nullptr;
+// roi_x/y/w/h are in final dst_w x dst_h output coordinates, or 0 for full frame), optional YCbCr-only NV12
 // hardware enhancement + denoise (enhance_nv12 == true, ignored safely on BGRA), and optional D4
-// hardware geometry Transform (0..7: bit0=HFlip, bit1=VFlip, bit2=90degCW transpose).
+// hardware geometry Transform matching AppleM2ScalerCSC kIOSurfaceAcceleratorSymmetricTransformKey:
+//   0 = Identity, 1 (bit0) = VFlip, 2 (bit1) = HFlip, 3 = Rot180,
+//   4 (bit2) = Rot90CW, 5 = AntiTranspose, 6 = Transpose, 7 = Rot270CW.
 // src_iosurface is an IOSurfaceRef passed as void* to keep C++ headers Objective-C-free.
+enum mtmd_apple_hw_transform {
+    MTMD_APPLE_HW_TRANSFORM_IDENTITY      = 0,
+    MTMD_APPLE_HW_TRANSFORM_VFLIP         = 1,
+    MTMD_APPLE_HW_TRANSFORM_HFLIP         = 2,
+    MTMD_APPLE_HW_TRANSFORM_ROT180        = 3,
+    MTMD_APPLE_HW_TRANSFORM_ROT90_CW      = 4,
+    MTMD_APPLE_HW_TRANSFORM_ANTITRANSPOSE = 5,
+    MTMD_APPLE_HW_TRANSFORM_TRANSPOSE     = 6,
+    MTMD_APPLE_HW_TRANSFORM_ROT270_CW     = 7,
+};
 bool mtmd_apple_hw_resize_iosurface_to_rgb(
     void * src_iosurface,
     int dst_w,
@@ -60,6 +72,8 @@ bool mtmd_apple_hw_resize_iosurface_to_rgb(
 // (pass wait_mach_port=0 / signal_mach_port=0 to omit wait or signal; if both equal, uses single
 // SharedEventSrcRef Wait+Signal). Executes single-pass resize/format-convert/D4-transform with
 // coded-space DisablePseudoLinearScaling=@YES and upscale-scoped MSR_ASE_CORE.
+// IMPORTANT: SharedEventSrcWait blocks the calling thread synchronously inside the scaler driver until
+// wait_val signals; any Metal command buffer that signals wait_val MUST already be committed before calling!
 bool mtmd_apple_hw_transfer_iosurface_fence(
     void * src_iosurface,
     void * dst_iosurface,

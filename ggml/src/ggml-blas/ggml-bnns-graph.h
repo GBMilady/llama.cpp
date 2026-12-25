@@ -2,13 +2,15 @@
 
 #include "ggml.h"
 
-#include <cstdint>
+#include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Patch 0108: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime (stock macOS 14+ via dlsym).
+// Patch 0108/0109: Dynamic Accelerate BNNSGraph MIL 1.3 AMX compiler & runtime
+// (macOS 15.0+ public SDK; pre-shipped libBNNS.dylib symbols resolved via dlsym when present).
 // Opt-in via GGML_BLAS_BNNS_GRAPH=1 (FP16 default, GGML_BLAS_BNNS_GRAPH_FP32=1 for FP32).
 // Compiles pre-packed BLOBFILE v2 MIL 1.3 graphs in ~2.7-3.6 ms with zero CoreML/ANE/GPU residency.
 

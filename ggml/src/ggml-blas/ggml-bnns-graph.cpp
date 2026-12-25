@@ -1,4 +1,5 @@
 #include "ggml-bnns-graph.h"
+#include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 
 #if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
@@ -124,7 +125,8 @@ static uint64_t bg_sample_hash(const void * ptr, size_t nbytes) {
     if (!b || nbytes < 8) {
         return h;
     }
-    const size_t offs[5] = { 0, nbytes / 4, nbytes / 2, (3 * nbytes) / 4, nbytes - 8 };
+    const size_t max_off = nbytes - 8;
+    const size_t offs[5] = { 0, std::min(nbytes / 4, max_off), std::min(nbytes / 2, max_off), std::min((3 * nbytes) / 4, max_off), max_off };
     for (size_t off : offs) {
         uint64_t w = 0;
         std::memcpy(&w, b + off, 8);
@@ -132,6 +134,16 @@ static uint64_t bg_sample_hash(const void * ptr, size_t nbytes) {
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+static int64_t bg_bucket_m(int64_t M, int64_t tile_m) {
+    if (M <= 1) return 1;
+    if (M >= tile_m) return tile_m;
+    // Bucket variable prefill batch sizes to {32, 64, 128, 256} so server prompt lengths
+    // never thrash MIL compilation; execute_entry_chunk zero-pads tail rows cleanly.
+    int64_t b = 32;
+    while (b < M && b < tile_m) b <<= 1;
+    return std::min(b, tile_m);
 }
 
 static void f32_to_f16_neon(const float * src, __fp16 * dst, size_t n) {
@@ -402,9 +414,40 @@ struct bg_lru_cache_t {
     std::unordered_map<bg_cache_key_t, std::list<std::shared_ptr<bg_entry_t>>::iterator, bg_cache_key_hash_t> map;
     size_t total_bytes = 0;
 
+    static size_t entry_bytes(const bg_entry_t & e) {
+        return e.ir_bytes + e.ws_size;
+    }
+
+    static bool ptr_in_range(const void * p, uintptr_t lo, uintptr_t hi) {
+        if (!p) return false;
+        const uintptr_t addr = (uintptr_t) p;
+        return addr >= lo && addr < hi;
+    }
+
+    static void on_host_buffer_free(const void * base, size_t size);
+
     bg_lru_cache_t() {
         // Ensure get_api() static is constructed before get_cache() so it outlives cache destruction.
         (void) get_api();
+        ggml_backend_register_host_buffer_free_hook(&bg_lru_cache_t::on_host_buffer_free);
+    }
+
+    void unregister_range(const void * base, size_t size) {
+        if (!base || size == 0) return;
+        const uintptr_t lo = (uintptr_t) base;
+        const uintptr_t hi = lo + size;
+        std::lock_guard<std::mutex> lock(mtx);
+        for (auto it = lru.begin(); it != lru.end(); ) {
+            const auto & k = (*it)->key;
+            if (ptr_in_range(k.p0, lo, hi) || ptr_in_range(k.p1, lo, hi) || ptr_in_range(k.p2, lo, hi)) {
+                const size_t eb = entry_bytes(**it);
+                total_bytes = (total_bytes >= eb) ? (total_bytes - eb) : 0;
+                map.erase(k);
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     std::shared_ptr<bg_entry_t> lookup(const bg_cache_key_t & key) {
@@ -417,21 +460,26 @@ struct bg_lru_cache_t {
 
     std::shared_ptr<bg_entry_t> insert_or_get(const bg_cache_key_t & key, std::shared_ptr<bg_entry_t> entry) {
         const auto & cfg = get_cfg();
+        const size_t eb = entry_bytes(*entry);
+        if (eb > cfg.max_bytes) {
+            return entry; // execute uncached rather than blowing budget
+        }
         std::lock_guard<std::mutex> lock(mtx);
         auto it = map.find(key);
         if (it != map.end()) {
             lru.splice(lru.begin(), lru, it->second);
             return *it->second;
         }
-        while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + entry->ir_bytes > cfg.max_bytes)) {
+        while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + eb > cfg.max_bytes)) {
             auto victim = lru.back();
-            total_bytes = (total_bytes >= victim->ir_bytes) ? (total_bytes - victim->ir_bytes) : 0;
+            const size_t vb = entry_bytes(*victim);
+            total_bytes = (total_bytes >= vb) ? (total_bytes - vb) : 0;
             map.erase(victim->key);
             lru.pop_back();
         }
         lru.push_front(entry);
         map[key] = lru.begin();
-        total_bytes += entry->ir_bytes;
+        total_bytes += eb;
         return entry;
     }
 };
@@ -439,6 +487,10 @@ struct bg_lru_cache_t {
 static bg_lru_cache_t & get_cache() {
     static bg_lru_cache_t cache;
     return cache;
+}
+
+void bg_lru_cache_t::on_host_buffer_free(const void * base, size_t size) {
+    get_cache().unregister_range(base, size);
 }
 
 static bool execute_entry_chunk(
@@ -494,6 +546,10 @@ static bool execute_entry_chunk(
         const int rc = api.ctxExecute(entry->ctx, nullptr, 2, args, entry->ws ? entry->ws_size : 0, entry->ws);
         if (rc != 0) return false;
         f16_to_f32_neon(tl_y16.data(), y_f32, y_elems_act);
+        // Guard against FP16 overflow/NaN so caller transparently falls back to FP32 cblas_sgemm
+        for (size_t i = 0; i < y_elems_act; ++i) {
+            if (!std::isfinite(y_f32[i])) return false;
+        }
         return true;
     }
 }
@@ -516,6 +572,12 @@ bool ggml_bnns_graph_eligible(const struct ggml_tensor * op) {
     const auto * s1 = op->src[1];
     if (op->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
     if (!bg_type_ok(s0->type)) return false;
+    if (s0->op != GGML_OP_NONE || (s0->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) != 0 || s0->view_src != nullptr) {
+        return false;
+    }
+    if (s0->buffer && ggml_backend_buffer_get_usage(s0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return false;
+    }
     if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) return false;
     if (s0->ne[0] < 512 || s0->ne[1] < 512) return false;
     // BNNSGraph FP16 AMX excels at M==1 (0.013 ms / 648 GF/s) and M>=32 (1.8-2.58 TF/s);
@@ -535,14 +597,14 @@ bool ggml_bnns_graph_mul_mat_f32(
     int64_t                    M
 ) {
     if (!ggml_bnns_graph_enabled() || !src0 || !x_f32 || !y_f32 || M < 1) return false;
-    if (!bg_type_ok(src0->type)) return false;
+    if (!bg_type_ok(src0->type) || !ggml_is_contiguous(src0) || src0->ne[2] != 1 || src0->ne[3] != 1) return false;
 
     const auto & cfg = get_cfg();
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
     if (K < 512 || N < 512) return false;
 
-    const int64_t M_graph = (M > cfg.tile_m) ? cfg.tile_m : M;
+    const int64_t M_graph = bg_bucket_m(M, cfg.tile_m);
     const uint64_t h = bg_sample_hash(src0->data, ggml_nbytes(src0)) ^ ((uint64_t) src0->type << 52);
     const bg_cache_key_t key { 0u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), src0->data, nullptr, nullptr, K, N, M_graph, h };
 
@@ -601,6 +663,12 @@ bool ggml_bnns_graph_swiglu_f32(
     if (!bg_type_ok(w_gate->type) || !bg_type_ok(w_up->type) || !bg_type_ok(w_down->type)) {
         return false;
     }
+    if (!ggml_is_contiguous(w_gate) || !ggml_is_contiguous(w_up) || !ggml_is_contiguous(w_down) ||
+        w_gate->ne[2] != 1 || w_gate->ne[3] != 1 ||
+        w_up->ne[2]   != 1 || w_up->ne[3]   != 1 ||
+        w_down->ne[2] != 1 || w_down->ne[3] != 1) {
+        return false;
+    }
     const int64_t D = w_gate->ne[0];
     const int64_t H = w_gate->ne[1];
     if (w_up->ne[0] != D || w_up->ne[1] != H || w_down->ne[0] != H || w_down->ne[1] != D) {
@@ -609,10 +677,12 @@ bool ggml_bnns_graph_swiglu_f32(
     if (D < 256 || H < 256) return false;
 
     const auto & cfg = get_cfg();
-    const int64_t M_graph = (M > cfg.tile_m) ? cfg.tile_m : M;
+    const int64_t M_graph = bg_bucket_m(M, cfg.tile_m);
+    const uint64_t type_mix = ((uint64_t) w_gate->type << 48) ^ ((uint64_t) w_up->type << 54) ^ ((uint64_t) w_down->type << 59);
     const uint64_t h = bg_sample_hash(w_gate->data, ggml_nbytes(w_gate)) ^
                        (bg_sample_hash(w_up->data, ggml_nbytes(w_up)) << 1) ^
-                       (bg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2);
+                       (bg_sample_hash(w_down->data, ggml_nbytes(w_down)) << 2) ^
+                       type_mix;
     const bg_cache_key_t key { 1u, (uint8_t) (cfg.use_fp32 ? 1u : 0u), w_gate->data, w_up->data, w_down->data, D, H, M_graph, h };
 
     auto entry = get_cache().lookup(key);

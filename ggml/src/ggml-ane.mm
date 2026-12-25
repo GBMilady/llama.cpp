@@ -21,20 +21,43 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <sys/file.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace {
+
+struct AneCompileFlock {
+    int fd = -1;
+    AneCompileFlock() {
+        @autoreleasepool {
+            NSString * lp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"ggml_ane_compile.lock"];
+            fd = ::open(lp.UTF8String, O_CREAT | O_RDWR, 0600);
+            if (fd >= 0) {
+                while (::flock(fd, LOCK_EX) < 0 && errno == EINTR) {}
+            }
+        }
+    }
+    ~AneCompileFlock() {
+        if (fd >= 0) {
+            ::flock(fd, LOCK_UN);
+            ::close(fd);
+        }
+    }
+};
 
 static inline double ane_now_us() {
     using clock = std::chrono::steady_clock;
@@ -85,6 +108,8 @@ struct AneRuntime {
     std::atomic<bool>     load_broken{false};
     std::atomic<uint64_t> use_clock{1};
     std::atomic<int>      hw_inflight{0};
+    std::mutex            hw_inflight_mtx;
+    std::condition_variable hw_inflight_cv;
 
     dispatch_queue_t async_q = nullptr;
 
@@ -344,12 +369,23 @@ static PackedWeightSlice ane_pack_weight_slice(
     });
 
     const size_t n_samp = std::min<size_t>(n, 32768);
-    const size_t stride = std::max<size_t>(1, n / n_samp);
+    // Force odd stride so power-of-2 (M, K) shapes never alias onto a single input column
+    size_t stride = std::max<size_t>(1, n / n_samp);
+    if (stride > 1 && (stride & 1u) == 0) stride |= 1u;
+    const float sparse_sth = is_p16_sparse ? ane_rt().sparse_thresh : 0.0f;
     std::vector<float> samp;
     samp.reserve(n_samp);
     for (size_t idx = 0; idx < n && samp.size() < n_samp; idx += stride) {
         const size_t r = idx / (size_t) K;
-        samp.push_back(std::clamp(W_f32[idx] * is_ptr[r], -1.0f, 1.0f));
+        const float wn = std::clamp(W_f32[idx] * is_ptr[r], -1.0f, 1.0f);
+        if (is_p16_sparse && std::fabs(wn) <= sparse_sth) continue;
+        samp.push_back(wn);
+    }
+    if (samp.empty()) {
+        for (size_t idx = 0; idx < n && samp.size() < n_samp; idx += stride) {
+            const size_t r = idx / (size_t) K;
+            samp.push_back(std::clamp(W_f32[idx] * is_ptr[r], -1.0f, 1.0f));
+        }
     }
     std::sort(samp.begin(), samp.end());
 
@@ -520,15 +556,17 @@ struct AneBundle {
     std::vector<float>              in_bias_val;     // optional per-procedure K+1 bias channel constant
     std::vector<std::vector<float>> out_bias;        // optional per-procedure FP32 output bias added on unpack
     std::atomic<uint64_t>           last_used{0};
+    std::atomic<int>                hw_inflight{0};  // active async/HW-event requests; prevents mid-flight LRU unload
+    bool                            allow_cache_map = true;
     std::mutex                      eval_mtx;
 
     void map_reqs_locked() {
         auto & rt = ane_rt();
-        // H11ANEIn hardware invariant (verified live on T6030): mapIOSurfacesWithRequest:cacheInference:YES
-        // binds the loaded model to a single (procedureIndex, in_surface, out_surface) tuple; any other
-        // procedureIndex or second IOSurface slot returns status=0x2:statusType=0x9. Therefore only map
-        // single-procedure bundles (reqs.size() == 1) when using the single-slot sync path.
-        if (!rt.cache_inference || !loaded.load(std::memory_order_acquire) || model == nil || reqs.size() != 1) {
+        // H11ANEIn hardware invariant: mapIOSurfacesWithRequest:cacheInference:YES binds the loaded model
+        // to a single (procedureIndex, in_surface, out_surface) tuple; any other procedureIndex, second
+        // IOSurface slot, or FWToFWSignal SharedEvent request returns status=0x2:0x9 / 0xf:0x9 even after
+        // unmapping. Only map single-procedure sync-only bundles with allow_cache_map == true.
+        if (!allow_cache_map || !rt.cache_inference || !loaded.load(std::memory_order_acquire) || model == nil || reqs.size() != 1) {
             return;
         }
         if (![model respondsToSelector:@selector(mapIOSurfacesWithRequest:cacheInference:error:)]) {
@@ -551,11 +589,15 @@ struct AneBundle {
         }
     }
 
-    void unmap_reqs_locked() {
-        if (model == nil || reqs.empty() || req_mapped.empty()) return;
+    bool unmap_reqs_locked() {
+        if (model == nil || reqs.empty() || req_mapped.empty()) return true;
+        bool any_mapped = false;
+        for (size_t k = 0; k < req_mapped.size(); ++k) {
+            if (req_mapped[k]) { any_mapped = true; break; }
+        }
+        if (!any_mapped) return true;
         if (![model respondsToSelector:@selector(unmapIOSurfacesWithRequest:)]) {
-            std::fill(req_mapped.begin(), req_mapped.end(), 0);
-            return;
+            return false;
         }
         @autoreleasepool {
             for (size_t k = 0; k < reqs.size() && k < req_mapped.size(); ++k) {
@@ -566,6 +608,7 @@ struct AneBundle {
                 }
             }
         }
+        return true;
     }
 
     void unload_locked() {
@@ -636,15 +679,22 @@ static bool ane_ensure_loaded(const std::shared_ptr<AneBundle> & bundle) {
             }
 
             while ((int) live.size() >= rt.max_loaded) {
-                auto victim_it = std::min_element(live.begin(), live.end(),
-                    [](const auto & a, const auto & b) {
-                        return a->last_used.load(std::memory_order_relaxed) < b->last_used.load(std::memory_order_relaxed);
-                    });
+                auto victim_it = live.end();
+                for (auto it = live.begin(); it != live.end(); ++it) {
+                    if ((*it).get() == bundle.get()) continue;
+                    // Never evict a bundle with active async / SharedEvent hardware requests in flight!
+                    if ((*it)->hw_inflight.load(std::memory_order_acquire) > 0) continue;
+                    if (victim_it == live.end() ||
+                        (*it)->last_used.load(std::memory_order_relaxed) < (*victim_it)->last_used.load(std::memory_order_relaxed)) {
+                        victim_it = it;
+                    }
+                }
+                if (victim_it == live.end()) {
+                    return false; // all loaded slots actively leased in flight; fail closed
+                }
                 auto victim = *victim_it;
                 live.erase(victim_it);
-                if (victim.get() != bundle.get()) {
-                    victims.push_back(std::move(victim));
-                }
+                victims.push_back(std::move(victim));
             }
 
             if (victims.empty()) {
@@ -875,12 +925,17 @@ static std::shared_ptr<AneBundle> ane_compile_bundle(
 
         {
             std::lock_guard<std::mutex> clk(g_compile_mtx);
+            AneCompileFlock flk;
             NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
             NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
             NSFileManager * fm = [NSFileManager defaultManager];
-            [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
-            [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
-            [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
+            BOOL dir_ok = [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
+            BOOL w1_ok  = dir_ok && [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
+            BOOL w2_ok  = w1_ok  && [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
+            if (!w2_ok) {
+                [fm removeItemAtPath:td error:nil];
+                return nullptr;
+            }
 
             BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
                 model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
@@ -1111,7 +1166,7 @@ static bool ane_eval_tiles_locked(
     const int64_t n_tiles = (n_tokens + w_tile - 1) / w_tile;
     const bool can_pipe = (n_tiles >= 2) && rt.async_pipe && slots_ready &&
                           b.shared_ev != nil && rt.cls_ane_evs != Nil && rt.cls_ane_sig != Nil &&
-                          rt.key_disable_fences != nil;
+                          rt.key_disable_fences != nil && rt.key_fw_to_fw != nil;
 
     auto pack_tile = [&](int slot, int64_t tile_idx, float & out_x_sc) -> bool {
         const int64_t t_off = tile_idx * (int64_t) w_tile;
@@ -1202,9 +1257,10 @@ static bool ane_eval_tiles_locked(
             out_x_sc = 1.0f;
             inv_x_sc = b.in_fixed_scale[(size_t) proc_idx];
         } else if (b.mode == GGML_ANE_MODE_INT8_W8A16) {
-            // Scale |x_f16| <= 1.0 so Int8 weight * FP16 activation never overflows FP16 output
+            // Scale |x_f16| <= 0.125 (exact power-of-2 FP16 exponent shift: 0 precision loss, 8x headroom
+            // below FP16 65504 output ceiling for large-K ViT projections)
             const float raw_sc = ane_compute_tile_scale(x_tile, (size_t) nt * (size_t) K); // mx / 16.0
-            out_x_sc = raw_sc * 16.0f;
+            out_x_sc = raw_sc * 128.0f;
             if (out_x_sc <= 1e-12f) out_x_sc = 1.0f;
             inv_x_sc = 1.0f / out_x_sc;
         } else {
@@ -1262,27 +1318,43 @@ static bool ane_eval_tiles_locked(
 
     if (!ane_ensure_loaded(bundle)) return false;
     // If this single-procedure bundle had slot 0 pinned via cacheInference:YES, unmap before
-    // submitting 2-slot async requests (otherwise slot 1 fails with H11ANEIn status=0x2:0x9).
+    // submitting multi-slot async requests; fall back to sync if unmapping is unsupported.
     if (!b.req_mapped.empty() && b.req_mapped[0]) {
-        b.unmap_reqs_locked();
+        if (!b.unmap_reqs_locked()) {
+            for (int64_t ti = 0; ti < n_tiles; ++ti) {
+                float x_sc = 1.0f;
+                if (!pack_tile(0, ti, x_sc)) return false;
+                if (!ane_eval_proc(bundle, proc_idx)) return false;
+                if (!unpack_tile(0, ti, x_sc)) return false;
+            }
+            return true;
+        }
     }
 
     @autoreleasepool {
-        NSDictionary * opts = rt.key_fw_to_fw
-            ? @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES }
-            : @{ rt.key_disable_fences: @YES };
+        NSDictionary * opts = @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES };
 
         struct AneAsyncState {
-            std::atomic<int> done{0};
-            std::atomic<int> err{0};
+            std::shared_ptr<AneBundle> keep_bundle;
+            NSMutableArray           * keep_reqs = nil;
+            std::atomic<int>           done{0};
+            std::atomic<int>           err{0};
         };
         auto st = std::make_shared<AneAsyncState>();
+        st->keep_bundle = bundle;
+        st->keep_reqs   = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
         void (^done_cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
             if (!ok) st->err.fetch_add(1, std::memory_order_relaxed);
             st->done.fetch_add(1, std::memory_order_release);
+            st->keep_bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            auto & r = ane_rt();
+            if (r.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lk(r.hw_inflight_mtx);
+                r.hw_inflight_cv.notify_all();
+            }
+            (void) st;
         };
 
-        NSMutableArray * inflight = [NSMutableArray arrayWithCapacity:(NSUInteger) n_tiles];
         uint64_t slot_sig[AneBundle::kPipeSlots]   = { 0, 0, 0, 0 };
         int64_t  slot_tile[AneBundle::kPipeSlots]  = { -1, -1, -1, -1 };
         float    slot_scale[AneBundle::kPipeSlots] = { 1.0f, 1.0f, 1.0f, 1.0f };
@@ -1295,7 +1367,10 @@ static bool ane_eval_tiles_locked(
             BOOL w = ((BOOL(*)(id, SEL, uint64_t, uint64_t)) objc_msgSend)(
                 b.shared_ev, @selector(waitUntilSignaledValue:timeoutMS:), slot_sig[slot], 2000ULL);
             rt.eval_us.fetch_add((uint64_t) (ane_now_us() - tw0), std::memory_order_relaxed);
-            if (!w) return false;
+            if (!w) {
+                rt.load_broken.store(true, std::memory_order_release);
+                return false;
+            }
             const bool fin = unpack_tile(slot, slot_tile[slot], slot_scale[slot]);
             slot_tile[slot] = -1;
             return fin;
@@ -1326,14 +1401,21 @@ static bool ane_eval_tiles_locked(
             ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
             ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(sig_val));
             ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setCompletionHandler:), done_cb);
-            [inflight addObject:rq];
+            [st->keep_reqs addObject:rq];
 
+            b.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
+            rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
             const double ts0 = ane_now_us();
             NSError * err = nil;
             BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **)) objc_msgSend)(
                 b.model, @selector(evaluateWithQoS:options:request:error:), 21u, opts, rq, &err);
             rt.eval_us.fetch_add((uint64_t) (ane_now_us() - ts0), std::memory_order_relaxed);
             if (!ok) {
+                b.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+                if (rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(rt.hw_inflight_mtx);
+                    rt.hw_inflight_cv.notify_all();
+                }
                 if (rt.stats) {
                     GGML_LOG_WARN("[ggml-ane] async eval proc=%d tile=%lld failed: %s\n",
                                   proc_idx, (long long) ti, err ? err.localizedDescription.UTF8String : "nil");
@@ -1359,16 +1441,18 @@ static bool ane_eval_tiles_locked(
             if (!wait_and_unpack_slot(oldest)) all_ok = false;
         }
 
-        // Ensure H11ANEFrameReceiver::FrameDone callbacks finish BEFORE releasing inflight requests!
+        // Wait for H11ANEFrameReceiver::FrameDone callbacks; if any lag beyond 0.5s, latch load_broken
+        // and leave st->keep_reqs + bundle->hw_inflight retained in done_cb until callbacks actually finish!
         for (int sp = 0; sp < 100000 && st->done.load(std::memory_order_acquire) < submitted; ++sp) {
             usleep(5);
         }
         if (st->done.load(std::memory_order_acquire) < submitted) {
             all_ok = false;
             rt.load_broken.store(true, std::memory_order_release);
+        } else {
+            [st->keep_reqs removeAllObjects];
         }
         if (st->err.load(std::memory_order_relaxed) != 0) all_ok = false;
-        [inflight removeAllObjects];
         return all_ok;
     }
 }
@@ -1439,7 +1523,7 @@ static void ane_flush_pending_group_for(const struct ggml_tensor * t) {
 
 static enum ggml_ane_weight_mode ane_resolve_mode(int64_t K, int64_t M, enum ggml_ane_weight_mode mode) {
     const int ovr = ane_rt().linear_mode_ovr;
-    if (ovr >= 0 && mode == GGML_ANE_MODE_AUTO) {
+    if (ovr >= 0) {
         mode = (enum ggml_ane_weight_mode) ovr;
     }
     if (mode == GGML_ANE_MODE_AUTO) {
@@ -1559,12 +1643,13 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
     @autoreleasepool {
         const double t0 = ane_now_us();
         auto bundle = std::make_shared<AneBundle>();
-        bundle->cin          = cin;
-        bundle->cout         = cout;
-        bundle->w_tile       = w_tile;
-        bundle->mode         = GGML_ANE_MODE_DENSE;
-        bundle->row_stride_b = w_tile * 2;
-        bundle->row_stride_h = w_tile;
+        bundle->cin             = cin;
+        bundle->cout            = cout;
+        bundle->w_tile          = w_tile;
+        bundle->mode            = GGML_ANE_MODE_DENSE;
+        bundle->allow_cache_map = false; // SwiGLU bundles may use FWToFWSignal SharedEvents (mapping triggers 0xf:0x9)
+        bundle->row_stride_b    = w_tile * 2;
+        bundle->row_stride_h    = w_tile;
         bundle->row_scales.resize(n_procs); // empty vectors -> scale 1.0 (exact FP16)
 
         NSData * milData = [NSData dataWithBytes:mil_text.data() length:mil_text.size()];
@@ -1579,13 +1664,18 @@ static std::shared_ptr<AneBundle> ane_compile_mil_bundle(
 
         {
             std::lock_guard<std::mutex> clk(g_compile_mtx);
+            AneCompileFlock flk;
             NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
             NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
             NSFileManager * fm = [NSFileManager defaultManager];
-            [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
+            BOOL dir_ok = [fm createDirectoryAtPath:[td stringByAppendingPathComponent:@"weights"]
                 withIntermediateDirectories:YES attributes:nil error:nil];
-            [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
-            [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
+            BOOL w1_ok  = dir_ok && [milData writeToFile:[td stringByAppendingPathComponent:@"model.mil"] atomically:YES];
+            BOOL w2_ok  = w1_ok  && [wBlob   writeToFile:[td stringByAppendingPathComponent:@"weights/w.bin"] atomically:YES];
+            if (!w2_ok) {
+                [fm removeItemAtPath:td error:nil];
+                return nullptr;
+            }
 
             NSError * err = nil;
             BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
@@ -1973,13 +2063,14 @@ static bool ane_compile_gelu_mlp_batch(
                             bool compiled = false;
                             {
                                 std::lock_guard<std::mutex> clk(g_compile_mtx);
+                                AneCompileFlock flk;
                                 NSString * hex = ((id(*)(id, SEL)) objc_msgSend)(model, @selector(hexStringIdentifier));
                                 NSString * td  = [NSTemporaryDirectory() stringByAppendingPathComponent:hex];
                                 NSFileManager * fm = [NSFileManager defaultManager];
-                                [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
-                                [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
-                                [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
-                                BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
+                                BOOL dir_ok = [fm createDirectoryAtPath:td withIntermediateDirectories:YES attributes:nil error:nil];
+                                BOOL w1_ok  = dir_ok && [pd    writeToFile:[td stringByAppendingPathComponent:@"net.plist"]   atomically:YES];
+                                BOOL w2_ok  = w1_ok  && [wData writeToFile:[td stringByAppendingPathComponent:@"weights.bin"] atomically:YES];
+                                BOOL ok = w2_ok && ((BOOL(*)(id, SEL, unsigned int, id, NSError **)) objc_msgSend)(
                                     model, @selector(compileWithQoS:options:error:), 21u, @{}, &err);
                                 if (ok) {
                                     cand->model = model;
@@ -2132,6 +2223,7 @@ void ggml_ane_unregister_tensors(
         const struct ggml_tensor * const * weights,
         size_t                             n_weights) {
     if (!weights || n_weights == 0) return;
+    ggml_ane_async_barrier();
     std::unordered_set<const struct ggml_tensor *> tset;
     std::unordered_set<const void *> dset;
     tset.reserve(n_weights * 2);
@@ -2431,6 +2523,8 @@ bool ggml_ane_swiglu_ffn_prewarm_batch(
             const auto * wu = w_ups[i];
             const auto * wd = w_downs[i];
             if (!wg || !wu || !wd) return false;
+            // SwiGLU MIL path currently emits Dense FP16 weights only; fail closed on unsupported palette/int8 modes
+            if (mode != GGML_ANE_MODE_AUTO && mode != GGML_ANE_MODE_DENSE) return false;
             if (i == 0) { K = wg->ne[0]; H = wg->ne[1]; }
             if (wg->ne[0] != K || wg->ne[1] != H || wu->ne[0] != K || wu->ne[1] != H ||
                 wd->ne[0] != H || wd->ne[1] != K) {
@@ -2567,8 +2661,11 @@ void ggml_ane_async_barrier(void) {
     if (rt.async_q && dispatch_get_specific(&g_ane_async_q_key) == nullptr) {
         dispatch_sync(rt.async_q, ^{});
     }
-    for (int sp = 0; sp < 400000 && rt.hw_inflight.load(std::memory_order_acquire) > 0; ++sp) {
-        usleep(5);
+    if (rt.hw_inflight.load(std::memory_order_acquire) > 0) {
+        std::unique_lock<std::mutex> lk(rt.hw_inflight_mtx);
+        rt.hw_inflight_cv.wait(lk, [&rt]() {
+            return rt.hw_inflight.load(std::memory_order_acquire) <= 0;
+        });
     }
 }
 
@@ -2646,10 +2743,9 @@ void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port) {
     if (!rt.available || rt.cls_shared_ev == Nil || mach_port == 0) return nullptr;
     if (![rt.cls_shared_ev instancesRespondToSelector:@selector(initWithMachPort:)]) return nullptr;
     @autoreleasepool {
-        void * raw = ((void * (*)(void *, SEL, uint32_t)) objc_msgSend)(
-            (__bridge_retained void *) [rt.cls_shared_ev alloc],
-            @selector(initWithMachPort:), mach_port);
-        return raw;
+        id alloc_obj = [rt.cls_shared_ev alloc];
+        id obj = ((id(*)(id, SEL, uint32_t)) objc_msgSend)(alloc_obj, @selector(initWithMachPort:), mach_port);
+        return obj ? (__bridge_retained void *) obj : nullptr;
     }
 }
 
@@ -2712,7 +2808,7 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
     auto & rt = ane_rt();
     if (!ggml_ane_available() || !io_ev || w_tile <= 0 ||
         rt.cls_ane_evs == Nil || rt.cls_ane_sig == Nil || rt.cls_ane_wait == Nil ||
-        rt.key_disable_fences == nil) {
+        rt.key_disable_fences == nil || rt.key_fw_to_fw == nil) {
         return false;
     }
     auto pair = ane_get_or_compile_swiglu(w_gate, w_up, w_down, w_tile, mode);
@@ -2722,12 +2818,30 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
     if (!bundle->io_in[0] || !bundle->io_out[0] || proc_idx < 0 || (size_t) proc_idx >= bundle->reqs.size()) {
         return false;
     }
-    if (!ane_ensure_loaded(bundle)) return false;
+
+    // Hold per-bundle & global hw_inflight lease across load + submit + completion so LRU eviction
+    // cannot unload this bundle between ane_ensure_loaded() and ANE completion.
+    bundle->hw_inflight.fetch_add(1, std::memory_order_acq_rel);
+    rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
+    auto release_lease = [&]() {
+        bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+        if (rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            std::lock_guard<std::mutex> lk(rt.hw_inflight_mtx);
+            rt.hw_inflight_cv.notify_all();
+        }
+    };
+
+    if (!ane_ensure_loaded(bundle)) {
+        release_lease();
+        return false;
+    }
 
     @autoreleasepool {
         std::lock_guard<std::mutex> elk(bundle->eval_mtx);
+        // Never proceed with FWToFWSignal on a cacheInference-mapped bundle (triggers 0xf:0x9 even after unmap)
         if (!bundle->req_mapped.empty() && bundle->req_mapped[0]) {
-            bundle->unmap_reqs_locked();
+            release_lease();
+            return false;
         }
         id evObj = (__bridge id) io_ev;
         id wEv = ((id(*)(id, SEL, uint64_t, id)) objc_msgSend)(
@@ -2735,49 +2849,57 @@ bool ggml_ane_swiglu_ffn_submit_hw_event(
         id sEv = ((id(*)(id, SEL, uint64_t, uint32_t, int64_t, id)) objc_msgSend)(
             (id) rt.cls_ane_sig, @selector(signalEventWithValue:symbolIndex:eventType:sharedEvent:),
             signal_val, 0u, 0LL, evObj);
-        if (!wEv || !sEv) return false;
+        if (!wEv || !sEv) { release_lease(); return false; }
         id evs = ((id(*)(id, SEL, id, id)) objc_msgSend)(
             (id) rt.cls_ane_evs, @selector(sharedEventsWithSignalEvents:waitEvents:), @[sEv], @[wEv]);
         id rq = ((id(*)(id, SEL, id, id, id, id, id, id, id)) objc_msgSend)(
             (id) rt.cls_req,
             @selector(requestWithInputs:inputIndices:outputs:outputIndices:weightsBuffer:perfStats:procedureIndex:),
             @[bundle->io_in[0]], @[@0], @[bundle->io_out[0]], @[@0], nil, nil, @(proc_idx));
-        if (!evs || !rq) return false;
+        if (!evs || !rq) { release_lease(); return false; }
 
         struct HwInflight {
             std::shared_ptr<AneBundle> keep_bundle;
             id                         keep_req = nil;
             id                         keep_ev  = nil;
+            std::atomic<bool>          finished{false};
         };
         auto st = std::make_shared<HwInflight>();
         st->keep_bundle = bundle;
         st->keep_req    = rq;
         st->keep_ev     = evObj;
 
-        rt.hw_inflight.fetch_add(1, std::memory_order_acq_rel);
         void (^cb)(BOOL, NSError *) = ^(BOOL ok, NSError *) {
-            if (!ok) {
-                ane_rt().load_broken.store(true, std::memory_order_release);
-                if (st->keep_ev != nil && [st->keep_ev respondsToSelector:@selector(setSignaledValue:)]) {
-                    ((void(*)(id, SEL, uint64_t)) objc_msgSend)(st->keep_ev, @selector(setSignaledValue:), signal_val);
+            if (!st->finished.exchange(true, std::memory_order_acq_rel)) {
+                if (!ok) {
+                    ane_rt().load_broken.store(true, std::memory_order_release);
+                    if (st->keep_ev != nil && [st->keep_ev respondsToSelector:@selector(setSignaledValue:)]) {
+                        ((void(*)(id, SEL, uint64_t)) objc_msgSend)(st->keep_ev, @selector(setSignaledValue:), signal_val);
+                    }
+                    if (on_error) on_error(userdata);
                 }
-                if (on_error) on_error(userdata);
+                st->keep_bundle->hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+                auto & r = ane_rt();
+                if (r.hw_inflight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lk(r.hw_inflight_mtx);
+                    r.hw_inflight_cv.notify_all();
+                }
             }
-            ane_rt().hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
             (void) st;
         };
         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setSharedEvents:), evs);
         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setTransactionHandle:), @(signal_val));
         ((void(*)(id, SEL, id)) objc_msgSend)(rq, @selector(setCompletionHandler:), cb);
 
-        NSDictionary * opts = rt.key_fw_to_fw
-            ? @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES }
-            : @{ rt.key_disable_fences: @YES };
+        NSDictionary * opts = @{ rt.key_disable_fences: @YES, rt.key_fw_to_fw: @YES };
         NSError * err = nil;
         BOOL ok = ((BOOL(*)(id, SEL, unsigned int, id, id, NSError **)) objc_msgSend)(
             bundle->model, @selector(evaluateWithQoS:options:request:error:), 21u, opts, rq, &err);
         if (!ok) {
-            rt.hw_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            if (!st->finished.exchange(true, std::memory_order_acq_rel)) {
+                if (on_error) on_error(userdata);
+                release_lease();
+            }
             if (rt.stats) {
                 GGML_LOG_WARN("[ggml-ane] hw_event eval proc=%d failed: %s\n",
                               proc_idx, err ? err.localizedDescription.UTF8String : "nil");

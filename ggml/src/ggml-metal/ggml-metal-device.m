@@ -9,11 +9,13 @@
 #include <Foundation/Foundation.h>
 #include <Metal/Metal.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 
 #include <stdatomic.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #if TARGET_OS_OSX
+#include <mach/mach.h>
 #include <mach/mach_vm.h>
 #endif
 
@@ -1073,7 +1075,10 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_
 
 struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
+    id<MTLCommandBuffer>         cmd_buf; // borrowed for encoder lifetime
 };
+
+static char g_ggml_metal_cb_retained_res_key = 0;
 
 static _Thread_local void * g_encoder_csb       = NULL;
 static _Thread_local int    g_encoder_csb_start = 0;
@@ -1089,6 +1094,7 @@ ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, b
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
+    res->cmd_buf = cmd_buf;
 
     if (g_encoder_csb != NULL) {
         void * csb_raw = g_encoder_csb;
@@ -1150,7 +1156,33 @@ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_met
 }
 
 void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx) {
-    [encoder->obj setTexture:(__bridge id<MTLTexture>) texture atIndex:idx];
+    id<MTLTexture> tex = (__bridge id<MTLTexture>) texture;
+    if (tex != nil) {
+        [encoder->obj useResource:tex usage:MTLResourceUsageRead];
+    }
+    [encoder->obj setTexture:tex atIndex:idx];
+}
+
+void ggml_metal_encoder_set_texture_retained(ggml_metal_encoder_t encoder, void * texture, int idx) {
+    id<MTLTexture> tex = (id<MTLTexture>) texture;
+    if (tex != nil) {
+        [encoder->obj useResource:tex usage:MTLResourceUsageRead];
+        [encoder->obj setTexture:tex atIndex:idx];
+        // Keep texture alive for the full lifetime of commandBufferWithUnretainedReferences
+        // even if the device LRU evicts the entry before GPU execution completes.
+        if (encoder->cmd_buf != nil) {
+            NSMutableArray * arr = objc_getAssociatedObject(encoder->cmd_buf, &g_ggml_metal_cb_retained_res_key);
+            if (arr == nil) {
+                arr = [[NSMutableArray alloc] init];
+                objc_setAssociatedObject(encoder->cmd_buf, &g_ggml_metal_cb_retained_res_key, arr, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [arr release];
+            }
+            [arr addObject:tex];
+        }
+        [tex release];
+    } else {
+        [encoder->obj setTexture:nil atIndex:idx];
+    }
 }
 
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
@@ -2118,7 +2150,8 @@ void * ggml_metal_device_lossless_tex_acquire(
             if (e->key_metal == src0.metal && e->key_offs == src0.offs &&
                 e->K == K && e->N == N && e->type == type && e->hash == content_hash && e->tex != nil) {
                 e->last_use = ++c->clock;
-                void * res = (__bridge void *) e->tex;
+                [e->tex retain]; // +1 caller ref so concurrent LRU eviction cannot UAF
+                void * res = (void *) e->tex;
                 [c->lock unlock];
                 return res;
             }
@@ -2193,12 +2226,19 @@ void * ggml_metal_device_lossless_tex_acquire(
         slot->hash      = content_hash;
         slot->last_use  = ++c->clock;
         slot->bytes     = bytes;
-        slot->tex       = tex; // retained (+1)
+        slot->tex       = tex; // cache owns +1
         c->cur_bytes   += bytes;
 
-        void * res = (__bridge void *) tex;
+        [tex retain]; // +1 caller ref
+        void * res = (void *) tex;
         [c->lock unlock];
         return res;
+    }
+}
+
+void ggml_metal_device_lossless_tex_release(void * texture) {
+    if (texture != NULL) {
+        [(id<MTLTexture>) texture release];
     }
 }
 
@@ -2618,6 +2658,23 @@ void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t
                          ? dev->props.max_working_set_size
                          : dev->mtl_device.recommendedMaxWorkingSetSize;
         size_t cur = dev->mtl_device.currentAllocatedSize;
+#if TARGET_OS_OSX
+        // When AppleAVD guard is active, account for system-wide wired pages (XNU/WindowServer/IOSurface)
+        // in addition to Metal's own allocations so total system wired RAM stays below the 50% cliff.
+        if (dev->props.max_working_set_size > 0 &&
+            dev->props.max_working_set_size < dev->mtl_device.recommendedMaxWorkingSetSize) {
+            vm_statistics64_data_t vm = { 0 };
+            mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+            vm_size_t page_sz = 0;
+            if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vm, &cnt) == KERN_SUCCESS &&
+                host_page_size(mach_host_self(), &page_sz) == KERN_SUCCESS) {
+                const size_t sys_wired = (size_t) vm.wire_count * (size_t) page_sz;
+                if (sys_wired > cur) {
+                    cur = sys_wired;
+                }
+            }
+        }
+#endif
         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
         *free      = *total > cur ? *total - cur : 0;
     } else {
@@ -3529,6 +3586,14 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        for (int i = 0; i < res->n_buffers; ++i) {
+            if (res->buffers[i].metal != nil) {
+                [res->buffers[i].metal release];
+            }
+        }
+        if (res->is_shared && res->owned && res->all_data != NULL) {
+            vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)res->all_data, res->all_size);
+        }
         free(res);
         return NULL;
     }
@@ -3629,6 +3694,14 @@ ggml_metal_buffer_t ggml_metal_buffer_map(ggml_metal_device_t dev, void * ptr, s
 
     if (!ggml_metal_buffer_rset_init(res)) {
         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+        for (int i = 0; i < res->n_buffers; ++i) {
+            if (res->buffers[i].metal != nil) {
+                [res->buffers[i].metal release];
+            }
+        }
+        if (res->is_shared && res->owned && res->all_data != NULL) {
+            vm_deallocate((vm_map_t)mach_task_self(), (vm_address_t)res->all_data, res->all_size);
+        }
         free(res);
         return NULL;
     }

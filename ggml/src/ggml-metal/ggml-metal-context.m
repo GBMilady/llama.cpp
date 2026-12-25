@@ -186,6 +186,13 @@ struct ggml_metal {
     float                  * ane_staging;
     size_t                   ane_staging_bytes;
     _Atomic bool             ane_graph_failed;
+    bool                     ane_hw_warmed;
+
+    // Per-context GGML_METAL_PROFILE=2 hardware counter state (zero global static races)
+    void                   * prof2_csb;
+    double                   prof2_gpu_hz;
+    int                      prof2_init;
+    int                      prof2_call;
 
     // UMA zero-blit deferred get_tensor_async queue (flushed on synchronize after GPU completes)
     struct {
@@ -325,6 +332,22 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
 void ggml_metal_free(ggml_metal_t ctx) {
     GGML_LOG_INFO("%s: deallocating\n", __func__);
 
+    // Strict teardown order: wait for any in-flight GPU CBs and drain ANE listeners/HW requests
+    // BEFORE releasing buf_refs, cmd_bufs, SharedEvents, or ctx memory!
+    if (ctx->cmd_buf_last) {
+        [ctx->cmd_buf_last waitUntilCompleted];
+        ctx->cmd_buf_last = nil;
+    }
+    if (ctx->ane_listen_q) {
+        dispatch_sync(ctx->ane_listen_q, ^{});
+    }
+    if (ctx->ane_event) {
+        ggml_ane_async_barrier();
+    }
+    if (ctx->ane_listen_q) {
+        dispatch_sync(ctx->ane_listen_q, ^{});
+    }
+
     for (int i = 0; i < GGML_METAL_MAX_COMMAND_BUFFERS; ++i) {
         if (ctx->cmd_bufs[i].obj) {
             [ctx->cmd_bufs[i].obj release];
@@ -345,21 +368,16 @@ void ggml_metal_free(ggml_metal_t ctx) {
         [ctx->buf_refs release];
     }
 
+    if (ctx->prof2_csb) {
+        [(id) ctx->prof2_csb release];
+        ctx->prof2_csb = NULL;
+    }
+
     if (ctx->pipelines_ext) {
         ggml_metal_pipelines_free(ctx->pipelines_ext);
         ctx->pipelines_ext = nil;
     }
 
-    // Strict drain order: listener -> ANE -> listener so no listener can enqueue ANE work after drain
-    if (ctx->ane_listen_q) {
-        dispatch_sync(ctx->ane_listen_q, ^{});
-    }
-    if (ctx->ane_event) {
-        ggml_ane_async_barrier();
-    }
-    if (ctx->ane_listen_q) {
-        dispatch_sync(ctx->ane_listen_q, ^{});
-    }
     if (ctx->ane_io_ev) {
         ggml_ane_shared_event_release(ctx->ane_io_ev);
         ctx->ane_io_ev = NULL;
@@ -821,8 +839,9 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
     if (env_shexp < 0) {
         const char * ev = getenv("GGML_ANE_SHEXP");
         env_shexp = (ev && atoi(ev) > 0) ? 1 : 0;
+        // Opt-in HW SharedEvent bridge (default 0, matching docs; set GGML_ANE_SHEXP_HW_EVENT=1 to enable)
         const char * hv = getenv("GGML_ANE_SHEXP_HW_EVENT");
-        env_hw_ev = (hv && atoi(hv) == 0) ? 0 : 1;
+        env_hw_ev = (hv && atoi(hv) > 0) ? 1 : 0;
         const char * mv = getenv("GGML_ANE_SHEXP_MODE");
         if (mv && strcmp(mv, "p256") == 0) {
             shexp_mode = GGML_ANE_MODE_PALETTE256;
@@ -920,13 +939,23 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
 
     if (!ctx->ane_event) {
         id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
-        ctx->ane_event = [dev_obj newSharedEvent];
+        id<MTLSharedEvent> ev_new = [dev_obj newSharedEvent];
         dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
-        ctx->ane_listen_q = dispatch_queue_create("com.ggml.metal.ane.listen", qa);
-        ctx->ane_listener = [[MTLSharedEventListener alloc] initWithDispatchQueue:ctx->ane_listen_q];
+        dispatch_queue_t lq_new = ctx->ane_listen_q ? ctx->ane_listen_q : dispatch_queue_create("com.ggml.metal.ane.listen", qa);
+        MTLSharedEventListener * ls_new = ctx->ane_listener ? ctx->ane_listener : (lq_new ? [[MTLSharedEventListener alloc] initWithDispatchQueue:lq_new] : nil);
+        if (!ev_new || !lq_new || !ls_new) {
+            if (ev_new) [ev_new release];
+            if (ls_new && !ctx->ane_listener) [ls_new release];
+            if (lq_new && !ctx->ane_listen_q) dispatch_release(lq_new);
+            free(skip);
+            return false;
+        }
+        ctx->ane_event    = ev_new;
+        ctx->ane_listen_q = lq_new;
+        ctx->ane_listener = ls_new;
         // Patch 0099: Bridge MTLSharedEvent Mach port -> IOSurfaceSharedEvent for zero-CPU-bounce HW handoff
-        if (ctx->ane_event && [ctx->ane_event respondsToSelector:@selector(newSharedEventHandle)]) {
+        if ([ctx->ane_event respondsToSelector:@selector(newSharedEventHandle)]) {
             MTLSharedEventHandle * h = [ctx->ane_event newSharedEventHandle];
             if (h && [h respondsToSelector:@selector(eventPort)]) {
                 uint32_t port = ((uint32_t(*)(id, SEL)) objc_msgSend)(h, @selector(eventPort));
@@ -1009,40 +1038,8 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
         free(skip);
         return false;
     }
-    for (int k = 0; k < n_jobs; ++k) {
-        sig_in[k]   = ++ctx->ane_event_seq;
-        sig_copy[k] = ++ctx->ane_event_seq;
-        sig_out[k]  = ++ctx->ane_event_seq;
-        ggml_metal_ane_done_t * st = (ggml_metal_ane_done_t *) calloc(1, sizeof(ggml_metal_ane_done_t));
-        if (!st) {
-            for (int j = 0; j < k; ++j) {
-                dispatch_release(job_states[j]->sem);
-                [job_states[j]->ev release];
-                free(job_states[j]);
-            }
-            free(job_states);
-            free(sig_in);
-            free(sig_copy);
-            free(sig_out);
-            free(trig_job);
-            free(wait_job);
-            free(skip);
-            return false;
-        }
-        st->ev       = [ctx->ane_event retain];
-        st->done_val = sig_out[k];
-        st->sem      = dispatch_semaphore_create(0);
-        st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
-        st->staging  = ctx->ane_staging;
-        st->dst_out  = (float *) jobs[k].out->data;
-        st->ctx      = ctx;
-        __c11_atomic_init(&st->refs, 2); // 1 for ANE completion callback + 1 for copy listener
-        __c11_atomic_init(&st->ok, false);
-        job_states[k] = st;
-    }
-
-    // Patch 0099: Zero-CPU-bounce Hardware SharedEvent GPU <-> ANE bridge (single-tile n_tokens <= 512)
-    bool use_hw_ev = (env_hw_ev != 0 && ctx->ane_io_ev != NULL);
+    // Patch 0099/0109: Opt-in zero-CPU-bounce Hardware SharedEvent GPU <-> ANE bridge (single-tile n_tokens <= 512)
+    bool use_hw_ev = (env_hw_ev != 0 && ctx->ane_io_ev != NULL && n_jobs <= 128);
     struct ggml_ane_hw_io hw_ios[128];
     struct ggml_metal_pipeline_with_params pipe_ane_pack   = { 0 };
     struct ggml_metal_pipeline_with_params pipe_ane_unpack = { 0 };
@@ -1062,7 +1059,43 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             }
         }
     }
+
+    for (int k = 0; k < n_jobs; ++k) {
+        sig_in[k]   = ++ctx->ane_event_seq;
+        sig_copy[k] = ++ctx->ane_event_seq;
+        sig_out[k]  = ++ctx->ane_event_seq;
+        if (!use_hw_ev) {
+            ggml_metal_ane_done_t * st = (ggml_metal_ane_done_t *) calloc(1, sizeof(ggml_metal_ane_done_t));
+            if (!st) {
+                for (int j = 0; j < k; ++j) {
+                    dispatch_release(job_states[j]->sem);
+                    [job_states[j]->ev release];
+                    free(job_states[j]);
+                }
+                free(job_states);
+                free(sig_in);
+                free(sig_copy);
+                free(sig_out);
+                free(trig_job);
+                free(wait_job);
+                free(skip);
+                return false;
+            }
+            st->ev       = [ctx->ane_event retain];
+            st->done_val = sig_out[k];
+            st->sem      = dispatch_semaphore_create(0);
+            st->n_bytes  = (size_t) jobs[k].out->ne[0] * (size_t) jobs[k].out->ne[1] * sizeof(float);
+            st->staging  = ctx->ane_staging;
+            st->dst_out  = (float *) jobs[k].out->data;
+            st->ctx      = ctx;
+            __c11_atomic_init(&st->refs, 2); // 1 for ANE completion callback + 1 for copy listener
+            __c11_atomic_init(&st->ok, false);
+            job_states[k] = st;
+        }
+    }
     id<MTLDevice> dev_obj = ggml_metal_device_get_obj(ctx->dev);
+    uint64_t prev_hw_sig_out = 0;
+    bool hw_failed = false;
 
     id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
     [cmd_buf retain];
@@ -1161,14 +1194,22 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
             const shexp_job_t job = jobs[k];
             const uint64_t v_in = sig_in[k];
             if (use_hw_ev) {
+                // Serialize slot-0 HW requests so two FWToFWSignal submissions never collide on in_s[0]/out_s[0]
+                if (prev_hw_sig_out > 0 && !hw_failed) {
+                    if (!ggml_ane_shared_event_wait(ctx->ane_io_ev, prev_hw_sig_out, 5000)) {
+                        hw_failed = true;
+                        g_ane_shexp_latched_off = true;
+                        __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
+                    }
+                }
                 // Zero-copy Metal pack directly from job.cur -> H15 ANE input IOSurface, then HW signal!
-                id<MTLBuffer> mtl_in = [dev_obj newBufferWithBytesNoCopy:hw_ios[k].in_base
-                                                                  length:hw_ios[k].in_bytes
-                                                                 options:MTLResourceStorageModeShared
-                                                             deallocator:nil];
+                id<MTLBuffer> mtl_in = !hw_failed ? [dev_obj newBufferWithBytesNoCopy:hw_ios[k].in_base
+                                                                               length:hw_ios[k].in_bytes
+                                                                              options:MTLResourceStorageModeShared
+                                                                          deallocator:nil] : nil;
                 struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id((struct ggml_tensor *) (uintptr_t) job.cur);
                 bool sub_ok = false;
-                if (mtl_in && bid_src.metal) {
+                if (!hw_failed && mtl_in && bid_src.metal) {
                     struct { int32_t K; int32_t n_tok; int32_t w_tile; int32_t row_stride_h; } kargs = {
                         (int32_t) job.cur->ne[0], (int32_t) job.cur->ne[1],
                         hw_ios[k].w_tile, hw_ios[k].row_stride_h
@@ -1187,21 +1228,34 @@ static bool ggml_metal_try_ane_shexp(ggml_metal_t ctx, struct ggml_cgraph * gf, 
                     [mtl_in release];
                     [cmd_buf encodeSignalEvent:ctx->ane_event value:v_in];
                     [cmd_buf commit];
+                    // First-cold-layer guard: let GPU finish paging weights before arming ANE's ~3s FWToFWSignal watchdog
+                    if (!ctx->ane_hw_warmed) {
+                        [cmd_buf waitUntilCompleted];
+                        ctx->ane_hw_warmed = true;
+                    }
                     sub_ok = ggml_ane_swiglu_ffn_submit_hw_event(
                         job.w_gate, job.w_up, job.w_down, 512, shexp_mode,
                         ctx->ane_io_ev, v_in, sig_out[k], ggml_metal_ane_hw_on_error, ctx);
+                    if (sub_ok) {
+                        prev_hw_sig_out = sig_out[k];
+                    } else {
+                        // Drain prior GPU CB & ANE work BEFORE advancing signaledValue so we never jump ahead
+                        [cmd_buf waitUntilCompleted];
+                        ggml_ane_async_barrier();
+                        ctx->ane_event.signaledValue = sig_out[k];
+                        hw_failed = true;
+                        g_ane_shexp_latched_off = true;
+                        __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
+                    }
                 } else {
                     if (mtl_in) [mtl_in release];
+                    // Advance sig_out[k] strictly in GPU FIFO order (never CPU jump-ahead)
+                    [cmd_buf encodeSignalEvent:ctx->ane_event value:sig_out[k]];
                     [cmd_buf commit];
-                }
-                if (!sub_ok) {
-                    ctx->ane_event.signaledValue = sig_out[k];
+                    hw_failed = true;
                     g_ane_shexp_latched_off = true;
                     __c11_atomic_store(&ctx->ane_graph_failed, true, __ATOMIC_RELEASE);
                 }
-                // Release unused listener job_state for this job (never scheduled on listener)
-                ggml_metal_ane_done_release(job_states[k]);
-                ggml_metal_ane_done_release(job_states[k]);
                 [ctx->cmd_bufs_ext addObject:cmd_buf];
                 ctx->cmd_buf_last = cmd_buf;
 
@@ -1525,6 +1579,9 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         }
         if (metal_profile_env == 0 && ctx->abort_callback == NULL && !use_capture) {
             if (ggml_metal_try_ane_shexp(ctx, gf, queue)) {
+                if (__c11_atomic_exchange(&ctx->ane_graph_failed, false, __ATOMIC_ACQ_REL)) {
+                    return GGML_STATUS_FAILED;
+                }
                 return GGML_STATUS_SUCCESS;
             }
             const int df2_rc = ggml_metal_try_ane_dflash2(ctx, gf, queue);
@@ -1535,16 +1592,18 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 return GGML_STATUS_FAILED;
             }
         }
-        if (metal_profile_env >= 2 && gf->n_nodes >= metal_profile_min_nodes) {
+        if (metal_profile_env >= 2 && !use_capture && ctx->abort_callback == NULL && gf->n_nodes >= metal_profile_min_nodes) {
             if (@available(macOS 11.0, iOS 14.0, *)) {
                 id<MTLDevice> mtl_dev = (id<MTLDevice>) ggml_metal_device_get_obj(ctx->dev);
-                static id<MTLCounterSampleBuffer> g_prof2_csb = nil;
-                static double g_prof2_gpu_hz = 0.0;
-                static int    g_prof2_init   = 0;
                 const int MAX_ENC_PER_CB = 2048;
 
-                if (g_prof2_init == 0) {
-                    g_prof2_init = -1;
+                if (atomic_load_explicit(&g_midcb_count, memory_order_acquire) > 0 && ctx->prof2_call == 0) {
+                    GGML_LOG_WARN("%s: GGML_METAL_PROFILE=2 bypasses %d registered mid-CB hook(s)\n",
+                                  __func__, atomic_load_explicit(&g_midcb_count, memory_order_relaxed));
+                }
+
+                if (ctx->prof2_init == 0) {
+                    ctx->prof2_init = -1;
                     if ([mtl_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
                         id<MTLCounterSet> ts_set = nil;
                         for (id<MTLCounterSet> cs in mtl_dev.counterSets) {
@@ -1559,46 +1618,52 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                             desc.sampleCount = (NSUInteger) (MAX_ENC_PER_CB * 2);
                             desc.storageMode = MTLStorageModeShared;
                             NSError * err = nil;
-                            g_prof2_csb = [mtl_dev newCounterSampleBufferWithDescriptor:desc error:&err];
+                            id<MTLCounterSampleBuffer> csb = [mtl_dev newCounterSampleBufferWithDescriptor:desc error:&err];
                             [desc release];
-                            if (g_prof2_csb != nil) {
-                                // Calibrate GPU timestamp frequency once against CPU monotonic clock (exact 1000.000 MHz on Apple9)
+                            if (csb != nil) {
+                                ctx->prof2_csb = (void *) csb; // owned +1, released in ggml_metal_free
                                 MTLTimestamp cpu0 = 0, gpu0 = 0, cpu1 = 0, gpu1 = 0;
                                 [mtl_dev sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
                                 usleep(20000);
                                 [mtl_dev sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
                                 if (cpu1 > cpu0 && gpu1 > gpu0) {
-                                    g_prof2_gpu_hz = (double) (gpu1 - gpu0) / ((double) (cpu1 - cpu0) * 1e-9);
+                                    ctx->prof2_gpu_hz = (double) (gpu1 - gpu0) / ((double) (cpu1 - cpu0) * 1e-9);
                                 } else {
-                                    g_prof2_gpu_hz = 1.0e9;
+                                    ctx->prof2_gpu_hz = 1.0e9;
                                 }
-                                g_prof2_init = 1;
+                                ctx->prof2_init = 1;
                             }
                         }
                     }
                 }
 
-                if (g_prof2_init == 1 && g_prof2_csb != nil) {
-                    static int prof2_call = 0;
-                    prof2_call++;
+                if (ctx->prof2_init == 1 && ctx->prof2_csb != NULL) {
+                    id<MTLCounterSampleBuffer> prof2_csb = (id<MTLCounterSampleBuffer>) ctx->prof2_csb;
+                    ctx->prof2_call++;
 
                     typedef struct {
                         char   key[128];
                         int    count;
                         double us;
                     } prof2_bucket_t;
-                    static prof2_bucket_t buckets[2048];
-                    static char enc_keys[2048][128];
-                    static double gap_ns_list[2048];
+                    prof2_bucket_t * buckets = (prof2_bucket_t *) calloc(2048, sizeof(prof2_bucket_t));
+                    char (*enc_keys)[128]    = (char (*)[128]) calloc(2048, 128);
+                    double * gap_ns_list     = (double *) calloc(2048, sizeof(double));
+                    if (!buckets || !enc_keys || !gap_ns_list) {
+                        free(buckets); free(enc_keys); free(gap_ns_list);
+                        return GGML_STATUS_FAILED;
+                    }
                     int n_buckets = 0;
                     int total_encs = 0;
                     int n_gaps = 0;
+                    int total_gap_count = 0;
                     double total_gpu_us = 0.0;
                     double total_gap_us = 0.0;
                     double total_ovl_us = 0.0;
                     double total_span_us = 0.0;
+                    bool cb_failed = false;
 
-                    for (int i0 = 0; i0 < gf->n_nodes; ) {
+                    for (int i0 = 0; i0 < gf->n_nodes && !cb_failed; ) {
                         id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
                         [cb retain];
                         [cb enqueue];
@@ -1612,7 +1677,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                             }
 
                             const int i1 = MIN(i0 + 16, gf->n_nodes);
-                            ggml_metal_encoder_set_counter_sample_buffer((void *) g_prof2_csb, n_enc * 2, n_enc * 2 + 1);
+                            ggml_metal_encoder_set_counter_sample_buffer(ctx->prof2_csb, n_enc * 2, n_enc * 2 + 1);
                             ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cb, gf, ctx->finfo, i0, i1, false, false, 0);
                             const int res = ggml_metal_op_encode(ctx_op, 0);
                             ggml_metal_op_free(ctx_op);
@@ -1653,13 +1718,19 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
 
                         [cb commit];
                         [cb waitUntilCompleted];
+                        if ([cb status] != MTLCommandBufferStatusCompleted) {
+                            GGML_LOG_ERROR("%s: GGML_METAL_PROFILE=2 command buffer failed with status %lu\n",
+                                           __func__, (unsigned long) [cb status]);
+                            ctx->has_error = true;
+                            cb_failed = true;
+                        }
                         [cb release];
 
-                        if (n_enc > 0) {
-                            NSData * resolved = [g_prof2_csb resolveCounterRange:NSMakeRange(0, (NSUInteger) (n_enc * 2))];
+                        if (!cb_failed && n_enc > 0) {
+                            NSData * resolved = [prof2_csb resolveCounterRange:NSMakeRange(0, (NSUInteger) (n_enc * 2))];
                             if (resolved && resolved.length >= (NSUInteger) (n_enc * 2 * sizeof(MTLCounterResultTimestamp))) {
                                 const MTLCounterResultTimestamp * ts = (const MTLCounterResultTimestamp *) resolved.bytes;
-                                const double tick_to_us = 1.0e6 / g_prof2_gpu_hz;
+                                const double tick_to_us = 1.0e6 / ctx->prof2_gpu_hz;
                                 uint64_t first_ts = MTLCounterErrorValue;
                                 uint64_t last_ts  = 0;
                                 uint64_t prev_end = MTLCounterErrorValue;
@@ -1678,6 +1749,7 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                                             if (t_s >= prev_end) {
                                                 const double g_us = (double) (t_s - prev_end) * tick_to_us;
                                                 total_gap_us += g_us;
+                                                total_gap_count++;
                                                 if (n_gaps < 2048) {
                                                     gap_ns_list[n_gaps++] = g_us * 1000.0;
                                                 }
@@ -1716,45 +1788,51 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                         }
                     }
 
-                    for (int a = 0; a < n_buckets; ++a) {
-                        for (int b = a + 1; b < n_buckets; ++b) {
-                            if (buckets[b].us > buckets[a].us) {
-                                prof2_bucket_t tmp = buckets[a]; buckets[a] = buckets[b]; buckets[b] = tmp;
-                            }
-                        }
-                    }
-                    double p50_gap_ns = 0.0;
-                    if (n_gaps > 0) {
-                        for (int a = 0; a < n_gaps; ++a) {
-                            for (int b = a + 1; b < n_gaps; ++b) {
-                                if (gap_ns_list[b] < gap_ns_list[a]) {
-                                    double tmp = gap_ns_list[a]; gap_ns_list[a] = gap_ns_list[b]; gap_ns_list[b] = tmp;
+                    if (!cb_failed) {
+                        for (int a = 0; a < n_buckets; ++a) {
+                            for (int b = a + 1; b < n_buckets; ++b) {
+                                if (buckets[b].us > buckets[a].us) {
+                                    prof2_bucket_t tmp = buckets[a]; buckets[a] = buckets[b]; buckets[b] = tmp;
                                 }
                             }
                         }
-                        p50_gap_ns = gap_ns_list[n_gaps / 2];
-                    }
-                    const double avg_gap_ns = n_gaps > 0 ? (total_gap_us * 1000.0) / n_gaps : 0.0;
-                    const double duty_pct   = total_span_us > 0.0 ? 100.0 * total_gpu_us / total_span_us : 0.0;
+                        double p50_gap_ns = 0.0;
+                        if (n_gaps > 0) {
+                            for (int a = 0; a < n_gaps; ++a) {
+                                for (int b = a + 1; b < n_gaps; ++b) {
+                                    if (gap_ns_list[b] < gap_ns_list[a]) {
+                                        double tmp = gap_ns_list[a]; gap_ns_list[a] = gap_ns_list[b]; gap_ns_list[b] = tmp;
+                                    }
+                                }
+                            }
+                            p50_gap_ns = gap_ns_list[n_gaps / 2];
+                        }
+                        const double avg_gap_ns = total_gap_count > 0 ? (total_gap_us * 1000.0) / total_gap_count : 0.0;
+                        const double duty_pct   = total_span_us > 0.0 ? 100.0 * total_gpu_us / total_span_us : 0.0;
 
-                    fprintf(stderr,
-                            "\n=== GGML_METAL_PROFILE=2 (1ns HW CounterSampleBuffer @ %.3f MHz) call=%d nodes=%d encs=%d "
-                            "active=%.2f ms span=%.2f ms (duty=%.1f%%) ovl=%.2f ms gap=%.2f ms (avg=%.0f ns, p50=%.0f ns) ===\n",
-                            g_prof2_gpu_hz / 1.0e6, prof2_call, gf->n_nodes, total_encs,
-                            total_gpu_us / 1000.0, total_span_us / 1000.0, duty_pct,
-                            total_ovl_us / 1000.0, total_gap_us / 1000.0, avg_gap_ns, p50_gap_ns);
-                    const int lim = MIN(n_buckets, 45);
-                    for (int k = 0; k < lim; ++k) {
-                        fprintf(stderr, "  %6.2f ms (%5.1f%%) x%-4d (%7.2f us)  %s\n",
-                                buckets[k].us / 1000.0, 100.0 * buckets[k].us / (total_gpu_us > 0 ? total_gpu_us : 1.0),
-                                buckets[k].count, buckets[k].us / buckets[k].count, buckets[k].key);
+                        fprintf(stderr,
+                                "\n=== GGML_METAL_PROFILE=2 (1ns HW CounterSampleBuffer @ %.3f MHz) call=%d nodes=%d encs=%d "
+                                "active=%.2f ms span=%.2f ms (duty=%.1f%%) ovl=%.2f ms gap=%.2f ms (avg=%.0f ns, p50=%.0f ns) ===\n",
+                                ctx->prof2_gpu_hz / 1.0e6, ctx->prof2_call, gf->n_nodes, total_encs,
+                                total_gpu_us / 1000.0, total_span_us / 1000.0, duty_pct,
+                                total_ovl_us / 1000.0, total_gap_us / 1000.0, avg_gap_ns, p50_gap_ns);
+                        const int lim = MIN(n_buckets, 45);
+                        for (int k = 0; k < lim; ++k) {
+                            fprintf(stderr, "  %6.2f ms (%5.1f%%) x%-4d (%7.2f us)  %s\n",
+                                    buckets[k].us / 1000.0, 100.0 * buckets[k].us / (total_gpu_us > 0 ? total_gpu_us : 1.0),
+                                    buckets[k].count, buckets[k].us / buckets[k].count, buckets[k].key);
+                        }
                     }
+                    free(buckets);
+                    free(enc_keys);
+                    free(gap_ns_list);
+                    [ctx->buf_refs removeAllObjects];
                     ctx->cmd_buf_last = nil;
-                    return GGML_STATUS_SUCCESS;
+                    return cb_failed ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
                 }
             }
         }
-        if (metal_profile_env > 0 && gf->n_nodes >= metal_profile_min_nodes) {
+        if (metal_profile_env > 0 && !use_capture && ctx->abort_callback == NULL && gf->n_nodes >= metal_profile_min_nodes) {
             static int prof_call = 0;
             prof_call++;
             typedef struct {

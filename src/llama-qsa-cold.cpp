@@ -22,6 +22,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <pthread/qos.h>
+#include <sys/resource.h>
 #endif
 
 namespace {
@@ -302,11 +303,16 @@ llama_qsa_cold_kv::llama_qsa_cold_kv(
         for (size_t tid = 0; tid < n_io_workers; ++tid) {
             io_workers.emplace_back([this, tid]() {
 #if defined(__APPLE__)
-                // UMA QoS isolation: pin background NVMe cold-KV I/O workers to BACKGROUND QoS so
-                // foreground P-core decode/AMX retains full UMA DRAM bandwidth (disable via LLAMA_APPLE_BG_IO_QOS=0).
+                // Synchronous cold-KV read workers are joined by the foreground decode thread on misses,
+                // so keep USER_INTERACTIVE by default (QOS_CLASS_BACKGROUND triggers XNU IOPOL_THROTTLE
+                // disk sleeps & un-inheritable CV priority inversion). Opt-in via LLAMA_APPLE_BG_IO_QOS=1
+                // pairs BACKGROUND QoS with IOPOL_PASSIVE to avoid VFS disk throttling.
                 const char * bg_env = std::getenv("LLAMA_APPLE_BG_IO_QOS");
-                const bool use_bg_qos = (bg_env == nullptr || bg_env[0] == '\0') ? true : (std::atoi(bg_env) != 0);
+                const bool use_bg_qos = (bg_env != nullptr && bg_env[0] != '\0' && std::atoi(bg_env) != 0);
                 pthread_set_qos_class_self_np(use_bg_qos ? QOS_CLASS_BACKGROUND : QOS_CLASS_USER_INTERACTIVE, 0);
+                if (use_bg_qos) {
+                    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_PASSIVE);
+                }
 #endif
                 size_t local_epoch = 0;
                 while (true) {

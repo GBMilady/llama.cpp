@@ -255,16 +255,42 @@ const char * ggml_backend_buffer_name(ggml_backend_buffer_t buffer) {
     return ggml_backend_buft_name(ggml_backend_buffer_get_type(buffer));
 }
 
+static std::mutex g_host_buf_free_hooks_mtx;
+static ggml_backend_host_buffer_free_cb_t g_host_buf_free_hooks[8] = {};
+static size_t g_n_host_buf_free_hooks = 0;
+
+void ggml_backend_register_host_buffer_free_hook(ggml_backend_host_buffer_free_cb_t cb) {
+    if (!cb) return;
+    std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
+    for (size_t i = 0; i < g_n_host_buf_free_hooks; ++i) {
+        if (g_host_buf_free_hooks[i] == cb) return;
+    }
+    if (g_n_host_buf_free_hooks < 8) {
+        g_host_buf_free_hooks[g_n_host_buf_free_hooks++] = cb;
+    }
+}
+
 void ggml_backend_buffer_free(ggml_backend_buffer_t buffer) {
     if (buffer == NULL) {
         return;
     }
 
-#if defined(__APPLE__) && defined(__aarch64__)
     if (buffer->buft != NULL && ggml_backend_buft_is_host(buffer->buft) && buffer->size > 0) {
-        ggml_amx_genlut_unregister_buffer(ggml_backend_buffer_get_base(buffer), buffer->size);
-    }
+        void * base = ggml_backend_buffer_get_base(buffer);
+#if defined(__APPLE__) && defined(__aarch64__)
+        ggml_amx_genlut_unregister_buffer(base, buffer->size);
 #endif
+        ggml_backend_host_buffer_free_cb_t hooks[8];
+        size_t n_hooks = 0;
+        {
+            std::lock_guard<std::mutex> lk(g_host_buf_free_hooks_mtx);
+            n_hooks = g_n_host_buf_free_hooks;
+            for (size_t i = 0; i < n_hooks; ++i) hooks[i] = g_host_buf_free_hooks[i];
+        }
+        for (size_t i = 0; i < n_hooks; ++i) {
+            hooks[i](base, buffer->size);
+        }
+    }
 
     if (buffer->iface.free_buffer != NULL) {
         buffer->iface.free_buffer(buffer);

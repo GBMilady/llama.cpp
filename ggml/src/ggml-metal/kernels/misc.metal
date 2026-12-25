@@ -3095,7 +3095,8 @@ kernel void kernel_ane_unpack_f16_T_to_f32(
     const int32_t t = (int32_t) gid.x;
     const int32_t c = (int32_t) gid.y;
     if (t >= args.n_tok || c >= args.K) return;
-    dst[(int64_t) t * args.K + c] = float(src[(int64_t) c * args.row_stride_h + t]);
+    const float v = float(src[(int64_t) c * args.row_stride_h + t]);
+    dst[(int64_t) t * args.K + c] = isfinite(v) ? v : 0.0f;
 }
 
 // Patch 0100: Apple9 G15S Hardware MTLTextureCompressionTypeLossless (RGBA32Uint, 8x16b/texel)
@@ -3321,8 +3322,8 @@ inline void dualpipe_swiglu_store_tile8x8(
     if (gm < M) {
         const float2 g2 = float2(sg_g[e0], sg_g[e0 + 1u]);
         const float2 u2 = float2(sg_u[e0], sg_u[e0 + 1u]);
-        // FP16 ALU pipe sigmoid (clamped to [-16, 16] so half exp stays finite and monotonic)
-        const half2  gh = half2(clamp(g2, float2(-16.0f), float2(16.0f)));
+        // FP16 ALU pipe sigmoid (clamped to [-11, 11] since ln(65504) = 11.09 so half exp(-gh) stays strictly finite under -O3)
+        const half2  gh = half2(clamp(g2, float2(-11.0f), float2(11.0f)));
         const half2  sg = half2(1.0h) / (half2(1.0h) + exp(-gh));
         const float2 y2 = g2 * float2(sg) * u2;
         device float * yr = (device float *) dst + (ulong) gm * (ulong) N;

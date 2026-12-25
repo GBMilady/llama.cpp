@@ -33,6 +33,7 @@
 #include <unistd.h>
 #elif defined(__APPLE__)
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <pthread/qos.h>
@@ -664,9 +665,12 @@ struct moe_cache_reader {
         for (int32_t i = 0; i < n_threads; ++i) {
             workers.emplace_back([this] {
 #if defined(__APPLE__)
+                // Synchronous direct-IO expert readers are joined by foreground upload(); default OFF
+                // to avoid XNU IOPOL_THROTTLE / CV priority inversion. Opt-in via LLAMA_APPLE_BG_IO_QOS=1.
                 const char * qos_env = std::getenv("LLAMA_APPLE_BG_IO_QOS");
-                if (!qos_env || std::atoi(qos_env) != 0) {
+                if (qos_env && qos_env[0] != '\0' && std::atoi(qos_env) != 0) {
                     pthread_set_qos_class_self_np(QOS_CLASS_BACKGROUND, 0);
+                    setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_PASSIVE);
                 }
 #endif
                 worker();

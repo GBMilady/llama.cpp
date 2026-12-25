@@ -4085,6 +4085,12 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             (op->src[0]->type == GGML_TYPE_F16 || (op->src[0]->type == GGML_TYPE_BF16 && props_dev->has_bfloat)) &&
             op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
             props_dev->has_simdgroup_mm &&
+            op->src[0]->op == GGML_OP_NONE &&
+            (op->src[0]->flags & (GGML_TENSOR_FLAG_COMPUTE | GGML_TENSOR_FLAG_INPUT)) == 0 &&
+            op->src[0]->view_src == nullptr &&
+            op->src[0]->buffer != nullptr &&
+            ggml_backend_buffer_get_usage(op->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            ggml_metal_buffer_is_shared((ggml_metal_buffer_t) op->src[0]->buffer->context) &&
             !ggml_is_transposed(op->src[0]) && !ggml_is_transposed(op->src[1]) &&
             ggml_is_contiguous(op->src[0]) &&
             op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
@@ -4093,6 +4099,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
             op->src[0]->ne[0] <= 131072 && op->src[0]->ne[1] <= 16384 &&
             op->src[1]->ne[1] >= 4 &&
             op->src[1]->nb[0] == sizeof(float) && op->nb[0] == sizeof(float) &&
+            (op->src[1]->nb[1] & 15) == 0 && ((uintptr_t) op->src[1]->data & 15) == 0 &&
             ggml_get_src_scale(op, 0) == nullptr) {
             int n_f_chk = 0;
             const bool has_fuse = ctx->use_fusion() && (ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_f_chk) != nullptr);
@@ -4130,13 +4137,14 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                         const uint32_t m_blk = (op->src[0]->type == GGML_TYPE_BF16) ? 8u : 16u;
                         ggml_metal_encoder_set_pipeline(enc, p_lt);
                         ggml_metal_encoder_set_bytes   (enc, &kargs, sizeof(kargs), 0);
-                        ggml_metal_encoder_set_texture (enc, w_tex, 0);
+                        ggml_metal_encoder_set_texture_retained(enc, w_tex, 0);
                         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]), 1);
                         ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op),         2);
                         ggml_metal_encoder_dispatch_threadgroups(enc,
                             (int) (N >> 6), (int) ((M + m_blk - 1u) / m_blk), 1, 128, 1, 1);
                         return 1;
                     }
+                    ggml_metal_device_lossless_tex_release(w_tex);
                 }
             }
         }
@@ -4332,6 +4340,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                 const ggml_tensor * m_gate = (glu->src[0] == m0) ? m0 : m1;
                 const ggml_tensor * m_up   = (glu->src[0] == m0) ? m1 : m0;
 
+                if (m_gate->src[0]->type != GGML_TYPE_BF16 || props_dev->has_bfloat) {
                 auto pipeline = ggml_metal_library_get_pipeline_mul_mm_swiglu_dualpipe(lib, m_gate->src[0]->type);
                 if (pipeline.pipeline) {
                     ctx->count_fusions(fusion);
@@ -4365,6 +4374,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
 
                     ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + 63) / 64), ((ne01 + 31) / 32), 1, 32, 4, 1);
                     return 3;
+                }
                 }
             }
         }

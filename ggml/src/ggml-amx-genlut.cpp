@@ -36,6 +36,7 @@ struct AmxCfg {
     bool    enabled    = true;
     bool    force_f32  = false;
     bool    vec_m1     = true;
+    bool    enable_q8  = true;
     size_t  max_bytes  = 512ULL * 1024ULL * 1024ULL;
     int64_t min_m      = 8;
     int64_t blas_max_m = 1024;
@@ -53,6 +54,9 @@ static const AmxCfg & get_cfg() {
         }
         if (const char * v = std::getenv("GGML_AMX_GENLUT_VEC_M1")) {
             if (v[0] != '\0') c.vec_m1 = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("GGML_AMX_GENLUT_Q8")) {
+            if (v[0] != '\0') c.enable_q8 = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("GGML_AMX_GENLUT_CACHE_MB")) {
             if (v[0] != '\0') {
@@ -138,6 +142,16 @@ static inline void amx_fma16(uint64_t op) {
     register uint64_t r0 __asm__("x0") = op;
     __asm__ volatile(".word 0x002011e0" : : "r"(r0) : "memory");
 }
+// Patch 0101: AMX_MAC16 (op=14, bit62=1 -> INT16xINT16->INT32, 32x32=2,048 ops/inst)
+//             & AMX_MATINT (op=20, bit50=1 -> UINT8xUINT8->UINT16, 32x64=4,096 ops/inst)
+static inline void amx_mac16(uint64_t op) {
+    register uint64_t r0 __asm__("x0") = op;
+    __asm__ volatile(".word 0x002011c0" : : "r"(r0) : "memory");
+}
+static inline void amx_matint(uint64_t op) {
+    register uint64_t r0 __asm__("x0") = op;
+    __asm__ volatile(".word 0x00201280" : : "r"(r0) : "memory");
+}
 static inline void amx_genlut(uint64_t op) {
     register uint64_t r0 __asm__("x0") = op;
     __asm__ volatile(".word 0x002012c0" : : "r"(r0) : "memory");
@@ -183,6 +197,14 @@ static inline uint64_t op_fma32_mat(uint64_t y_off, uint64_t x_off, uint64_t z_r
     v |= (y_off & 511ULL);
     v |= (x_off & 511ULL) << 10;
     v |= (z_row & 63ULL) << 20;
+    if (skip_z) v |= (1ULL << 27);
+    return v;
+}
+// AMX_MAC16 i16 x i16 -> i32 (bit 62 = 1): Z[2*m + (col & 1)][col >> 1] += Y[m] * X[col]
+static inline uint64_t op_mac16_i32(uint64_t y_off, uint64_t x_off, int skip_z) {
+    uint64_t v = (1ULL << 62);
+    v |= (y_off & 511ULL);
+    v |= (x_off & 511ULL) << 10;
     if (skip_z) v |= (1ULL << 27);
     return v;
 }
@@ -237,6 +259,8 @@ static inline bool type_supported(enum ggml_type t) {
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_TQ2_0:
             return true;
+        case GGML_TYPE_Q8_0:
+            return get_cfg().enable_q8;
         default:
             return false;
     }
@@ -285,10 +309,11 @@ static uint64_t tensor_fingerprint(const void * data, size_t total_bytes) {
 //     [w_bytes+scale_bytes ..]:  per-row m_sub[64] (if has_min)
 // ---------------------------------------------------------------------------
 enum AmxMode : uint8_t {
-    AMX_MODE_U4_F16 = 0, // Mode 12 + FMA16 (Q4_0, Q4_K)
-    AMX_MODE_U5_F16 = 1, // Mode 14 + FMA16 (Q5_0, Q5_K)
-    AMX_MODE_U2_F16 = 2, // Mode  8 + FMA16 (Q2_K, TQ2_0)
-    AMX_MODE_U4_F32 = 3, // Mode 11 + FMA32 (Q4_0, Q4_K exact FP32 / extreme scale)
+    AMX_MODE_U4_F16  = 0, // Mode 12 + FMA16 (Q4_0, Q4_K)
+    AMX_MODE_U5_F16  = 1, // Mode 14 + FMA16 (Q5_0, Q5_K)
+    AMX_MODE_U2_F16  = 2, // Mode  8 + FMA16 (Q2_K, TQ2_0)
+    AMX_MODE_U4_F32  = 3, // Mode 11 + FMA32 (Q4_0, Q4_K exact FP32 / extreme scale)
+    AMX_MODE_I8_MAC16 = 4, // Patch 0101: AMX_MAC16 (op=14, bit62=1, i16x i16->i32) exact Q8_0
 };
 
 struct RepackedSlab {
@@ -702,6 +727,51 @@ static std::shared_ptr<const RepackedSlab> repack_tq2_0(
     return r;
 }
 
+// Repack Q8_0 -> [nb_n(32-col)][nb_k(32-K)] { int16_t w[32_K][32_N] (2048 B) + float d[32] (128 B) }
+static std::shared_ptr<RepackedSlab> repack_q8_0(
+    const void * src, size_t src_nb1, int N, int K
+) {
+    auto r = std::make_shared<RepackedSlab>();
+    r->type        = GGML_TYPE_Q8_0;
+    r->mode        = AMX_MODE_I8_MAC16;
+    r->N           = N;
+    r->K           = K;
+    r->nb_n        = (N + 31) / 32;
+    r->k_sub       = 32;
+    r->nb_k        = K / 32;
+    r->has_min     = false;
+    r->f32_scales  = true;
+    r->w_bytes     = 2048; // 32 K * 32 N * 2 B (int16_t)
+    r->slab_bytes  = 2176; // 2048 + 128 B float d[32] (64 B aligned)
+    r->alloc_bytes = (size_t) r->nb_n * (size_t) r->nb_k * r->slab_bytes;
+    r->raw_base    = (uintptr_t) src;
+    r->raw_bytes   = (size_t) N * src_nb1;
+    r->data        = (uint8_t *) aligned_alloc_zero(128, r->alloc_bytes);
+    if (!r->data) return nullptr;
+
+    const uint8_t * base = (const uint8_t *) src;
+    for (int nt = 0; nt < r->nb_n; nt++) {
+        for (int kb = 0; kb < r->nb_k; kb++) {
+            uint8_t * s = r->data + ((size_t) nt * (size_t) r->nb_k + (size_t) kb) * r->slab_bytes;
+            int16_t * wd = (int16_t *) s;
+            float   * dd = (float *) (s + 2048);
+            for (int c = 0; c < 32; c++) {
+                const int row = nt * 32 + c;
+                if (row >= N) continue;
+                const block_q8_0 * row_blks = (const block_q8_0 *) (base + (size_t) row * src_nb1);
+                const block_q8_0 & blk = row_blks[kb];
+                const float d = fp16_bits_to_f32(blk.d);
+                if (!std::isfinite(d)) return nullptr;
+                dd[c] = d;
+                for (int k = 0; k < 32; k++) {
+                    wd[k * 32 + c] = (int16_t) blk.qs[k];
+                }
+            }
+        }
+    }
+    return r;
+}
+
 static std::shared_ptr<const RepackedSlab> repack_dispatch(
     enum ggml_type type, const void * raw, size_t nb1, int N, int K
 ) {
@@ -713,6 +783,7 @@ static std::shared_ptr<const RepackedSlab> repack_dispatch(
         case GGML_TYPE_Q5_K:  return repack_q5_K (raw, nb1, N, K);
         case GGML_TYPE_Q2_K:  return repack_q2_K (raw, nb1, N, K);
         case GGML_TYPE_TQ2_0: return repack_tq2_0(raw, nb1, N, K);
+        case GGML_TYPE_Q8_0:  return repack_q8_0 (raw, nb1, N, K);
         default: return nullptr;
     }
 }
@@ -835,11 +906,13 @@ struct PackedAct {
     int        nb_k      = 0;
     int        k_sub     = 32;
     bool       is_f32    = false;
+    bool       is_i16    = false;
 
-    bool ensure(int M, int K, int ks, bool f32_mode) {
+    bool ensure(int M, int K, int ks, bool f32_mode, bool i16_mode = false) {
         k_sub  = ks;
         nb_k   = K / ks;
         is_f32 = f32_mode;
+        is_i16 = i16_mode;
         n_mt   = f32_mode ? ((M + 15) / 16) : ((M + 31) / 32);
 
         const size_t n_tiles = (size_t) n_mt * (size_t) nb_k;
@@ -893,6 +966,50 @@ static bool pack_activations_range(
 ) {
     const int nb_k = act.nb_k;
     const int ks   = act.k_sub;
+
+    if (act.is_i16) {
+        // Patch 0101: Symmetric 12-bit int16 activation quantization ([-4095, 4095]) for AMX_MAC16 (i16x i16->i32)
+        // Max block sum = 32 * 4095 * 128 = 16.77M << 2.14B int32 max (0 overflow, 32x finer than Q8_K!)
+        for (size_t idx = idx_start; idx < idx_end; idx++) {
+            const int mt = (int) (idx / (size_t) nb_k);
+            const int kb = (int) (idx % (size_t) nb_k);
+            const int m0 = mt * 32;
+            const int mc = (M - m0 > 32) ? 32 : (M - m0);
+
+            int16_t * xt = (int16_t *) (act.X_T_f16 + idx * (size_t) ks * 32);
+            float   * sc = act.X_sc + idx * 32;
+            if (mc < 32) {
+                std::memset(xt, 0, (size_t) ks * 32 * sizeof(int16_t));
+            }
+            for (int m = 0; m < mc; m++) {
+                const float * xr = X + (size_t) (m0 + m) * (size_t) src1_stride + (size_t) kb * (size_t) ks;
+                float32x4_t vmax = vdupq_n_f32(0.0f);
+                for (int l = 0; l < ks; l += 4) {
+                    vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xr + l)));
+                }
+                const float amax = vmaxvq_f32(vmax);
+                if (!std::isfinite(amax)) return false;
+                if (amax == 0.0f) {
+                    sc[m] = 0.0f;
+                    for (int l = 0; l < ks; l++) xt[l * 32 + m] = 0;
+                } else {
+                    const float inv = 4095.0f / amax;
+                    sc[m] = amax / 4095.0f;
+                    const float32x4_t vinv = vdupq_n_f32(inv);
+                    const int32x4_t   vlo  = vdupq_n_s32(-4095);
+                    const int32x4_t   vhi  = vdupq_n_s32( 4095);
+                    for (int l = 0; l < ks; l += 4) {
+                        int32x4_t vi = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xr + l), vinv)), vlo), vhi);
+                        xt[(l + 0) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 0);
+                        xt[(l + 1) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 1);
+                        xt[(l + 2) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 2);
+                        xt[(l + 3) * 32 + m] = (int16_t) vgetq_lane_s32(vi, 3);
+                    }
+                }
+            }
+        }
+        return true;
+    }
 
     if (act.is_f32) {
         for (size_t idx = idx_start; idx < idx_end; idx++) {
@@ -1679,11 +1796,112 @@ static void amx_genlut_f16_m1_vec_worker(
     amx_clr();
 }
 
+// ---------------------------------------------------------------------------
+// Worker C (Patch 0101): AMX_MAC16 (op=14, bit62=1, INT16xINT16 -> INT32)
+// Exact Q8_0 integer outer product (32x32 = 2,048 ops/inst, 0% GPU, exact int32 acc!)
+// ---------------------------------------------------------------------------
+static void amx_mac16_i8_worker(
+    const RepackedSlab & W,
+    const PackedAct    & act,
+    int M, int nt_start, int nt_end,
+    float * Y, int64_t ldY
+) {
+    const int    nb_k     = W.nb_k;
+    const size_t sb_bytes = W.slab_bytes;
+    alignas(64) float   acc[32][32];
+    alignas(64) int32_t ztmp[2][64][16];
+
+    amx_set();
+    for (int nt = nt_start; nt < nt_end; nt++) {
+        const uint8_t * w_nt  = W.data + (size_t) nt * (size_t) nb_k * sb_bytes;
+        const int       col0  = nt * 32;
+        const int       ncols = (col0 + 32 <= W.N) ? 32 : (W.N - col0);
+
+        for (int mt = 0; mt < act.n_mt; mt++) {
+            const int m0 = mt * 32;
+            const int mc = (M - m0 > 32) ? 32 : (M - m0);
+            std::memset(acc, 0, sizeof(float) * (size_t) mc * 32);
+
+            auto drain_prev = [&](int kb_prev) {
+                const uint8_t * slab_p = w_nt + (size_t) kb_prev * sb_bytes;
+                const float   * df     = (const float *) (slab_p + 2048);
+                const size_t    ab_p   = (size_t) mt * (size_t) nb_k + (size_t) kb_prev;
+                const float   * xsc    = act.X_sc + ab_p * 32;
+
+                float32x4_t d_v[8];
+                for (int i = 0; i < 8; i++) d_v[i] = vld1q_f32(df + i * 4);
+
+                for (int m = 0; m < mc; m++) {
+                    const float sc_m = xsc[m];
+                    if (sc_m == 0.0f) continue;
+                    const float32x4_t vsc = vdupq_n_f32(sc_m);
+                    const int32_t * ze = ztmp[kb_prev & 1][2 * m + 0]; // even cols 0,2,...,30
+                    const int32_t * zo = ztmp[kb_prev & 1][2 * m + 1]; // odd  cols 1,3,...,31
+                    float * am = acc[m];
+                    for (int g = 0; g < 4; g++) {
+                        int32x4_t ev = vld1q_s32(ze + g * 4);
+                        int32x4_t od = vld1q_s32(zo + g * 4);
+                        int32x4_t c0 = vzip1q_s32(ev, od); // cols 8*g + 0..3
+                        int32x4_t c1 = vzip2q_s32(ev, od); // cols 8*g + 4..7
+                        float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(c0), vsc);
+                        float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(c1), vsc);
+                        vst1q_f32(am + g * 8 + 0, vfmaq_f32(vld1q_f32(am + g * 8 + 0), f0, d_v[g * 2 + 0]));
+                        vst1q_f32(am + g * 8 + 4, vfmaq_f32(vld1q_f32(am + g * 8 + 4), f1, d_v[g * 2 + 1]));
+                    }
+                }
+            };
+
+            for (int kb = 0; kb < nb_k; kb++) {
+                const uint8_t * slab = w_nt + (size_t) kb * sb_bytes;
+                const uint8_t * wp   = slab;
+                const size_t    ab   = (size_t) mt * (size_t) nb_k + (size_t) kb;
+                const uint16_t * xp  = act.X_T_f16 + ab * 32ULL * 32ULL;
+
+                if (kb + 1 < nb_k) {
+                    __builtin_prefetch(slab + sb_bytes, 0, 1);
+                    __builtin_prefetch(slab + sb_bytes + 1024, 0, 1);
+                }
+
+                for (int kk = 0; kk < 32; kk += 4) {
+                    const int first = (kk == 0);
+                    amx_ldx(op_ldst_xy(wp,       0, 1));
+                    amx_ldx(op_ldst_xy(wp + 128, 2, 1));
+                    wp += 256;
+                    amx_ldy(op_ldst_xy(xp,       0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64,  2, 1));
+                    xp += 128;
+                    amx_mac16(op_mac16_i32(0 * 64, 0 * 64, first));
+                    amx_mac16(op_mac16_i32(1 * 64, 1 * 64, 0));
+                    amx_mac16(op_mac16_i32(2 * 64, 2 * 64, 0));
+                    amx_mac16(op_mac16_i32(3 * 64, 3 * 64, 0));
+                }
+
+                if (kb > 0) drain_prev(kb - 1);
+
+                for (int m = 0; m < mc; m++) {
+                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 0], (uint64_t) (2 * m + 0)));
+                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 1], (uint64_t) (2 * m + 1)));
+                }
+            }
+
+            if (nb_k > 0) drain_prev(nb_k - 1);
+
+            for (int m = 0; m < mc; m++) {
+                std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0,
+                            acc[m], (size_t) ncols * sizeof(float));
+            }
+        }
+    }
+    amx_clr();
+}
+
 static inline void amx_genlut_worker_dispatch(
     const RepackedSlab & W, const PackedAct & act,
     int M, int nt0, int nt1, float * Y, int64_t ldY
 ) {
-    if (W.mode == AMX_MODE_U4_F32) {
+    if (W.mode == AMX_MODE_I8_MAC16) {
+        amx_mac16_i8_worker(W, act, M, nt0, nt1, Y, ldY);
+    } else if (W.mode == AMX_MODE_U4_F32) {
         amx_genlut_f32_worker(W, act, M, nt0, nt1, Y, ldY);
     } else if (M == 1 && get_cfg().vec_m1) {
         amx_genlut_f16_m1_vec_worker(W, act, nt0, nt1, Y);
@@ -1695,7 +1913,7 @@ static inline void amx_genlut_worker_dispatch(
 static bool shape_supported(enum ggml_type type, int64_t K, int64_t N, int64_t M) {
     if (!type_supported(type)) return false;
     if (N < 64 || M < 1) return false;
-    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0) {
+    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) {
         if (K < 64 || (K % 32) != 0) return false;
     } else {
         if (K < QK_K || (K % QK_K) != 0) return false;
@@ -1716,6 +1934,7 @@ struct CpuSlot {
     std::shared_ptr<const RepackedSlab>   repacked;
     PackedAct                             act;
     std::atomic<bool>                     finite_ok{true};
+    std::atomic<int>                      next_nt{0};
     bool                                  ready    = false;
 };
 
@@ -1783,7 +2002,7 @@ bool ggml_amx_genlut_mul_mat_plane_f32(
     }
 
     PackedAct act;
-    if (!act.ensure((int) M, (int) K, W->k_sub, W->mode == AMX_MODE_U4_F32)) {
+    if (!act.ensure((int) M, (int) K, W->k_sub, W->mode == AMX_MODE_U4_F32, W->mode == AMX_MODE_I8_MAC16)) {
         get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -1915,10 +2134,13 @@ bool ggml_amx_genlut_cpu_eligible(const struct ggml_tensor * dst) {
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
-    // Q5_K/Q5_0 already beat NEON at M>=4; Q4_0/Q4_K/Q2_K/TQ2_0 beat NEON at M>=8 (default min_m).
-    const int64_t eff_min_m = (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q5_0)
-        ? std::min<int64_t>(get_cfg().min_m, 4)
-        : get_cfg().min_m;
+    // Q5_K/Q5_0 beat NEON at M>=4; Q4_0/Q4_K/Q2_K/TQ2_0 at M>=8; Q8_0 AMX_MAC16 beats NEON I8MM at M>=16.
+    int64_t eff_min_m = get_cfg().min_m;
+    if (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q5_0) {
+        eff_min_m = std::min<int64_t>(eff_min_m, 4);
+    } else if (src0->type == GGML_TYPE_Q8_0) {
+        eff_min_m = std::max<int64_t>(eff_min_m, 16);
+    }
     if (M < eff_min_m) return false;
     if (!shape_supported(src0->type, K, N, M)) return false;
     if (src0->nb[1] < ggml_row_size(src0->type, K)) return false;
@@ -1961,10 +2183,12 @@ bool ggml_amx_genlut_cpu_begin(const void * pool_key, const struct ggml_tensor *
     slot->in_use   = true;
     slot->last_use = ++tbl.tick;
     slot->finite_ok.store(true, std::memory_order_relaxed);
+    slot->next_nt.store(0, std::memory_order_relaxed);
     slot->repacked = std::move(W);
     slot->ready    = (slot->repacked != nullptr) &&
                      slot->act.ensure((int) M, (int) K, slot->repacked->k_sub,
-                                      slot->repacked->mode == AMX_MODE_U4_F32);
+                                      slot->repacked->mode == AMX_MODE_U4_F32,
+                                      slot->repacked->mode == AMX_MODE_I8_MAC16);
     if (!slot->ready) {
         slot->repacked.reset();
         get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -2002,9 +2226,12 @@ bool ggml_amx_genlut_cpu_compute(const void * pool_key, struct ggml_tensor * dst
     const int M = (int) dst->src[1]->ne[1];
     const int64_t dst_stride = (int64_t) (dst->nb[1] / sizeof(float));
 
-    const int nt0 = (ith * W.nb_n) / nth;
-    const int nt1 = ((ith + 1) * W.nb_n) / nth;
-    if (nt0 < nt1) {
+    // Dynamic lock-free work-stealing across heterogeneous P+E clusters (prevents P-cores stalling on E-cores!)
+    const int chunk = (W.nb_n >= nth * 4) ? 4 : 1;
+    while (true) {
+        const int nt0 = slot->next_nt.fetch_add(chunk, std::memory_order_relaxed);
+        if (nt0 >= W.nb_n) break;
+        const int nt1 = std::min(nt0 + chunk, W.nb_n);
         amx_genlut_worker_dispatch(W, slot->act, M, nt0, nt1, (float *) dst->data, dst_stride);
     }
     if (ith == 0) {

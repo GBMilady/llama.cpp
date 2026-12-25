@@ -495,6 +495,15 @@ void * ggml_metal_device_lossless_tex_acquire(
         enum ggml_type type,
         uint64_t content_hash);
 
+// Patch 0101: Uncached Metal 3 MTLIO cold file read directly into a page-aligned host/shared GPU buffer
+bool ggml_metal_device_read_file_uncached(
+        ggml_metal_device_t dev,
+        const char        * path,
+        uint64_t            file_offset,
+        size_t              n_bytes,
+        void              * dst_ptr,
+        size_t              dst_size);
+
 #ifdef __cplusplus
 }
 #endif

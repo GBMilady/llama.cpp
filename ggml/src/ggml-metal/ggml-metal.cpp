@@ -741,6 +741,20 @@ void ggml_backend_metal_capture_next_compute(ggml_backend_t backend) {
     ggml_metal_capture_next_compute(ctx);
 }
 
+bool ggml_backend_metal_read_file_uncached(
+        ggml_backend_t backend,
+        const char   * path,
+        uint64_t       file_offset,
+        size_t         n_bytes,
+        void         * dst_ptr,
+        size_t         dst_size) {
+    if (!ggml_backend_is_metal(backend) || !backend->device) {
+        return false;
+    }
+    ggml_metal_device_t ctx_dev = (ggml_metal_device_t) backend->device->context;
+    return ggml_metal_device_read_file_uncached(ctx_dev, path, file_offset, n_bytes, dst_ptr, dst_size);
+}
+
 // backend device
 
 static const char * ggml_backend_metal_device_get_name(ggml_backend_dev_t dev) {

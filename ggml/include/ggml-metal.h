@@ -65,6 +65,16 @@ GGML_BACKEND_API void ggml_metal_midcb_register(const struct ggml_tensor * tenso
 GGML_BACKEND_API void ggml_metal_midcb_clear   (void * owner_tag);
 GGML_BACKEND_API void ggml_metal_midcb_wait_all(void);
 
+// Patch 0101: Uncached Metal 3 MTLIO cold file read directly into page-aligned shared GPU memory
+// (uses MTLIOAccelDevice::newUncachedIOFileHandleWithURL:error: when available, zero page-cache bloat).
+GGML_BACKEND_API bool ggml_backend_metal_read_file_uncached(
+        ggml_backend_t backend,
+        const char   * path,
+        uint64_t       file_offset,
+        size_t         n_bytes,
+        void         * dst_ptr,
+        size_t         dst_size);
+
 #ifdef __cplusplus
 }
 #endif

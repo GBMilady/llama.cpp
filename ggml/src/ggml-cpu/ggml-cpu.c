@@ -613,6 +613,13 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     }
 
     // wait for other threads
+#if defined(__APPLE__) && defined(__aarch64__) && !defined(GGML_TSAN_ENABLED)
+    // Patch 0101: ARMv8.1-A LSE acquire exit (ldar paired with last thread's ldaddal) avoids
+    // the redundant trailing `dmb ish` full store-buffer drain on Apple Silicon P/E clusters.
+    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
+        ggml_thread_cpu_relax();
+    }
+#else
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
         ggml_thread_cpu_relax();
     }
@@ -624,6 +631,7 @@ void ggml_barrier(struct ggml_threadpool * tp) {
     #else
     atomic_thread_fence(memory_order_seq_cst);
     #endif
+#endif
 #endif
 }
 

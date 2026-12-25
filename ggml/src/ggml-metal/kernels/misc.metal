@@ -3066,3 +3066,34 @@ kernel void kernel_dsv4_hc_post_sig2_rms_norm_mul_f32(
         }
     }
 }
+
+// Patch 0099: Zero-CPU-Bounce Metal <-> H15 ANE SharedEvent IOSurface Pack / Unpack Kernels
+struct ggml_metal_kargs_ane_io {
+    int32_t K;
+    int32_t n_tok;
+    int32_t w_tile;
+    int32_t row_stride_h;
+};
+
+kernel void kernel_ane_pack_f32_to_f16_T(
+        constant ggml_metal_kargs_ane_io & args,
+        device const float               * src,
+        device half                      * dst,
+        uint2 gid [[thread_position_in_grid]]) {
+    const int32_t t = (int32_t) gid.x;
+    const int32_t c = (int32_t) gid.y;
+    if (t >= args.w_tile || c >= args.K) return;
+    const float v = (t < args.n_tok) ? clamp(src[(int64_t) t * args.K + c], -65504.0f, 65504.0f) : 0.0f;
+    dst[(int64_t) c * args.row_stride_h + t] = half(v);
+}
+
+kernel void kernel_ane_unpack_f16_T_to_f32(
+        constant ggml_metal_kargs_ane_io & args,
+        device const half                * src,
+        device float                     * dst,
+        uint2 gid [[thread_position_in_grid]]) {
+    const int32_t t = (int32_t) gid.x;
+    const int32_t c = (int32_t) gid.y;
+    if (t >= args.n_tok || c >= args.K) return;
+    dst[(int64_t) t * args.K + c] = float(src[(int64_t) c * args.row_stride_h + t]);
+}

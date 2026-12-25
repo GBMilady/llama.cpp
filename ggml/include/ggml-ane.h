@@ -11,10 +11,23 @@ extern "C" {
 #endif
 
 enum ggml_ane_weight_mode {
-    GGML_ANE_MODE_DENSE      = 0, // FP16 dense weights (exact FP16)
-    GGML_ANE_MODE_PALETTE256 = 1, // Per-row normalized 8-bit 256-entry LUT
-    GGML_ANE_MODE_PALETTE16  = 2, // Per-row normalized 4-bit 16-entry LUT
-    GGML_ANE_MODE_AUTO       = 3, // Dense FP16 when M*K <= 12M (fits 24 MiB SRAM), Palette256 above
+    GGML_ANE_MODE_DENSE            = 0, // FP16 dense weights (exact FP16)
+    GGML_ANE_MODE_PALETTE256       = 1, // Per-row normalized 8-bit 256-entry LUT
+    GGML_ANE_MODE_PALETTE16        = 2, // Per-row normalized 4-bit 16-entry LUT
+    GGML_ANE_MODE_AUTO             = 3, // Dense FP16 when M*K <= 12M (fits 24 MiB SRAM), Palette256 above
+    GGML_ANE_MODE_INT8_W8A16       = 4, // Native ANECIR Int8 weights + Float16 activations -> Float16 (2x wt BW!)
+    GGML_ANE_MODE_INT8_W8A8        = 5, // Native ANECIR Int8 weights + Int8 activations -> Float16 (2x act+wt BW, -35% ANE W!)
+    GGML_ANE_MODE_PALETTE16_SPARSE = 6, // Native ANECIR Palette16Sparse (4-bit LUT + 1-bit zero mask, HW MAC clock-gating!)
+};
+
+// Zero-copy IOSurface backing metadata for hardware Metal <-> ANE SharedEvent bridge (Patch 0099)
+struct ggml_ane_hw_io {
+    void   * in_base;
+    size_t   in_bytes;
+    void   * out_base;
+    size_t   out_bytes;
+    int32_t  row_stride_h;
+    int32_t  w_tile;
 };
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -143,6 +156,31 @@ GGML_API void ggml_ane_print_stats(void);
 GGML_API void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port);
 GGML_API void   ggml_ane_shared_event_release(void * io_ev);
 GGML_API bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms);
+
+// Queries zero-copy IOSurface base/size/stride for a prewarmed single-tile SwiGLU FFN bundle.
+GGML_API bool ggml_ane_swiglu_ffn_get_hw_io(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        struct ggml_ane_hw_io    * out_io);
+
+// Submits a single-tile SwiGLU FFN directly to H15 ANE waiting in hardware on (io_ev, wait_val)
+// and signaling (io_ev, signal_val) directly back to AGX Metal (zero CPU bounce).
+// If H15 faults, on_error(userdata) is called and (io_ev, signal_val) is advanced fail-safe so
+// Metal never deadlocks on encodeWaitForEvent.
+GGML_API bool ggml_ane_swiglu_ffn_submit_hw_event(
+        const struct ggml_tensor * w_gate,
+        const struct ggml_tensor * w_up,
+        const struct ggml_tensor * w_down,
+        int32_t                    w_tile,
+        enum ggml_ane_weight_mode  mode,
+        void                     * io_ev,
+        uint64_t                   wait_val,
+        uint64_t                   signal_val,
+        void                    (* on_error)(void *),
+        void                     * userdata);
 
 #else
 
@@ -280,6 +318,18 @@ static inline void * ggml_ane_shared_event_from_mtl_port(uint32_t mach_port) { (
 static inline void   ggml_ane_shared_event_release(void * io_ev) { (void) io_ev; }
 static inline bool   ggml_ane_shared_event_wait(void * io_ev, uint64_t value, uint64_t timeout_ms) {
     (void) io_ev; (void) value; (void) timeout_ms; return false;
+}
+static inline bool ggml_ane_swiglu_ffn_get_hw_io(
+        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
+        int32_t w_tile, enum ggml_ane_weight_mode mode, struct ggml_ane_hw_io * out_io) {
+    (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode; (void) out_io; return false;
+}
+static inline bool ggml_ane_swiglu_ffn_submit_hw_event(
+        const struct ggml_tensor * w_gate, const struct ggml_tensor * w_up, const struct ggml_tensor * w_down,
+        int32_t w_tile, enum ggml_ane_weight_mode mode, void * io_ev,
+        uint64_t wait_val, uint64_t signal_val, void (* on_error)(void *), void * userdata) {
+    (void) w_gate; (void) w_up; (void) w_down; (void) w_tile; (void) mode;
+    (void) io_ev; (void) wait_val; (void) signal_val; (void) on_error; (void) userdata; return false;
 }
 
 #endif

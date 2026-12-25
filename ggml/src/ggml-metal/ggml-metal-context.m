@@ -1508,11 +1508,20 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
         // short-hand
         id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
-        // Opt-in hardware per-op GPU profiler (GGML_METAL_PROFILE=1): zero overhead when unset
+        // Opt-in hardware per-op GPU profiler:
+        //   GGML_METAL_PROFILE=1 : per-op MTLCommandBuffer GPUStartTime/GPUEndTime (legacy)
+        //   GGML_METAL_PROFILE=2 : Patch 0107 single-CB MTLCounterSampleBuffer (1.000 ns HW stage-boundary timestamps,
+        //                          zero CB-splitting distortion + exact inter-encoder hardware barrier gap!)
+        // Zero overhead when unset.
         static int metal_profile_env = -1;
+        static int metal_profile_min_nodes = 32;
         if (metal_profile_env < 0) {
             const char * ev = getenv("GGML_METAL_PROFILE");
             metal_profile_env = (ev && atoi(ev) > 0) ? atoi(ev) : 0;
+            const char * mn = getenv("GGML_METAL_PROFILE_MIN_NODES");
+            if (mn && atoi(mn) > 0) {
+                metal_profile_min_nodes = atoi(mn);
+            }
         }
         if (metal_profile_env == 0 && ctx->abort_callback == NULL && !use_capture) {
             if (ggml_metal_try_ane_shexp(ctx, gf, queue)) {
@@ -1526,7 +1535,226 @@ enum ggml_status ggml_metal_graph_compute(ggml_metal_t ctx, struct ggml_cgraph *
                 return GGML_STATUS_FAILED;
             }
         }
-        if (metal_profile_env > 0 && gf->n_nodes >= 32) {
+        if (metal_profile_env >= 2 && gf->n_nodes >= metal_profile_min_nodes) {
+            if (@available(macOS 11.0, iOS 14.0, *)) {
+                id<MTLDevice> mtl_dev = (id<MTLDevice>) ggml_metal_device_get_obj(ctx->dev);
+                static id<MTLCounterSampleBuffer> g_prof2_csb = nil;
+                static double g_prof2_gpu_hz = 0.0;
+                static int    g_prof2_init   = 0;
+                const int MAX_ENC_PER_CB = 2048;
+
+                if (g_prof2_init == 0) {
+                    g_prof2_init = -1;
+                    if ([mtl_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+                        id<MTLCounterSet> ts_set = nil;
+                        for (id<MTLCounterSet> cs in mtl_dev.counterSets) {
+                            if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) {
+                                ts_set = cs;
+                                break;
+                            }
+                        }
+                        if (ts_set != nil) {
+                            MTLCounterSampleBufferDescriptor * desc = [[MTLCounterSampleBufferDescriptor alloc] init];
+                            desc.counterSet  = ts_set;
+                            desc.sampleCount = (NSUInteger) (MAX_ENC_PER_CB * 2);
+                            desc.storageMode = MTLStorageModeShared;
+                            NSError * err = nil;
+                            g_prof2_csb = [mtl_dev newCounterSampleBufferWithDescriptor:desc error:&err];
+                            [desc release];
+                            if (g_prof2_csb != nil) {
+                                // Calibrate GPU timestamp frequency once against CPU monotonic clock (exact 1000.000 MHz on Apple9)
+                                MTLTimestamp cpu0 = 0, gpu0 = 0, cpu1 = 0, gpu1 = 0;
+                                [mtl_dev sampleTimestamps:&cpu0 gpuTimestamp:&gpu0];
+                                usleep(20000);
+                                [mtl_dev sampleTimestamps:&cpu1 gpuTimestamp:&gpu1];
+                                if (cpu1 > cpu0 && gpu1 > gpu0) {
+                                    g_prof2_gpu_hz = (double) (gpu1 - gpu0) / ((double) (cpu1 - cpu0) * 1e-9);
+                                } else {
+                                    g_prof2_gpu_hz = 1.0e9;
+                                }
+                                g_prof2_init = 1;
+                            }
+                        }
+                    }
+                }
+
+                if (g_prof2_init == 1 && g_prof2_csb != nil) {
+                    static int prof2_call = 0;
+                    prof2_call++;
+
+                    typedef struct {
+                        char   key[128];
+                        int    count;
+                        double us;
+                    } prof2_bucket_t;
+                    static prof2_bucket_t buckets[2048];
+                    static char enc_keys[2048][128];
+                    static double gap_ns_list[2048];
+                    int n_buckets = 0;
+                    int total_encs = 0;
+                    int n_gaps = 0;
+                    double total_gpu_us = 0.0;
+                    double total_gap_us = 0.0;
+                    double total_ovl_us = 0.0;
+                    double total_span_us = 0.0;
+
+                    for (int i0 = 0; i0 < gf->n_nodes; ) {
+                        id<MTLCommandBuffer> cb = [queue commandBufferWithUnretainedReferences];
+                        [cb retain];
+                        [cb enqueue];
+
+                        int n_enc = 0;
+                        while (i0 < gf->n_nodes && n_enc < MAX_ENC_PER_CB) {
+                            struct ggml_tensor * node = gf->nodes[i0];
+                            if (ggml_op_is_empty(node->op) || ggml_is_empty(node)) {
+                                i0++;
+                                continue;
+                            }
+
+                            const int i1 = MIN(i0 + 16, gf->n_nodes);
+                            ggml_metal_encoder_set_counter_sample_buffer((void *) g_prof2_csb, n_enc * 2, n_enc * 2 + 1);
+                            ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cb, gf, ctx->finfo, i0, i1, false, false, 0);
+                            const int res = ggml_metal_op_encode(ctx_op, 0);
+                            ggml_metal_op_free(ctx_op);
+                            ggml_metal_encoder_set_counter_sample_buffer(NULL, 0, 0);
+
+                            const char * op_name = ggml_op_name(node->op);
+                            const char * s0_type = node->src[0] ? ggml_type_name(node->src[0]->type) : "-";
+                            const char * w_name  = node->src[0] ? node->src[0]->name : "";
+                            if (strncmp(w_name, "blk.", 4) == 0) {
+                                const char * dot = strchr(w_name + 4, '.');
+                                if (dot) w_name = dot + 1;
+                            }
+                            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
+                                snprintf(enc_keys[n_enc], sizeof(enc_keys[n_enc]), "%-10s %-4s %-22.22s [%lld,%lld,%lld]x%lld",
+                                         op_name, s0_type, w_name,
+                                         (long long)node->src[0]->ne[0], (long long)node->src[0]->ne[1], (long long)node->src[0]->ne[2],
+                                         (long long)node->ne[1]);
+                            } else {
+                                const char * n_name = node->name;
+                                char base[32];
+                                strncpy(base, n_name, 31); base[31] = 0;
+                                char * dash = strrchr(base, '-');
+                                if (dash && dash[1] >= '0' && dash[1] <= '9') *dash = 0;
+                                if (strncmp(base, "node_", 5) == 0) strcpy(base, "node");
+                                snprintf(enc_keys[n_enc], sizeof(enc_keys[n_enc]), "%-14s (f=%d) %-18.18s [%lld,%lld]",
+                                         op_name, res, base, (long long)node->ne[0], (long long)node->ne[1]);
+                            }
+                            n_enc++;
+
+                            int consumed = (res > 0 ? res : 1);
+                            while (i0 < gf->n_nodes && consumed > 0) {
+                                if (!ggml_op_is_empty(gf->nodes[i0]->op) && !ggml_is_empty(gf->nodes[i0])) {
+                                    consumed--;
+                                }
+                                i0++;
+                            }
+                        }
+
+                        [cb commit];
+                        [cb waitUntilCompleted];
+                        [cb release];
+
+                        if (n_enc > 0) {
+                            NSData * resolved = [g_prof2_csb resolveCounterRange:NSMakeRange(0, (NSUInteger) (n_enc * 2))];
+                            if (resolved && resolved.length >= (NSUInteger) (n_enc * 2 * sizeof(MTLCounterResultTimestamp))) {
+                                const MTLCounterResultTimestamp * ts = (const MTLCounterResultTimestamp *) resolved.bytes;
+                                const double tick_to_us = 1.0e6 / g_prof2_gpu_hz;
+                                uint64_t first_ts = MTLCounterErrorValue;
+                                uint64_t last_ts  = 0;
+                                uint64_t prev_end = MTLCounterErrorValue;
+
+                                for (int k = 0; k < n_enc; ++k) {
+                                    const uint64_t t_s = ts[k * 2 + 0].timestamp;
+                                    const uint64_t t_e = ts[k * 2 + 1].timestamp;
+                                    if (t_s != MTLCounterErrorValue && t_e != MTLCounterErrorValue && t_e >= t_s) {
+                                        if (first_ts == MTLCounterErrorValue || t_s < first_ts) first_ts = t_s;
+                                        if (t_e > last_ts) last_ts = t_e;
+                                        const double dt_us = (double) (t_e - t_s) * tick_to_us;
+                                        total_gpu_us += dt_us;
+                                        total_encs++;
+
+                                        if (prev_end != MTLCounterErrorValue) {
+                                            if (t_s >= prev_end) {
+                                                const double g_us = (double) (t_s - prev_end) * tick_to_us;
+                                                total_gap_us += g_us;
+                                                if (n_gaps < 2048) {
+                                                    gap_ns_list[n_gaps++] = g_us * 1000.0;
+                                                }
+                                            } else {
+                                                const uint64_t ovl_end = t_e < prev_end ? t_e : prev_end;
+                                                if (ovl_end > t_s) {
+                                                    total_ovl_us += (double) (ovl_end - t_s) * tick_to_us;
+                                                }
+                                            }
+                                        }
+                                        if (prev_end == MTLCounterErrorValue || t_e > prev_end) {
+                                            prev_end = t_e;
+                                        }
+
+                                        int found = -1;
+                                        for (int b = 0; b < n_buckets; ++b) {
+                                            if (strcmp(buckets[b].key, enc_keys[k]) == 0) { found = b; break; }
+                                        }
+                                        if (found < 0 && n_buckets < 2048) {
+                                            found = n_buckets++;
+                                            strncpy(buckets[found].key, enc_keys[k], 127);
+                                            buckets[found].key[127] = 0;
+                                            buckets[found].count = 0;
+                                            buckets[found].us = 0.0;
+                                        }
+                                        if (found >= 0) {
+                                            buckets[found].count++;
+                                            buckets[found].us += dt_us;
+                                        }
+                                    }
+                                }
+                                if (first_ts != MTLCounterErrorValue && last_ts > first_ts) {
+                                    total_span_us += (double) (last_ts - first_ts) * tick_to_us;
+                                }
+                            }
+                        }
+                    }
+
+                    for (int a = 0; a < n_buckets; ++a) {
+                        for (int b = a + 1; b < n_buckets; ++b) {
+                            if (buckets[b].us > buckets[a].us) {
+                                prof2_bucket_t tmp = buckets[a]; buckets[a] = buckets[b]; buckets[b] = tmp;
+                            }
+                        }
+                    }
+                    double p50_gap_ns = 0.0;
+                    if (n_gaps > 0) {
+                        for (int a = 0; a < n_gaps; ++a) {
+                            for (int b = a + 1; b < n_gaps; ++b) {
+                                if (gap_ns_list[b] < gap_ns_list[a]) {
+                                    double tmp = gap_ns_list[a]; gap_ns_list[a] = gap_ns_list[b]; gap_ns_list[b] = tmp;
+                                }
+                            }
+                        }
+                        p50_gap_ns = gap_ns_list[n_gaps / 2];
+                    }
+                    const double avg_gap_ns = n_gaps > 0 ? (total_gap_us * 1000.0) / n_gaps : 0.0;
+                    const double duty_pct   = total_span_us > 0.0 ? 100.0 * total_gpu_us / total_span_us : 0.0;
+
+                    fprintf(stderr,
+                            "\n=== GGML_METAL_PROFILE=2 (1ns HW CounterSampleBuffer @ %.3f MHz) call=%d nodes=%d encs=%d "
+                            "active=%.2f ms span=%.2f ms (duty=%.1f%%) ovl=%.2f ms gap=%.2f ms (avg=%.0f ns, p50=%.0f ns) ===\n",
+                            g_prof2_gpu_hz / 1.0e6, prof2_call, gf->n_nodes, total_encs,
+                            total_gpu_us / 1000.0, total_span_us / 1000.0, duty_pct,
+                            total_ovl_us / 1000.0, total_gap_us / 1000.0, avg_gap_ns, p50_gap_ns);
+                    const int lim = MIN(n_buckets, 45);
+                    for (int k = 0; k < lim; ++k) {
+                        fprintf(stderr, "  %6.2f ms (%5.1f%%) x%-4d (%7.2f us)  %s\n",
+                                buckets[k].us / 1000.0, 100.0 * buckets[k].us / (total_gpu_us > 0 ? total_gpu_us : 1.0),
+                                buckets[k].count, buckets[k].us / buckets[k].count, buckets[k].key);
+                    }
+                    ctx->cmd_buf_last = nil;
+                    return GGML_STATUS_SUCCESS;
+                }
+            }
+        }
+        if (metal_profile_env > 0 && gf->n_nodes >= metal_profile_min_nodes) {
             static int prof_call = 0;
             prof_call++;
             typedef struct {

@@ -1075,15 +1075,42 @@ struct ggml_metal_encoder {
     id<MTLComputeCommandEncoder> obj;
 };
 
+static _Thread_local void * g_encoder_csb       = NULL;
+static _Thread_local int    g_encoder_csb_start = 0;
+static _Thread_local int    g_encoder_csb_end   = 0;
+
+void ggml_metal_encoder_set_counter_sample_buffer(void * csb, int start_idx, int end_idx) {
+    g_encoder_csb       = csb;
+    g_encoder_csb_start = start_idx;
+    g_encoder_csb_end   = end_idx;
+}
+
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent) {
     ggml_metal_encoder_t res = calloc(1, sizeof(struct ggml_metal_encoder));
 
     id<MTLCommandBuffer> cmd_buf = (id<MTLCommandBuffer>) cmd_buf_raw;
 
-    if (concurrent) {
-        res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
-    } else {
-        res->obj = [cmd_buf computeCommandEncoder];
+    if (g_encoder_csb != NULL) {
+        void * csb_raw = g_encoder_csb;
+        const int s_idx = g_encoder_csb_start;
+        const int e_idx = g_encoder_csb_end;
+        g_encoder_csb = NULL;
+        if (@available(macOS 11.0, iOS 14.0, *)) {
+            MTLComputePassDescriptor * cpd = [MTLComputePassDescriptor computePassDescriptor];
+            cpd.dispatchType = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+            cpd.sampleBufferAttachments[0].sampleBuffer = (id<MTLCounterSampleBuffer>) csb_raw;
+            cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = (NSUInteger) s_idx;
+            cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex   = (NSUInteger) e_idx;
+            res->obj = [cmd_buf computeCommandEncoderWithDescriptor:cpd];
+        }
+    }
+
+    if (res->obj == nil) {
+        if (concurrent) {
+            res->obj = [cmd_buf computeCommandEncoderWithDispatchType: MTLDispatchTypeConcurrent];
+        } else {
+            res->obj = [cmd_buf computeCommandEncoder];
+        }
     }
 
     [res->obj retain];

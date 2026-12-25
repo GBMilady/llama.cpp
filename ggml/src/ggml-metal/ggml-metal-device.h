@@ -75,6 +75,10 @@ typedef struct ggml_metal_encoder * ggml_metal_encoder_t;
 ggml_metal_encoder_t ggml_metal_encoder_init(ggml_metal_cmd_buf_t cmd_buf_raw, bool concurrent);
 void ggml_metal_encoder_free(ggml_metal_encoder_t encoder);
 
+// Patch 0107: Optional thread-local MTLCounterSampleBuffer attachment for the next compute encoder
+// (consumed once by ggml_metal_encoder_init; zero overhead when csb == NULL).
+void ggml_metal_encoder_set_counter_sample_buffer(void * csb, int start_idx, int end_idx);
+
 void ggml_metal_encoder_debug_group_push(ggml_metal_encoder_t encoder, const char * name);
 void ggml_metal_encoder_debug_group_pop (ggml_metal_encoder_t encoder);
 

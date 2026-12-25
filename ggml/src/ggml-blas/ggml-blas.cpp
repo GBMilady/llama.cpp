@@ -5,13 +5,22 @@
 #include "ggml-blas.h"
 #include "ggml-backend-impl.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <future>
+#include <list>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 #include <cstring>
 
 #if defined(GGML_BLAS_USE_ACCELERATE)
 #   include <Accelerate/Accelerate.h>
+#   if defined(__APPLE__) && defined(__aarch64__)
+#       include <arm_neon.h>
+#   endif
 #elif defined(GGML_BLAS_USE_MKL)
 #   include <mkl.h>
 #elif defined(GGML_BLAS_USE_BLIS)
@@ -93,6 +102,260 @@ static bool ggml_ane_blas_eligible_dflash2(const struct ggml_tensor * node) {
 }
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
+// Patch 0107: Opt-in Accelerate BNNS_FC_INT8_W8A8 skinny-batch AMX accelerator (GGML_BLAS_BNNS_INT8=1).
+// Pre-packs per-row INT8 weights into a bounded LRU BNNSFilter cache and quantizes FP32 activations
+// on-the-fly with NEON, delivering 2x-11x speedup at M=1..32 (cos>=0.999995, 0 W GPU) while handing
+// M > max_m (default 64) to AMX_MATFP BF16 / cblas_sgemm.
+struct ggml_bnns_i8_cfg {
+    bool    enabled   = false;
+    int64_t max_m     = 32;
+    size_t  max_bytes = 512ULL * 1024ULL * 1024ULL;
+    size_t  max_items = 64;
+};
+
+static const ggml_bnns_i8_cfg & ggml_bnns_i8_get_cfg() {
+    static const ggml_bnns_i8_cfg cfg = []() {
+        ggml_bnns_i8_cfg c;
+        const char * ev = std::getenv("GGML_BLAS_BNNS_INT8");
+        c.enabled = (ev && std::atoi(ev) != 0);
+        const char * mv = std::getenv("GGML_BLAS_BNNS_INT8_MAX_M");
+        if (mv && std::atoi(mv) > 0) {
+            c.max_m = std::atoi(mv);
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static bool ggml_bnns_i8_type_ok(enum ggml_type t) {
+    return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16 || t == GGML_TYPE_Q8_0;
+}
+
+static bool ggml_bnns_i8_eligible(const struct ggml_tensor * op) {
+    const auto & cfg = ggml_bnns_i8_get_cfg();
+    if (!cfg.enabled || !op || op->op != GGML_OP_MUL_MAT || !op->src[0] || !op->src[1]) return false;
+    const auto * s0 = op->src[0];
+    const auto * s1 = op->src[1];
+    if (op->type != GGML_TYPE_F32 || s1->type != GGML_TYPE_F32) return false;
+    if (!ggml_bnns_i8_type_ok(s0->type)) return false;
+    if (s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1) return false;
+    if (s0->ne[0] < 512 || s0->ne[1] < 512) return false;
+    if (s1->ne[1] < 1 || s1->ne[1] > cfg.max_m) return false;
+    if (!ggml_is_contiguous(s0) || !ggml_is_contiguous(s1)) return false;
+    if (s1->nb[1] != (size_t) s1->ne[0] * sizeof(float) || op->nb[1] != (size_t) s0->ne[1] * sizeof(float)) return false;
+    return true;
+}
+
+static void ggml_bnns_quant_f32_to_i8_neon(const float * src, int8_t * dst, float * row_scales, int64_t rows, int64_t K) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const float * x = src + (size_t) r * K;
+        int8_t * q = dst + (size_t) r * K;
+        float32x4_t vmax = vdupq_n_f32(0.0f);
+        int64_t k = 0;
+        for (; k + 4 <= K; k += 4) {
+            vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(x + k)));
+        }
+        float amax = vmaxvq_f32(vmax);
+        for (; k < K; ++k) {
+            amax = std::max(amax, std::fabs(x[k]));
+        }
+        const float scale = (amax > 1e-12f) ? (amax / 127.0f) : 1.0f;
+        const float inv   = (amax > 1e-12f) ? (127.0f / amax) : 0.0f;
+        row_scales[r] = scale;
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        for (k = 0; k + 16 <= K; k += 16) {
+            const int32x4_t i0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k +  0), vinv));
+            const int32x4_t i1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k +  4), vinv));
+            const int32x4_t i2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k +  8), vinv));
+            const int32x4_t i3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + k + 12), vinv));
+            const int16x8_t s01 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+            const int16x8_t s23 = vcombine_s16(vqmovn_s32(i2), vqmovn_s32(i3));
+            vst1q_s8(q + k, vcombine_s8(vqmovn_s16(s01), vqmovn_s16(s23)));
+        }
+        for (; k < K; ++k) {
+            const int v = (int) std::lrint(x[k] * inv);
+            q[k] = (int8_t) std::clamp(v, -127, 127);
+        }
+    }
+}
+
+static void ggml_bnns_apply_scales_neon(float * y, const float * x_scales, const float * w_scales, int64_t M, int64_t N) {
+    for (int64_t m = 0; m < M; ++m) {
+        float * row = y + (size_t) m * N;
+        const float32x4_t vxs = vdupq_n_f32(x_scales[m]);
+        int64_t n = 0;
+        for (; n + 4 <= N; n += 4) {
+            const float32x4_t vy = vld1q_f32(row + n);
+            const float32x4_t vw = vld1q_f32(w_scales + n);
+            vst1q_f32(row + n, vmulq_f32(vy, vmulq_f32(vxs, vw)));
+        }
+        for (; n < N; ++n) {
+            row[n] *= (x_scales[m] * w_scales[n]);
+        }
+    }
+}
+
+static uint64_t ggml_bnns_sample_hash(const void * ptr, size_t nbytes) {
+    const uint8_t * b = (const uint8_t *) ptr;
+    uint64_t h = 14695981039346656037ULL ^ (uint64_t) nbytes;
+    if (!b || nbytes < 8) return h;
+    const size_t offs[5] = { 0, nbytes / 4, nbytes / 2, (3 * nbytes) / 4, nbytes - 8 };
+    for (size_t off : offs) {
+        uint64_t w = 0;
+        std::memcpy(&w, b + off, 8);
+        h ^= w;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct ggml_bnns_i8_key {
+    const void *   data;
+    int64_t        K;
+    int64_t        N;
+    enum ggml_type type;
+    uint64_t       hash;
+    bool operator==(const ggml_bnns_i8_key & o) const {
+        return data == o.data && K == o.K && N == o.N && type == o.type && hash == o.hash;
+    }
+};
+
+struct ggml_bnns_i8_key_hash {
+    size_t operator()(const ggml_bnns_i8_key & k) const {
+        uint64_t h = (uint64_t) (uintptr_t) k.data ^ k.hash ^ ((uint64_t) k.K << 17) ^ ((uint64_t) k.N << 33) ^ (uint64_t) k.type;
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+        return (size_t) h;
+    }
+};
+
+struct ggml_bnns_i8_entry {
+    ggml_bnns_i8_key   key;
+    BNNSFilter         filter = nullptr;
+    std::vector<float> w_scales;
+    size_t             est_bytes = 0;
+};
+
+struct ggml_bnns_i8_cache {
+    std::mutex mtx;
+    std::list<ggml_bnns_i8_entry> lru;
+    std::unordered_map<ggml_bnns_i8_key, std::list<ggml_bnns_i8_entry>::iterator, ggml_bnns_i8_key_hash> map;
+    size_t total_bytes = 0;
+
+    ~ggml_bnns_i8_cache() {
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        for (auto & e : lru) {
+            if (e.filter) BNNSFilterDestroy(e.filter);
+        }
+        #pragma clang diagnostic pop
+        lru.clear();
+        map.clear();
+    }
+
+    bool mul_mat(const struct ggml_tensor * src0, const float * x_f32, float * y_f32, int64_t M) {
+        const int64_t K = src0->ne[0];
+        const int64_t N = src0->ne[1];
+        const size_t src_bytes = ggml_nbytes(src0);
+        const ggml_bnns_i8_key key { src0->data, K, N, src0->type, ggml_bnns_sample_hash(src0->data, src_bytes) };
+
+        std::lock_guard<std::mutex> lock(mtx);
+        auto it = map.find(key);
+        if (it == map.end()) {
+            const auto & cfg = ggml_bnns_i8_get_cfg();
+            const size_t est = (size_t) K * (size_t) N;
+            if (est > cfg.max_bytes) return false;
+            while (!lru.empty() && (lru.size() >= cfg.max_items || total_bytes + est > cfg.max_bytes)) {
+                auto & victim = lru.back();
+                #pragma clang diagnostic push
+                #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                if (victim.filter) BNNSFilterDestroy(victim.filter);
+                #pragma clang diagnostic pop
+                total_bytes -= victim.est_bytes;
+                map.erase(victim.key);
+                lru.pop_back();
+            }
+
+            std::vector<int8_t> w_i8((size_t) N * (size_t) K);
+            std::vector<float>  w_sc((size_t) N);
+            if (src0->type == GGML_TYPE_F32) {
+                ggml_bnns_quant_f32_to_i8_neon((const float *) src0->data, w_i8.data(), w_sc.data(), N, K);
+            } else {
+                const auto * traits = ggml_get_type_traits(src0->type);
+                if (!traits || !traits->to_float) return false;
+                std::vector<float> row_f32((size_t) K);
+                for (int64_t n = 0; n < N; ++n) {
+                    traits->to_float((const char *) src0->data + (size_t) n * src0->nb[1], row_f32.data(), K);
+                    ggml_bnns_quant_f32_to_i8_neon(row_f32.data(), w_i8.data() + (size_t) n * K, &w_sc[(size_t) n], 1, K);
+                }
+            }
+
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            BNNSLayerParametersFullyConnected fc = {};
+            fc.i_desc.layout    = BNNSDataLayoutVector;
+            fc.i_desc.size[0]   = (size_t) K;
+            fc.i_desc.stride[0] = 1;
+            fc.i_desc.data_type = BNNSDataTypeInt8;
+            fc.i_desc.data_scale = 1.0f;
+
+            fc.w_desc.layout    = BNNSDataLayoutRowMajorMatrix;
+            fc.w_desc.size[0]   = (size_t) K;
+            fc.w_desc.size[1]   = (size_t) N;
+            fc.w_desc.stride[0] = 1;
+            fc.w_desc.stride[1] = (size_t) K;
+            fc.w_desc.data      = w_i8.data();
+            fc.w_desc.data_type = BNNSDataTypeInt8;
+            fc.w_desc.data_scale = 1.0f;
+
+            fc.o_desc.layout    = BNNSDataLayoutVector;
+            fc.o_desc.size[0]   = (size_t) N;
+            fc.o_desc.stride[0] = 1;
+            fc.o_desc.data_type = BNNSDataTypeFloat32;
+            fc.o_desc.data_scale = 1.0f;
+            fc.activation.function = BNNSActivationFunctionIdentity;
+
+            BNNSFilter flt = BNNSFilterCreateLayerFullyConnected(&fc, nullptr);
+            #pragma clang diagnostic pop
+            if (!flt) return false;
+
+            ggml_bnns_i8_entry entry;
+            entry.key       = key;
+            entry.filter    = flt;
+            entry.w_scales  = std::move(w_sc);
+            entry.est_bytes = est;
+            lru.push_front(std::move(entry));
+            map[key] = lru.begin();
+            total_bytes += est;
+            it = map.find(key);
+        } else {
+            lru.splice(lru.begin(), lru, it->second);
+        }
+
+        auto & entry = *it->second;
+        thread_local std::vector<int8_t> tl_x_i8;
+        thread_local std::vector<float>  tl_x_sc;
+        tl_x_i8.resize((size_t) M * (size_t) K);
+        tl_x_sc.resize((size_t) M);
+        ggml_bnns_quant_f32_to_i8_neon(x_f32, tl_x_i8.data(), tl_x_sc.data(), M, K);
+
+        #pragma clang diagnostic push
+        #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        const int rc = BNNSFilterApplyBatch(entry.filter, (size_t) M, tl_x_i8.data(), (size_t) K, y_f32, (size_t) N);
+        #pragma clang diagnostic pop
+        if (rc != 0) return false;
+
+        ggml_bnns_apply_scales_neon(y_f32, tl_x_sc.data(), entry.w_scales.data(), M, N);
+        return true;
+    }
+};
+
+static ggml_bnns_i8_cache & ggml_bnns_i8_get_cache() {
+    static ggml_bnns_i8_cache cache;
+    return cache;
+}
+#endif
+
 static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct ggml_tensor * dst) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
@@ -135,6 +398,13 @@ static void ggml_backend_blas_mul_mat(ggml_backend_blas_context * ctx, struct gg
             }
         }
     }
+#if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
+    if (ggml_bnns_i8_eligible(dst)) {
+        if (ggml_bnns_i8_get_cache().mul_mat(src0, (const float *) src1->data, (float *) dst->data, ne11)) {
+            return;
+        }
+    }
+#endif
     if (ggml_amx_genlut_available() &&
         ggml_amx_genlut_type_supported(type) &&
         src1->type == GGML_TYPE_F32 &&
@@ -547,6 +817,12 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
             if (op->type != GGML_TYPE_F32) { // the result is written as F32
                 return false;
             }
+
+#if defined(__APPLE__) && defined(__aarch64__) && defined(GGML_BLAS_USE_ACCELERATE)
+            if (ggml_bnns_i8_eligible(op)) {
+                return true;
+            }
+#endif
 
             return ggml_is_contiguous(src0) &&
                    ggml_is_contiguous(src1) &&

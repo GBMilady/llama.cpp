@@ -1122,6 +1122,10 @@ void ggml_metal_encoder_set_buffer(ggml_metal_encoder_t encoder, struct ggml_met
     [encoder->obj setBuffer:buffer.metal offset:buffer.offs atIndex:idx];
 }
 
+void ggml_metal_encoder_set_texture(ggml_metal_encoder_t encoder, void * texture, int idx) {
+    [encoder->obj setTexture:(__bridge id<MTLTexture>) texture atIndex:idx];
+}
+
 void ggml_metal_encoder_set_threadgroup_memory_size(ggml_metal_encoder_t encoder, size_t size, int idx) {
     // ref: https://developer.apple.com/documentation/metal/mtlcomputecommandencoder/setthreadgroupmemorylength(_:index:)
     GGML_ASSERT(size % 16 == 0);
@@ -1191,6 +1195,30 @@ struct ggml_metal_cvsa_cache {
     float temp;
 };
 
+#define GGML_METAL_LOSSLESS_TEX_MAX_ENTRIES 64
+
+struct ggml_metal_lossless_tex_entry {
+    const void   * key_metal;
+    size_t         key_offs;
+    uint32_t       K;
+    uint32_t       N;
+    enum ggml_type type;
+    uint64_t       hash;
+    uint64_t       last_use;
+    size_t         bytes;
+    id<MTLTexture> tex;
+};
+
+struct ggml_metal_lossless_tex_cache {
+    NSLock * lock;
+    id<MTLCommandQueue> blit_queue;
+    struct ggml_metal_lossless_tex_entry entries[GGML_METAL_LOSSLESS_TEX_MAX_ENTRIES];
+    int      count;
+    size_t   cur_bytes;
+    size_t   max_bytes;
+    uint64_t clock;
+};
+
 struct ggml_metal_device {
     id<MTLDevice> mtl_device;
 
@@ -1216,6 +1244,9 @@ struct ggml_metal_device {
 
     // lazy shared telemetry buffer for opt-in CVSA proxy coverage stats (Patch 0062)
     struct ggml_metal_cvsa_cache * cvsa_cache;
+
+    // lazy hardware lossless-compressed texture cache for F16/BF16 weights (Patch 0100)
+    struct ggml_metal_lossless_tex_cache * lossless_tex_cache;
 
     // virtual address for GPU memory allocations
     atomic_uintptr_t addr_virt;
@@ -1789,6 +1820,16 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->cvsa_cache->warn_thresh = 0.85f;
                 dev->cvsa_cache->temp = 1.0f;
 
+                dev->lossless_tex_cache = calloc(1, sizeof(struct ggml_metal_lossless_tex_cache));
+                dev->lossless_tex_cache->lock = [[NSLock alloc] init];
+                dev->lossless_tex_cache->blit_queue = [dev->mtl_device newCommandQueue];
+                {
+                    const char * mb_env = getenv("GGML_METAL_LOSSLESS_TEX_MB");
+                    long mb = (mb_env && mb_env[0] != '\0') ? atol(mb_env) : 1024L;
+                    if (mb < 64L) mb = 64L;
+                    dev->lossless_tex_cache->max_bytes = (size_t) mb * 1024ULL * 1024ULL;
+                }
+
                 dev->library = ggml_metal_library_init(dev);
                 if (!dev->library) {
                     GGML_LOG_ERROR("%s: error: failed to create library\n", __func__);
@@ -1907,6 +1948,26 @@ void ggml_metal_device_free(ggml_metal_device_t dev) {
             dev->cvsa_cache = NULL;
         }
 
+        if (dev->lossless_tex_cache) {
+            [dev->lossless_tex_cache->lock lock];
+            for (int i = 0; i < dev->lossless_tex_cache->count; ++i) {
+                if (dev->lossless_tex_cache->entries[i].tex) {
+                    [dev->lossless_tex_cache->entries[i].tex release];
+                    dev->lossless_tex_cache->entries[i].tex = nil;
+                }
+            }
+            dev->lossless_tex_cache->count = 0;
+            dev->lossless_tex_cache->cur_bytes = 0;
+            if (dev->lossless_tex_cache->blit_queue) {
+                [dev->lossless_tex_cache->blit_queue release];
+                dev->lossless_tex_cache->blit_queue = nil;
+            }
+            [dev->lossless_tex_cache->lock unlock];
+            [dev->lossless_tex_cache->lock release];
+            free(dev->lossless_tex_cache);
+            dev->lossless_tex_cache = NULL;
+        }
+
         ggml_metal_fusion_info_free(dev->finfo);
 
         ggml_metal_rsets_free(dev->rsets);
@@ -1950,6 +2011,140 @@ static void ggml_metal_device_bp_q8_0_invalidate(ggml_metal_device_t dev, const 
         ggml_metal_bp_q8_0_cache_release_buffers(c);
     }
     [c->lock unlock];
+}
+
+static void ggml_metal_device_lossless_tex_invalidate(ggml_metal_device_t dev, const void * metal_buf) {
+    if (!dev || !dev->lossless_tex_cache || !metal_buf) {
+        return;
+    }
+    struct ggml_metal_lossless_tex_cache * c = dev->lossless_tex_cache;
+    [c->lock lock];
+    int w = 0;
+    for (int i = 0; i < c->count; ++i) {
+        if (c->entries[i].key_metal == metal_buf) {
+            if (c->entries[i].tex) {
+                [c->entries[i].tex release];
+                c->entries[i].tex = nil;
+            }
+            c->cur_bytes -= c->entries[i].bytes;
+        } else {
+            if (w != i) c->entries[w] = c->entries[i];
+            w++;
+        }
+    }
+    c->count = w;
+    [c->lock unlock];
+}
+
+void * ggml_metal_device_lossless_tex_acquire(
+        ggml_metal_device_t dev,
+        struct ggml_metal_buffer_id src0,
+        uint32_t K,
+        uint32_t N,
+        enum ggml_type type,
+        uint64_t content_hash) {
+    if (!dev || !dev->lossless_tex_cache || !src0.metal || K == 0 || N == 0 || (K & 31u) != 0 || (N & 63u) != 0) {
+        return NULL;
+    }
+    const uint32_t K8 = K >> 3;
+    if (K8 > 16384u || N > 16384u) {
+        return NULL;
+    }
+    const size_t bytes = (size_t) K * (size_t) N * 2ULL;
+    struct ggml_metal_lossless_tex_cache * c = dev->lossless_tex_cache;
+    if (bytes > c->max_bytes) {
+        return NULL;
+    }
+
+    @autoreleasepool {
+        [c->lock lock];
+        for (int i = 0; i < c->count; ++i) {
+            struct ggml_metal_lossless_tex_entry * e = &c->entries[i];
+            if (e->key_metal == src0.metal && e->key_offs == src0.offs &&
+                e->K == K && e->N == N && e->type == type && e->hash == content_hash && e->tex != nil) {
+                e->last_use = ++c->clock;
+                void * res = (__bridge void *) e->tex;
+                [c->lock unlock];
+                return res;
+            }
+        }
+
+        // Evict LRU entries until room for new texture
+        while ((c->count >= GGML_METAL_LOSSLESS_TEX_MAX_ENTRIES || c->cur_bytes + bytes > c->max_bytes) && c->count > 0) {
+            int victim = 0;
+            for (int i = 1; i < c->count; ++i) {
+                if (c->entries[i].last_use < c->entries[victim].last_use) victim = i;
+            }
+            if (c->entries[victim].tex) {
+                [c->entries[victim].tex release];
+                c->entries[victim].tex = nil;
+            }
+            c->cur_bytes -= c->entries[victim].bytes;
+            c->entries[victim] = c->entries[c->count - 1];
+            c->count--;
+        }
+
+        MTLTextureDescriptor * td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Uint
+                                                                                       width:K8
+                                                                                      height:N
+                                                                                   mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage       = MTLTextureUsageShaderRead;
+        if (@available(macOS 12.5, iOS 16.0, *)) {
+            td.compressionType = MTLTextureCompressionTypeLossless;
+        } else {
+            [c->lock unlock];
+            return NULL;
+        }
+
+        id<MTLTexture> tex = [dev->mtl_device newTextureWithDescriptor:td];
+        if (!tex) {
+            [c->lock unlock];
+            return NULL;
+        }
+
+        // Populate strictly via MTLBlitCommandEncoder on dedicated blit_queue (NEVER ShaderWrite & never deadlock dev->mtl_queue!)
+        if (!c->blit_queue) {
+            [tex release];
+            [c->lock unlock];
+            return NULL;
+        }
+        id<MTLCommandBuffer> cb = [c->blit_queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromBuffer:src0.metal
+                sourceOffset:src0.offs
+           sourceBytesPerRow:(NSUInteger) K * 2u
+         sourceBytesPerImage:(NSUInteger) bytes
+                  sourceSize:MTLSizeMake(K8, N, 1)
+                   toTexture:tex
+            destinationSlice:0
+            destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            [tex release];
+            [c->lock unlock];
+            return NULL;
+        }
+
+        struct ggml_metal_lossless_tex_entry * slot = &c->entries[c->count++];
+        slot->key_metal = src0.metal;
+        slot->key_offs  = src0.offs;
+        slot->K         = K;
+        slot->N         = N;
+        slot->type      = type;
+        slot->hash      = content_hash;
+        slot->last_use  = ++c->clock;
+        slot->bytes     = bytes;
+        slot->tex       = tex; // retained (+1)
+        c->cur_bytes   += bytes;
+
+        void * res = (__bridge void *) tex;
+        [c->lock unlock];
+        return res;
+    }
 }
 
 bool ggml_metal_device_bp_q8_0_acquire(
@@ -3335,6 +3530,7 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
         for (int i = 0; i < buf->n_buffers; i++) {
             ggml_metal_device_rsets_buf_rm(buf->dev, buf->buffers[i].metal);
             ggml_metal_device_bp_q8_0_invalidate(buf->dev, buf->buffers[i].metal);
+            ggml_metal_device_lossless_tex_invalidate(buf->dev, buf->buffers[i].metal);
             [buf->buffers[i].metal release];
         }
 

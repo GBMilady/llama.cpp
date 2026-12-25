@@ -142,6 +142,17 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_ane_io(ggml_meta
     return res;
 }
 
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_lossless_tex(ggml_metal_library_t lib, enum ggml_type type) {
+    const char * name = (type == GGML_TYPE_BF16)
+        ? "kernel_mul_mm_bf16_f32_lossless_tex"
+        : "kernel_mul_mm_f16_f32_lossless_tex";
+    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+    if (!res.pipeline) {
+        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
+    }
+    return res;
+}
+
 ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_pool_1d(ggml_metal_library_t lib, const ggml_tensor * op, ggml_op_pool op_pool) {
     GGML_ASSERT(ggml_is_contiguous(op->src[0]));
     GGML_ASSERT(op->src[0]->type == GGML_TYPE_F32 && op->src[0]->type == op->type);

@@ -504,6 +504,14 @@ bool ggml_metal_device_read_file_uncached(
         void              * dst_ptr,
         size_t              dst_size);
 
+// Patch 0102: Batched uncached Metal 3 MTLIO load directly into a ggml_metal_buffer
+bool ggml_metal_buffer_load_tensors_uncached(
+        ggml_metal_buffer_t          buf,
+        const char                 * path,
+        struct ggml_tensor * const * tensors,
+        const uint64_t             * file_offsets,
+        size_t                       n_tensors);
+
 #ifdef __cplusplus
 }
 #endif

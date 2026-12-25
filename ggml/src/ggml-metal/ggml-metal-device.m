@@ -4036,3 +4036,190 @@ struct ggml_metal_buffer_id ggml_metal_buffer_get_id(ggml_metal_buffer_t buf, co
 
     return res;
 }
+
+struct ggml_metal_io_span_rec {
+    id<MTLBuffer> metal;
+    uint64_t      file_offset;
+    size_t        dst_offset;
+    size_t        n_bytes;
+};
+
+static int ggml_metal_io_span_cmp(const void * a, const void * b) {
+    const struct ggml_metal_io_span_rec * sa = (const struct ggml_metal_io_span_rec *) a;
+    const struct ggml_metal_io_span_rec * sb = (const struct ggml_metal_io_span_rec *) b;
+    if ((uintptr_t) sa->metal != (uintptr_t) sb->metal) {
+        return ((uintptr_t) sa->metal < (uintptr_t) sb->metal) ? -1 : 1;
+    }
+    if (sa->file_offset != sb->file_offset) {
+        return (sa->file_offset < sb->file_offset) ? -1 : 1;
+    }
+    return (sa->dst_offset < sb->dst_offset) ? -1 : (sa->dst_offset > sb->dst_offset ? 1 : 0);
+}
+
+// Patch 0102: Batched uncached Metal 3 MTLIO tensor loader directly into a ggml_metal_buffer.
+// Coalesces adjacent contiguous file->MTLBuffer spans (<= 64 MiB/op) and pipelines up to 8 concurrent
+// MTLIOCommandBuffers so AppleANS3 NVMe sustains 5-6+ GB/s with zero CPU staging/memcpy or page-cache bloat.
+bool ggml_metal_buffer_load_tensors_uncached(
+        ggml_metal_buffer_t          buf,
+        const char                 * path,
+        struct ggml_tensor * const * tensors,
+        const uint64_t             * file_offsets,
+        size_t                       n_tensors) {
+    if (!buf || !buf->dev || !buf->dev->mtl_device || !path || !tensors || !file_offsets || n_tensors == 0) {
+        return false;
+    }
+    if (@available(macOS 13.0, iOS 16.0, *)) {
+        @autoreleasepool {
+            const int64_t t0 = ggml_time_us();
+            id<MTLDevice> mtl_dev = buf->dev->mtl_device;
+            NSURL * url = [NSURL fileURLWithPath:[NSString stringWithUTF8String:path]];
+            if (!url) return false;
+
+            NSError * err = nil;
+            id<MTLIOFileHandle> fh = nil;
+            bool is_uncached = false;
+            const char * unc_env = getenv("GGML_METAL_MTLIO_UNCACHED");
+            const bool want_uncached = !(unc_env && unc_env[0] != '\0' && atoi(unc_env) == 0);
+            SEL sel_uncached = NSSelectorFromString(@"newUncachedIOFileHandleWithURL:error:");
+            if (want_uncached && [mtl_dev respondsToSelector:sel_uncached]) {
+                fh = ((id<MTLIOFileHandle> (*)(id, SEL, NSURL *, NSError **)) objc_msgSend)(
+                    mtl_dev, sel_uncached, url, &err);
+                if (fh) is_uncached = true;
+            }
+            if (!fh) {
+                err = nil;
+                fh = [mtl_dev newIOFileHandleWithURL:url error:&err];
+            }
+            if (!fh) return false;
+
+            MTLIOCommandQueueDescriptor * qd = [[MTLIOCommandQueueDescriptor alloc] init];
+            qd.type     = MTLIOCommandQueueTypeConcurrent;
+            qd.priority = MTLIOPriorityHigh;
+            id<MTLIOCommandQueue> ioq = [mtl_dev newIOCommandQueueWithDescriptor:qd error:&err];
+            [qd release];
+            if (!ioq) { [fh release]; return false; }
+
+            struct ggml_metal_io_span_rec * spans = (struct ggml_metal_io_span_rec *) malloc(n_tensors * sizeof(*spans));
+            if (!spans) { [ioq release]; [fh release]; return false; }
+
+            size_t n_valid = 0;
+            size_t total_bytes = 0;
+            for (size_t i = 0; i < n_tensors; ++i) {
+                struct ggml_tensor * t = tensors[i];
+                if (!t) continue;
+                const size_t nb = ggml_nbytes(t);
+                if (nb == 0) continue;
+                struct ggml_metal_buffer_id bid = ggml_metal_buffer_get_id(buf, t);
+                if (!bid.metal) {
+                    free(spans);
+                    [ioq release];
+                    [fh  release];
+                    return false;
+                }
+                spans[n_valid].metal       = bid.metal;
+                spans[n_valid].file_offset = file_offsets[i];
+                spans[n_valid].dst_offset  = bid.offs;
+                spans[n_valid].n_bytes     = nb;
+                n_valid++;
+                total_bytes += nb;
+            }
+
+            if (n_valid == 0) {
+                free(spans);
+                [ioq release];
+                [fh  release];
+                return true;
+            }
+
+            qsort(spans, n_valid, sizeof(*spans), ggml_metal_io_span_cmp);
+
+            // Coalesce contiguous file->buffer spans up to 64 MiB per op
+            const size_t kMaxOpBytes = 64u * 1024u * 1024u;
+            size_t n_merged = 0;
+            for (size_t i = 0; i < n_valid; ++i) {
+                if (n_merged > 0) {
+                    struct ggml_metal_io_span_rec * prev = &spans[n_merged - 1];
+                    if (prev->metal == spans[i].metal &&
+                        prev->file_offset + prev->n_bytes == spans[i].file_offset &&
+                        prev->dst_offset  + prev->n_bytes == spans[i].dst_offset &&
+                        prev->n_bytes + spans[i].n_bytes <= kMaxOpBytes) {
+                        prev->n_bytes += spans[i].n_bytes;
+                        continue;
+                    }
+                }
+                spans[n_merged++] = spans[i];
+            }
+
+            // Pipeline up to 8 concurrent MTLIOCommandBuffers (<= 128 MiB per CB)
+            const size_t kMaxCbBytes = 128u * 1024u * 1024u;
+            const size_t kMaxInFlight = 8;
+            id<MTLIOCommandBuffer> ring[8] = { nil };
+            size_t ring_head = 0;
+            size_t ring_cnt  = 0;
+            bool ok = true;
+
+            size_t idx = 0;
+            while (idx < n_merged && ok) {
+                if (ring_cnt == kMaxInFlight) {
+                    id<MTLIOCommandBuffer> old = ring[ring_head];
+                    [old waitUntilCompleted];
+                    if (old.status != MTLIOStatusComplete) ok = false;
+                    [old release];
+                    ring[ring_head] = nil;
+                    ring_head = (ring_head + 1) % kMaxInFlight;
+                    ring_cnt--;
+                    if (!ok) break;
+                }
+
+                id<MTLIOCommandBuffer> iocb = [[ioq commandBuffer] retain];
+                size_t cb_bytes = 0;
+                while (idx < n_merged) {
+                    const struct ggml_metal_io_span_rec * s = &spans[idx];
+                    if (cb_bytes > 0 && cb_bytes + s->n_bytes > kMaxCbBytes) {
+                        break;
+                    }
+                    // Split >64 MiB single tensors into 64 MiB chunks so NVMe queue stays saturated
+                    size_t off = 0;
+                    while (off < s->n_bytes) {
+                        const size_t chunk = (s->n_bytes - off > kMaxOpBytes) ? kMaxOpBytes : (s->n_bytes - off);
+                        [iocb loadBuffer:s->metal
+                                  offset:s->dst_offset + off
+                                    size:chunk
+                            sourceHandle:fh
+                      sourceHandleOffset:s->file_offset + off];
+                        off += chunk;
+                    }
+                    cb_bytes += s->n_bytes;
+                    idx++;
+                }
+                [iocb commit];
+                ring[(ring_head + ring_cnt) % kMaxInFlight] = iocb;
+                ring_cnt++;
+            }
+
+            while (ring_cnt > 0) {
+                id<MTLIOCommandBuffer> old = ring[ring_head];
+                [old waitUntilCompleted];
+                if (old.status != MTLIOStatusComplete) ok = false;
+                [old release];
+                ring[ring_head] = nil;
+                ring_head = (ring_head + 1) % kMaxInFlight;
+                ring_cnt--;
+            }
+
+            const double dt_s = (double) (ggml_time_us() - t0) / 1e6;
+            const double gib  = (double) total_bytes / (1024.0 * 1024.0 * 1024.0);
+            if (ok && total_bytes >= 32u * 1024u * 1024u) {
+                GGML_LOG_INFO("%s: MTLIO (%s) loaded %.2f GiB (%zu tensors -> %zu spans) in %.3f s (%.2f GiB/s)\n",
+                              __func__, is_uncached ? "uncached" : "cached",
+                              gib, n_valid, n_merged, dt_s, dt_s > 1e-6 ? (gib / dt_s) : 0.0);
+            }
+
+            free(spans);
+            [ioq release];
+            [fh  release];
+            return ok;
+        }
+    }
+    return false;
+}

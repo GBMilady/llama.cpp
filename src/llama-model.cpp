@@ -1894,12 +1894,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     this->ml = &ml; // to be used by create_tensor() and load_arch_tensors()
 
     if (ml.use_mmap && params.load_mode == LLAMA_LOAD_MODE_AUTO) {
+        const char * mtlio_env = std::getenv("LLAMA_METAL_MTLIO");
+        const bool want_mtlio = (mtlio_env && mtlio_env[0] != '\0' && std::atoi(mtlio_env) != 0);
         for (const auto & dev : devices) {
             ggml_backend_dev_props props;
             ggml_backend_dev_get_props(dev.dev, &props);
             if (!props.caps.mmap_support) {
                 ml.use_mmap = false;
                 break;
+            }
+            if (want_mtlio) {
+                auto * reg = ggml_backend_dev_backend_reg(dev.dev);
+                if (reg && ggml_backend_reg_get_proc_address(reg, "ggml_backend_metal_load_tensors_uncached") != nullptr) {
+                    ml.use_mmap = false;
+                    break;
+                }
             }
         }
     }

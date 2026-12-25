@@ -40,6 +40,7 @@ struct HwVisionCfg {
     bool resize_en       = true;
     bool jpeg_subsample2 = true; // Patch 0098: AppleJPEGHalV8 (jpeg0+1) 1/2 DCT HW path on >=4MP JPEGs (strictly capped <=2!)
     bool msr16_lossless  = false; // Exp Patch E (M7): UCCompressed '&RhA' (Lossless_64RGBAHalf) MSR16 HW lossless DMA (-47% DCS BW!)
+    bool msr_ase         = false; // MSR_ASE_CORE DirectionalScalingEnable=@YES (zero sinc ringing on crisp upscale!)
     int  min_pixels      = 256 * 256; // skip MSR16 setup overhead on tiny thumbnails
     bool log_stats       = false;
 };
@@ -58,6 +59,9 @@ static const HwVisionCfg & get_cfg() {
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_MSR16_LOSSLESS")) {
             if (v[0] != '\0') c.msr16_lossless = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("MTMD_APPLE_HW_MSR_ASE")) {
+            if (v[0] != '\0') c.msr_ase = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("MTMD_APPLE_HW_RESIZE_MIN_PX")) {
             if (v[0] != '\0') {
@@ -482,10 +486,17 @@ bool mtmd_apple_hw_resize_rgb(
             return false;
         }
 
-        // Run cascaded hardware scaler transfers under MSR16 mutex
+        // Run cascaded hardware scaler transfers under MSR16 mutex.
+        // Hardware law: MSR_ASE_CORE (DirectionalScalingEnable=@YES) activates on upscale passes
+        // (eliminating 29 LSB sinc step ringing -> 0 LSB!), while downscales reject ASE with kIOReturnBadArgument
+        // (and already exhibit 0 LSB ringing on standard MSR16). Scope ASE strictly to upscale passes + fallback!
         ScopedBgraSurface * cur_surf = &surf_a;
         ScopedBgraSurface * nxt_surf = &surf_b;
-        NSDictionary * iosa_opts = @{ @"ForceMaxSpeed" : @YES };
+        const bool is_upscale = (dst_w > src_w || dst_h > src_h);
+        NSDictionary * iosa_opts_std = @{ @"ForceMaxSpeed" : @YES };
+        NSDictionary * iosa_opts     = (cfg.msr_ase && is_upscale)
+            ? @{ @"ForceMaxSpeed" : @YES, @"DirectionalScalingEnable" : @YES }
+            : iosa_opts_std;
 
         // Exp Patch E (M7): Optional UCCompressed '&RhA' (Lossless_64RGBAHalf) MSR16 lossless DMA path (-47% DCS BW!)
         // Converts RGB888 -> uncompressed BGRA -> MSR16 HW lossless '&RhA' intermediate pyramid -> BGRA -> RGB888
@@ -550,9 +561,16 @@ bool mtmd_apple_hw_resize_rgb(
                     get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
                     return false;
                 }
-                const int32_t rc = eng.transfer_fn(
+                const bool pass_up = (st.first > cur_surf->w || st.second > cur_surf->h);
+                NSDictionary * pass_opts = (cfg.msr_ase && pass_up) ? iosa_opts : iosa_opts_std;
+                int32_t rc = eng.transfer_fn(
                     eng.acc, cur_surf->ref, nxt_surf->ref,
-                    (__bridge CFDictionaryRef) iosa_opts, nullptr, nullptr, nullptr);
+                    (__bridge CFDictionaryRef) pass_opts, nullptr, nullptr, nullptr);
+                if (rc != 0 && pass_opts != iosa_opts_std) {
+                    rc = eng.transfer_fn(
+                        eng.acc, cur_surf->ref, nxt_surf->ref,
+                        (__bridge CFDictionaryRef) iosa_opts_std, nullptr, nullptr, nullptr);
+                }
                 if (rc != 0) {
                     get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
                     return false;

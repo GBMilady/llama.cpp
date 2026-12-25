@@ -1,8 +1,11 @@
-// ggml-amx-genlut.cpp — Apple Silicon bare-metal AMX GENLUT Zoo:
+// ggml-amx-genlut.cpp — Apple Silicon bare-metal AMX Zoo:
 //   - Mode 12 (u4->f16) + FMA16: exact Q4_0 / Q4_K
 //   - Mode 14 (u5->f16) + FMA16: exact Q5_0 / Q5_K (zero-padding 320B / 8 K-steps)
 //   - Mode  8 (u2->f16) + FMA16: exact Q2_K / TQ2_0 (512 weights per 128B load)
 //   - Mode 11 (u4->f32) + FMA32: exact FP32-accumulated Q4_0 / Q4_K outlier & precision path
+//   - AMX_MAC16 (i16->i32) + NEON SMMLA shadow co-issue: exact Q8_0
+//   - AMX_MATFP (BF16->FP32, op=21, 32x32=2,048 ops/inst): native BF16 full-K accumulation
+//   - AMX_MATINT (s8xs8->s16, op=20, 32x64=4,096 ops/inst): opt-in zero-overflow Q4_0 (K=32)
 // Pure userland CPU/AMX, 0% GPU.
 
 #if defined(__APPLE__) && defined(__aarch64__)
@@ -38,7 +41,9 @@ struct AmxCfg {
     bool    force_f32    = false;
     bool    vec_m1       = true;
     bool    enable_q8    = true;
-    bool    smmla_hybrid = true; // Exp Patch B (M5): P-Everest AMX_MAC16 + NEON SMMLA shadow co-issue
+    bool    enable_bf16  = true;  // Native AMX_MATFP BF16->FP32 (32x32=2,048 ops/inst, full-K Z accum)
+    bool    q4_matint    = false; // Opt-in signed AMX_MATINT s8xs8->s16 (32x64=4,096 ops/inst) for Q4_0
+    bool    smmla_hybrid = true;  // Exp Patch B (M5): P-Everest AMX_MAC16 + NEON SMMLA shadow co-issue
     size_t  max_bytes    = 512ULL * 1024ULL * 1024ULL;
     int64_t min_m        = 8;
     int64_t blas_max_m   = 1024;
@@ -72,6 +77,12 @@ static const AmxCfg & get_cfg() {
         }
         if (const char * v = std::getenv("GGML_AMX_GENLUT_Q8")) {
             if (v[0] != '\0') c.enable_q8 = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("GGML_AMX_GENLUT_BF16")) {
+            if (v[0] != '\0') c.enable_bf16 = (std::atoi(v) != 0);
+        }
+        if (const char * v = std::getenv("GGML_AMX_Q4_MATINT")) {
+            if (v[0] != '\0') c.q4_matint = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("GGML_AMX_SMMLA_HYBRID")) {
             if (v[0] != '\0') c.smmla_hybrid = (std::atoi(v) != 0) && has_arm_i8mm();
@@ -170,6 +181,11 @@ static inline void amx_matint(uint64_t op) {
     register uint64_t r0 __asm__("x0") = op;
     __asm__ volatile(".word 0x00201280" : : "r"(r0) : "memory");
 }
+// AMX_MATFP (op=21, bits[45:42]=1 -> BF16xBF16->FP32, 32x32=2,048 ops/inst)
+static inline void amx_matfp(uint64_t op) {
+    register uint64_t r0 __asm__("x0") = op;
+    __asm__ volatile(".word 0x002012a0" : : "r"(r0) : "memory");
+}
 static inline void amx_genlut(uint64_t op) {
     register uint64_t r0 __asm__("x0") = op;
     __asm__ volatile(".word 0x002012c0" : : "r"(r0) : "memory");
@@ -226,6 +242,37 @@ static inline uint64_t op_mac16_i32(uint64_t y_off, uint64_t x_off, int skip_z) 
     if (skip_z) v |= (1ULL << 27);
     return v;
 }
+// AMX_MATFP BF16 x BF16 -> FP32 (bits[45:42]=1, bits[28:27]=0 Y_SHUFFLE!)
+// Z[2*m + (col & 1)][col >> 1] += bf16(Y[m]) * bf16(X[col]) (32x32 FP32 interleaved!)
+static inline uint64_t op_matfp_bf16(uint64_t y_off, uint64_t x_off) {
+    uint64_t v = (1ULL << 42);
+    v |= (y_off & 511ULL);
+    v |= (x_off & 511ULL) << 10;
+    return v;
+}
+// AMX_MATINT s8 x s8 -> s16 (bit50=8b, bit27=interleaved 32x64 Z, bit63=X_SGN, bit26=Y_SGN)
+// Z[2*m + (col & 1)][col >> 1] += int16(s8(Y[m]) * s8(X[col])) (32x64 = 4,096 ops/inst!)
+static inline uint64_t op_matint_s8_s16(uint64_t y_off, uint64_t x_off) {
+    uint64_t v = (1ULL << 50) | (1ULL << 27) | (1ULL << 63) | (1ULL << 26);
+    v |= (y_off & 511ULL);
+    v |= (x_off & 511ULL) << 10;
+    return v;
+}
+// 2-instruction full 4KB Z-register zero via FMA16 (skip_z|skip_x|skip_y, zero memory traffic)
+static inline void amx_zero_z_all(void) {
+    amx_fma16((0ULL << 20) | (1ULL << 27) | (1ULL << 28) | (1ULL << 29));
+    amx_fma16((1ULL << 20) | (1ULL << 27) | (1ULL << 28) | (1ULL << 29));
+}
+
+static inline uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return (uint16_t) ((u >> 16) | 0x0040u); // quiet NaN
+    }
+    const uint32_t rounding_bias = 0x00007FFFu + ((u >> 16) & 1u);
+    return (uint16_t) ((u + rounding_bias) >> 16);
+}
 
 static inline float fp16_bits_to_f32(uint16_t u) {
     __fp16 h;
@@ -279,6 +326,8 @@ static inline bool type_supported(enum ggml_type t) {
             return true;
         case GGML_TYPE_Q8_0:
             return get_cfg().enable_q8;
+        case GGML_TYPE_BF16:
+            return get_cfg().enable_bf16;
         default:
             return false;
     }
@@ -327,11 +376,13 @@ static uint64_t tensor_fingerprint(const void * data, size_t total_bytes) {
 //     [w_bytes+scale_bytes ..]:  per-row m_sub[64] (if has_min)
 // ---------------------------------------------------------------------------
 enum AmxMode : uint8_t {
-    AMX_MODE_U4_F16  = 0, // Mode 12 + FMA16 (Q4_0, Q4_K)
-    AMX_MODE_U5_F16  = 1, // Mode 14 + FMA16 (Q5_0, Q5_K)
-    AMX_MODE_U2_F16  = 2, // Mode  8 + FMA16 (Q2_K, TQ2_0)
-    AMX_MODE_U4_F32  = 3, // Mode 11 + FMA32 (Q4_0, Q4_K exact FP32 / extreme scale)
-    AMX_MODE_I8_MAC16 = 4, // Patch 0101: AMX_MAC16 (op=14, bit62=1, i16x i16->i32) exact Q8_0
+    AMX_MODE_U4_F16     = 0, // Mode 12 + FMA16 (Q4_0, Q4_K)
+    AMX_MODE_U5_F16     = 1, // Mode 14 + FMA16 (Q5_0, Q5_K)
+    AMX_MODE_U2_F16     = 2, // Mode  8 + FMA16 (Q2_K, TQ2_0)
+    AMX_MODE_U4_F32     = 3, // Mode 11 + FMA32 (Q4_0, Q4_K exact FP32 / extreme scale)
+    AMX_MODE_I8_MAC16   = 4, // Patch 0101: AMX_MAC16 (op=14, bit62=1, i16xi16->i32) exact Q8_0
+    AMX_MODE_BF16_MATFP = 5, // AMX_MATFP (op=21, BF16->FP32, full-K Z accum)
+    AMX_MODE_Q4_MATINT  = 6, // AMX_MATINT (op=20, s8xs8->s16, 32x64=4,096 ops/inst) Q4_0
 };
 
 struct RepackedSlab {
@@ -495,6 +546,51 @@ static std::shared_ptr<const RepackedSlab> repack_q4_0(
     return r;
 }
 
+static std::shared_ptr<const RepackedSlab> repack_q4_0_matint(
+    const void * src, size_t src_nb1, int N, int K
+) {
+    auto r = std::make_shared<RepackedSlab>();
+    r->type        = GGML_TYPE_Q4_0;
+    r->mode        = AMX_MODE_Q4_MATINT;
+    r->N           = N;
+    r->K           = K;
+    r->nb_n        = (N + 63) / 64;
+    r->k_sub       = 32;
+    r->nb_k        = K / 32;
+    r->has_min     = false;
+    r->f32_scales  = true;
+    r->w_bytes     = 2048; // 32_K * 64_N * int8_t
+    r->slab_bytes  = 2304; // 2048 + 256 B float d[64] (exact 128B multiple)
+    r->alloc_bytes = (size_t) r->nb_n * (size_t) r->nb_k * r->slab_bytes;
+    r->raw_base    = (uintptr_t) src;
+    r->raw_bytes   = (size_t) N * src_nb1;
+    r->data        = (uint8_t *) aligned_alloc_zero(128, r->alloc_bytes);
+    if (!r->data) return nullptr;
+
+    const uint8_t * base = (const uint8_t *) src;
+    for (int nt = 0; nt < r->nb_n; nt++) {
+        for (int kb = 0; kb < r->nb_k; kb++) {
+            uint8_t * s  = r->data + ((size_t) nt * (size_t) r->nb_k + (size_t) kb) * r->slab_bytes;
+            int8_t  * wd = (int8_t *) s;
+            float   * dd = (float *) (s + 2048);
+            for (int c = 0; c < 64; c++) {
+                const int row = nt * 64 + c;
+                if (row >= N) continue;
+                const block_q4_0 * row_blks = (const block_q4_0 *) (base + (size_t) row * src_nb1);
+                const block_q4_0 & blk = row_blks[kb];
+                const float d = fp16_bits_to_f32(blk.d);
+                if (!std::isfinite(d)) return nullptr;
+                dd[c] = d;
+                for (int l = 0; l < 16; l++) {
+                    wd[ l       * 64 + c] = (int8_t) ((int) (blk.qs[l] & 0x0F) - 8);
+                    wd[(l + 16) * 64 + c] = (int8_t) ((int) (blk.qs[l] >> 4)   - 8);
+                }
+            }
+        }
+    }
+    return r;
+}
+
 static std::shared_ptr<const RepackedSlab> repack_q5_0(
     const void * src, size_t src_nb1, int N, int K
 ) {
@@ -509,7 +605,7 @@ static std::shared_ptr<const RepackedSlab> repack_q5_0(
     r->has_min     = false;
     r->f32_scales  = false;
     r->w_bytes     = 1280; // 32 * 40 B (zero padding!)
-    r->slab_bytes  = 1408; // 1280 + 128 d_h (multiple of 128 B)
+    r->slab_bytes  = 1408; // 1280 + 128 d_h (exact 128B multiple)
     r->alloc_bytes = (size_t) r->nb_n * (size_t) r->nb_k * r->slab_bytes;
     r->raw_base    = (uintptr_t) src;
     r->raw_bytes   = (size_t) N * src_nb1;
@@ -799,18 +895,61 @@ static std::shared_ptr<RepackedSlab> repack_q8_0(
     return r;
 }
 
+// Repack BF16 -> [nb_n(32-col)][K_pad(mult of 4)][32_N] uint16_t (256 B per 4 K-steps = 2x 128B-pair AMX_LDX!)
+static std::shared_ptr<const RepackedSlab> repack_bf16(
+    const void * src, size_t src_nb1, int N, int K
+) {
+    auto r = std::make_shared<RepackedSlab>();
+    const int k_pad = (K + 3) & ~3;
+    r->type        = GGML_TYPE_BF16;
+    r->mode        = AMX_MODE_BF16_MATFP;
+    r->N           = N;
+    r->K           = K;
+    r->nb_n        = (N + 31) / 32;
+    r->k_sub       = 4;
+    r->nb_k        = k_pad / 4;
+    r->has_min     = false;
+    r->f32_scales  = false;
+    r->w_bytes     = 256; // 4 K-steps * 32 N * 2 B
+    r->slab_bytes  = 256; // exact 2x 128B-pair!
+    r->alloc_bytes = (size_t) r->nb_n * (size_t) r->nb_k * r->slab_bytes;
+    r->raw_base    = (uintptr_t) src;
+    r->raw_bytes   = (size_t) N * src_nb1;
+    r->data        = (uint8_t *) aligned_alloc_zero(128, r->alloc_bytes);
+    if (!r->data) return nullptr;
+
+    const uint8_t * base = (const uint8_t *) src;
+    for (int nt = 0; nt < r->nb_n; nt++) {
+        uint16_t * tile = (uint16_t *) (r->data + (size_t) nt * (size_t) r->nb_k * r->slab_bytes);
+        for (int c = 0; c < 32; c++) {
+            const int row = nt * 32 + c;
+            if (row >= N) continue;
+            const uint16_t * src_row = (const uint16_t *) (base + (size_t) row * src_nb1);
+            for (int k = 0; k < K; k++) {
+                const uint16_t w = src_row[k];
+                if ((w & 0x7F80u) == 0x7F80u) return nullptr; // NaN/Inf -> safe CPU reference fallback
+                tile[(size_t) k * 32 + (size_t) c] = w;
+            }
+        }
+    }
+    return r;
+}
+
 static std::shared_ptr<const RepackedSlab> repack_dispatch(
     enum ggml_type type, const void * raw, size_t nb1, int N, int K
 ) {
-    const bool force_f32 = get_cfg().force_f32;
+    const auto & cfg = get_cfg();
     switch (type) {
-        case GGML_TYPE_Q4_K:  return repack_q4_K (raw, nb1, N, K, force_f32);
-        case GGML_TYPE_Q4_0:  return repack_q4_0 (raw, nb1, N, K, force_f32);
+        case GGML_TYPE_Q4_K:  return repack_q4_K (raw, nb1, N, K, cfg.force_f32);
+        case GGML_TYPE_Q4_0:  return cfg.q4_matint && !cfg.force_f32
+                                     ? repack_q4_0_matint(raw, nb1, N, K)
+                                     : repack_q4_0(raw, nb1, N, K, cfg.force_f32);
         case GGML_TYPE_Q5_0:  return repack_q5_0 (raw, nb1, N, K);
         case GGML_TYPE_Q5_K:  return repack_q5_K (raw, nb1, N, K);
         case GGML_TYPE_Q2_K:  return repack_q2_K (raw, nb1, N, K);
         case GGML_TYPE_TQ2_0: return repack_tq2_0(raw, nb1, N, K);
         case GGML_TYPE_Q8_0:  return repack_q8_0 (raw, nb1, N, K);
+        case GGML_TYPE_BF16:  return repack_bf16 (raw, nb1, N, K);
         default: return nullptr;
     }
 }
@@ -825,18 +964,18 @@ struct CacheKey {
     int            N;
     size_t         nb1;
     uint64_t       fingerprint;
-    bool           force_f32;
+    uint8_t        flags;
 
     bool operator==(const CacheKey & o) const {
         return ptr == o.ptr && type == o.type && K == o.K && N == o.N &&
-               nb1 == o.nb1 && fingerprint == o.fingerprint && force_f32 == o.force_f32;
+               nb1 == o.nb1 && fingerprint == o.fingerprint && flags == o.flags;
     }
 };
 
 struct CacheKeyHash {
     size_t operator()(const CacheKey & k) const noexcept {
         uint64_t h = (uint64_t) k.ptr ^ (k.fingerprint * 0x9e3779b97f4a7c15ULL);
-        h ^= ((uint64_t) k.K << 32) ^ (uint64_t) k.N ^ ((uint64_t) k.type << 56) ^ (uint64_t) k.nb1 ^ (uint64_t) k.force_f32;
+        h ^= ((uint64_t) k.K << 32) ^ (uint64_t) k.N ^ ((uint64_t) k.type << 56) ^ (uint64_t) k.nb1 ^ (uint64_t) k.flags;
         return (size_t) h;
     }
 };
@@ -862,7 +1001,9 @@ static std::shared_ptr<const RepackedSlab> get_or_repack_weight(
 ) {
     const size_t raw_bytes = (size_t) N * nb1;
     const uint64_t fp = tensor_fingerprint(raw, raw_bytes);
-    const CacheKey key { (uintptr_t) raw, type, K, N, nb1, fp, get_cfg().force_f32 };
+    const auto & cfg = get_cfg();
+    const uint8_t cflags = (uint8_t) ((cfg.force_f32 ? 1u : 0u) | (cfg.q4_matint ? 2u : 0u));
+    const CacheKey key { (uintptr_t) raw, type, K, N, nb1, fp, cflags };
 
     auto & cache = get_cache();
     const size_t max_bytes = get_cfg().max_bytes;
@@ -919,69 +1060,95 @@ static std::shared_ptr<const RepackedSlab> get_or_repack_weight(
 }
 
 // ---------------------------------------------------------------------------
-// Activation Packing (supports k_sub = 16, 32, 256 in FP16 AND Mode 11 FP32!)
+// Activation Packing (128B-aligned for 128B-pair AMX_LDY streaming!)
 // ---------------------------------------------------------------------------
+enum ActKind : uint8_t {
+    ACT_F16    = 0,
+    ACT_F32    = 1,
+    ACT_I16_Q8 = 2,
+    ACT_BF16   = 3,
+    ACT_I8_Q4  = 4,
+};
+
+static inline ActKind act_kind_for_mode(AmxMode mode) {
+    switch (mode) {
+        case AMX_MODE_U4_F32:     return ACT_F32;
+        case AMX_MODE_I8_MAC16:   return ACT_I16_Q8;
+        case AMX_MODE_BF16_MATFP: return ACT_BF16;
+        case AMX_MODE_Q4_MATINT:  return ACT_I8_Q4;
+        default:                  return ACT_F16;
+    }
+}
+
 struct PackedAct {
-    uint16_t * X_T_f16    = nullptr;
+    uint16_t * X_T_f16    = nullptr; // FP16, int16 (Q8_0), or BF16 (MATFP)
     float    * X_T_f32    = nullptr;
-    int8_t   * X_smmla_i8 = nullptr; // [n_mt * nb_k][16_mpairs][4_k8][16_B] for SMMLA shadow co-issue
+    int8_t   * X_smmla_i8 = nullptr; // SMMLA (Q8_0) or MATINT s8 (Q4_0)
     float    * X_sc       = nullptr;
-    float    * X_sc_i8    = nullptr; // 8-bit activation scales for SMMLA
+    float    * X_sc_i8    = nullptr;
     float    * X_sum      = nullptr;
     size_t     cap_x_f16  = 0; // bytes
     size_t     cap_x_f32  = 0; // bytes
     size_t     cap_x_i8   = 0; // bytes
     size_t     cap_meta   = 0; // floats
+    int        K          = 0;
     int        n_mt       = 0;
     int        nb_k       = 0;
     int        k_sub      = 32;
-    bool       is_f32     = false;
-    bool       is_i16     = false;
+    ActKind    kind       = ACT_F16;
 
-    bool ensure(int M, int K, int ks, bool f32_mode, bool i16_mode = false) {
-        k_sub  = ks;
-        nb_k   = K / ks;
-        is_f32 = f32_mode;
-        is_i16 = i16_mode;
-        n_mt   = f32_mode ? ((M + 15) / 16) : ((M + 31) / 32);
+    bool ensure(int M, int K_in, int ks, AmxMode mode) {
+        K     = K_in;
+        k_sub = ks;
+        kind  = act_kind_for_mode(mode);
+        nb_k  = (kind == ACT_BF16) ? ((K_in + 3) / 4) : (K_in / ks);
+        n_mt  = (kind == ACT_F32) ? ((M + 15) / 16) : ((M + 31) / 32);
 
         const size_t n_tiles = (size_t) n_mt * (size_t) nb_k;
-        const size_t meta_n  = n_tiles * (f32_mode ? 16ULL : 32ULL);
+        const size_t meta_n  = (kind == ACT_BF16) ? 0 : (n_tiles * (kind == ACT_F32 ? 16ULL : 32ULL));
 
-        if (f32_mode) {
+        if (kind == ACT_F32) {
             const size_t need_bytes = n_tiles * (size_t) ks * 16ULL * sizeof(float);
             if (need_bytes > cap_x_f32 || !X_T_f32) {
                 std::free(X_T_f32);
-                X_T_f32 = (float *) aligned_alloc_zero(64, need_bytes);
+                X_T_f32 = (float *) aligned_alloc_zero(128, need_bytes);
                 if (!X_T_f32) { cap_x_f32 = 0; return false; }
                 cap_x_f32 = need_bytes;
+            }
+        } else if (kind == ACT_I8_Q4) {
+            const size_t need_i8 = n_tiles * (size_t) ks * 32ULL;
+            if (need_i8 > cap_x_i8 || !X_smmla_i8) {
+                std::free(X_smmla_i8);
+                X_smmla_i8 = (int8_t *) aligned_alloc_zero(128, need_i8);
+                if (!X_smmla_i8) { cap_x_i8 = 0; return false; }
+                cap_x_i8 = need_i8;
             }
         } else {
             const size_t need_bytes = n_tiles * (size_t) ks * 32ULL * sizeof(uint16_t);
             if (need_bytes > cap_x_f16 || !X_T_f16) {
                 std::free(X_T_f16);
-                X_T_f16 = (uint16_t *) aligned_alloc_zero(64, need_bytes);
+                X_T_f16 = (uint16_t *) aligned_alloc_zero(128, need_bytes);
                 if (!X_T_f16) { cap_x_f16 = 0; return false; }
                 cap_x_f16 = need_bytes;
             }
-            if (i16_mode) {
+            if (kind == ACT_I16_Q8) {
                 const size_t need_i8 = n_tiles * (size_t) ks * 32ULL;
                 if (need_i8 > cap_x_i8 || !X_smmla_i8) {
                     std::free(X_smmla_i8);
-                    X_smmla_i8 = (int8_t *) aligned_alloc_zero(64, need_i8);
+                    X_smmla_i8 = (int8_t *) aligned_alloc_zero(128, need_i8);
                     if (!X_smmla_i8) { cap_x_i8 = 0; return false; }
                     cap_x_i8 = need_i8;
                 }
             }
         }
 
-        if (meta_n > cap_meta || !X_sc || !X_sum || !X_sc_i8) {
+        if (meta_n > 0 && (meta_n > cap_meta || !X_sc || !X_sum || !X_sc_i8)) {
             std::free(X_sc);    X_sc    = nullptr;
             std::free(X_sc_i8); X_sc_i8 = nullptr;
             std::free(X_sum);   X_sum   = nullptr;
-            X_sc    = (float *) aligned_alloc_zero(64, meta_n * sizeof(float));
-            X_sc_i8 = (float *) aligned_alloc_zero(64, meta_n * sizeof(float));
-            X_sum   = (float *) aligned_alloc_zero(64, meta_n * sizeof(float));
+            X_sc    = (float *) aligned_alloc_zero(128, meta_n * sizeof(float));
+            X_sc_i8 = (float *) aligned_alloc_zero(128, meta_n * sizeof(float));
+            X_sum   = (float *) aligned_alloc_zero(128, meta_n * sizeof(float));
             if (!X_sc || !X_sc_i8 || !X_sum) {
                 std::free(X_sc);    X_sc    = nullptr;
                 std::free(X_sc_i8); X_sc_i8 = nullptr;
@@ -1011,7 +1178,88 @@ static bool pack_activations_range(
     const int nb_k = act.nb_k;
     const int ks   = act.k_sub;
 
-    if (act.is_i16) {
+    if (act.kind == ACT_BF16) {
+        const int K = act.K;
+        for (size_t idx = idx_start; idx < idx_end; idx++) {
+            const int mt = (int) (idx / (size_t) nb_k);
+            const int kb = (int) (idx % (size_t) nb_k);
+            const int m0 = mt * 32;
+            const int mc = (M - m0 > 32) ? 32 : (M - m0);
+            const int k0 = kb * 4;
+            const int kc = (K - k0 > 4) ? 4 : (K - k0);
+
+            uint16_t * xt = act.X_T_f16 + idx * 128ULL; // 4 K-steps * 32 M
+            if (mc < 32 || kc < 4) {
+                std::memset(xt, 0, 128ULL * sizeof(uint16_t));
+            }
+            for (int m = 0; m < mc; m++) {
+                const float * xr = X + (size_t) (m0 + m) * (size_t) src1_stride + (size_t) k0;
+                if (kc == 4) {
+                    uint32x4_t u = vld1q_u32((const uint32_t *) xr);
+                    // Fast finite check: all 4 exponents < 0xFF (no NaN/Inf)
+                    uint32x4_t exp_bits = vandq_u32(u, vdupq_n_u32(0x7F800000u));
+                    if (vmaxvq_u32(exp_bits) == 0x7F800000u) return false;
+                    uint32x4_t bias = vaddq_u32(vdupq_n_u32(0x00007FFFu), vandq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(1u)));
+                    uint16x4_t b4   = vmovn_u32(vshrq_n_u32(vaddq_u32(u, bias), 16));
+                    xt[0 * 32 + m] = vget_lane_u16(b4, 0);
+                    xt[1 * 32 + m] = vget_lane_u16(b4, 1);
+                    xt[2 * 32 + m] = vget_lane_u16(b4, 2);
+                    xt[3 * 32 + m] = vget_lane_u16(b4, 3);
+                } else {
+                    for (int s = 0; s < kc; s++) {
+                        if (!std::isfinite(xr[s])) return false;
+                        xt[(size_t) s * 32 + (size_t) m] = f32_to_bf16_rne(xr[s]);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (act.kind == ACT_I8_Q4) {
+        // Symmetric int8 [-127, +127] activation quant for AMX_MATINT s8xs8->s16 (K=32, max |sum|=32,512 <= 32,767)
+        for (size_t idx = idx_start; idx < idx_end; idx++) {
+            const int mt = (int) (idx / (size_t) nb_k);
+            const int kb = (int) (idx % (size_t) nb_k);
+            const int m0 = mt * 32;
+            const int mc = (M - m0 > 32) ? 32 : (M - m0);
+
+            int8_t * xt = act.X_smmla_i8 + idx * 32ULL * 32ULL;
+            float  * sc = act.X_sc + idx * 32ULL;
+            if (mc < 32) {
+                std::memset(xt, 0, 32ULL * 32ULL);
+            }
+            for (int m = 0; m < mc; m++) {
+                const float * xr = X + (size_t) (m0 + m) * (size_t) src1_stride + (size_t) kb * 32ULL;
+                float32x4_t vmax = vdupq_n_f32(0.0f);
+                for (int l = 0; l < 32; l += 4) {
+                    vmax = vmaxq_f32(vmax, vabsq_f32(vld1q_f32(xr + l)));
+                }
+                const float amax = vmaxvq_f32(vmax);
+                if (!std::isfinite(amax)) return false;
+                if (amax == 0.0f) {
+                    sc[m] = 0.0f;
+                    for (int l = 0; l < 32; l++) xt[l * 32 + m] = 0;
+                } else {
+                    const float inv = 127.0f / amax;
+                    sc[m] = amax / 127.0f;
+                    const float32x4_t vinv = vdupq_n_f32(inv);
+                    const int32x4_t   vlo  = vdupq_n_s32(-127);
+                    const int32x4_t   vhi  = vdupq_n_s32( 127);
+                    for (int l = 0; l < 32; l += 4) {
+                        int32x4_t v8 = vminq_s32(vmaxq_s32(vcvtnq_s32_f32(vmulq_f32(vld1q_f32(xr + l), vinv)), vlo), vhi);
+                        xt[(l + 0) * 32 + m] = (int8_t) vgetq_lane_s32(v8, 0);
+                        xt[(l + 1) * 32 + m] = (int8_t) vgetq_lane_s32(v8, 1);
+                        xt[(l + 2) * 32 + m] = (int8_t) vgetq_lane_s32(v8, 2);
+                        xt[(l + 3) * 32 + m] = (int8_t) vgetq_lane_s32(v8, 3);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    if (act.kind == ACT_I16_Q8) {
         // Patch 0101 + Exp Patch B (M5): Symmetric 12-bit int16 activation quantization for AMX_MAC16
         // AND parallel 2x8 int8 packing for P-Everest NEON SMMLA shadow co-issue!
         const bool do_smmla = get_cfg().smmla_hybrid && (act.X_smmla_i8 != nullptr);
@@ -1079,7 +1327,7 @@ static bool pack_activations_range(
         return true;
     }
 
-    if (act.is_f32) {
+    if (act.kind == ACT_F32) {
         for (size_t idx = idx_start; idx < idx_end; idx++) {
             const int mt = (int) (idx / (size_t) nb_k);
             const int kb = (int) (idx % (size_t) nb_k);
@@ -1226,7 +1474,7 @@ static void amx_genlut_f16_worker(
     int M, int nt_start, int nt_end,
     float * Y, int64_t ldY
 ) {
-    alignas(64) uint16_t lut_buf[32];
+    alignas(128) uint16_t lut_buf[32];
     std::memset(lut_buf, 0, sizeof(lut_buf));
     switch (W.type) {
         case GGML_TYPE_Q4_0:
@@ -1277,8 +1525,8 @@ static void amx_genlut_f16_worker(
     const int    ks       = W.k_sub;
     const size_t sb_bytes = W.slab_bytes;
     const size_t w_off    = W.w_bytes;
-    alignas(64) float  acc[32][64];
-    alignas(64) __fp16 ztmp[2][32 * 64];
+    alignas(128) float  acc[32][64];
+    alignas(128) __fp16 ztmp[2][32 * 64];
 
     amx_set();
     amx_ldy(op_ldst_xy(lut_buf, 7, 0));
@@ -1488,7 +1736,7 @@ static void amx_genlut_f32_worker(
     int M, int nt_start, int nt_end,
     float * Y, int64_t ldY
 ) {
-    alignas(64) float lut_f32[16];
+    alignas(128) float lut_f32[16];
     for (int i = 0; i < 16; i++) {
         lut_f32[i] = W.has_min ? (float) i : (float) (i - 8);
     }
@@ -1503,8 +1751,8 @@ static void amx_genlut_f32_worker(
 
     const int    nb_k     = W.nb_k;
     const size_t sb_bytes = W.slab_bytes;
-    alignas(64) float acc[16][64];
-    alignas(64) float ztmp[2][16 * 64];
+    alignas(128) float acc[16][64];
+    alignas(128) float ztmp[2][16 * 64];
 
     amx_set();
     amx_ldy(op_ldst_xy(lut_f32, 7, 0));
@@ -1605,7 +1853,7 @@ static void amx_genlut_f16_m1_vec_worker(
     int nt_start, int nt_end,
     float * Y
 ) {
-    alignas(64) uint16_t lut_buf[32];
+    alignas(128) uint16_t lut_buf[32];
     std::memset(lut_buf, 0, sizeof(lut_buf));
     switch (W.type) {
         case GGML_TYPE_Q4_0:
@@ -1654,8 +1902,8 @@ static void amx_genlut_f16_m1_vec_worker(
     const size_t w_off    = W.w_bytes;
     const size_t nt_bytes = (size_t) nb_k * sb_bytes;
 
-    alignas(64) float  acc[4][64];
-    alignas(64) __fp16 ztmp[2][4][64];
+    alignas(128) float  acc[4][64];
+    alignas(128) __fp16 ztmp[2][4][64];
 
     amx_set();
     amx_ldy(op_ldst_xy(lut_buf, 7, 0));
@@ -1883,7 +2131,7 @@ static void amx_mac16_i8_shadow_5tiles(
     const int col0_s  = nt_s * 32;
     const int ncols_s = (col0_s + 32 <= W.N) ? 32 : (W.N - col0_s);
     const uint8_t * w_s_base = W.data + (size_t) nt_s * (size_t) nb_k * sb_bytes;
-    alignas(64) float acc_s[32][32];
+    alignas(128) float acc_s[32][32];
 
     for (int mt = 0; mt < act.n_mt; mt++) {
         const int m0 = mt * 32;
@@ -2039,8 +2287,8 @@ static void amx_mac16_i8_worker(
 ) {
     const int    nb_k     = W.nb_k;
     const size_t sb_bytes = W.slab_bytes;
-    alignas(64) float   acc[32][32];
-    alignas(64) int32_t ztmp[2][64][16];
+    alignas(128) float   acc[32][32];
+    alignas(128) int32_t ztmp[2][64][16];
 
     const bool use_smmla = get_cfg().smmla_hybrid && (act.X_smmla_i8 != nullptr);
 
@@ -2135,11 +2383,190 @@ static void amx_mac16_i8_worker(
     amx_clr();
 }
 
+// ---------------------------------------------------------------------------
+// Worker D: Bare-Metal AMX_MATFP BF16 -> FP32 (32x32 = 2,048 ops/inst)
+// Full-K FP32 Z-accumulator (ZERO amx_stz / drain inside K loop, 100% 128B-pair LDX/LDY!)
+// ---------------------------------------------------------------------------
+static void amx_matfp_bf16_worker(
+    const RepackedSlab & W,
+    const PackedAct    & act,
+    int M, int nt_start, int nt_end,
+    float * Y, int64_t ldY
+) {
+    const int    nb_k     = W.nb_k; // K_pad / 4
+    const size_t tile_b   = (size_t) nb_k * 256ULL;
+    alignas(128) float ztmp[64][16];
+    alignas(128) float row_out[32];
+
+    amx_set();
+    // L2-blocked loop order: mt outer, nt inner across the worker's chunk (<=4 nt tiles = <=1 MiB weights).
+    // Keeps X[mt] (~256 KiB) 100% L2-resident across all nt tiles AND eliminates >16 MiB L2 thrash at M=2304+!
+    for (int mt = 0; mt < act.n_mt; mt++) {
+        const int m0 = mt * 32;
+        const int mc = (M - m0 > 32) ? 32 : (M - m0);
+        const uint8_t * xp_mt = (const uint8_t *) (act.X_T_f16 + (size_t) mt * (size_t) nb_k * 128ULL);
+
+        for (int nt = nt_start; nt < nt_end; nt++) {
+            const uint8_t * wp    = W.data + (size_t) nt * tile_b;
+            const uint8_t * xp    = xp_mt;
+            const int       col0  = nt * 32;
+            const int       ncols = (col0 + 32 <= W.N) ? 32 : (W.N - col0);
+
+            amx_zero_z_all();
+            for (int kb = 0; kb < nb_k; kb++) {
+                if (kb + 2 < nb_k) {
+                    __builtin_prefetch(wp + 512, 0, 1);
+                    __builtin_prefetch(xp + 512, 0, 1);
+                }
+                amx_ldx(op_ldst_xy(wp,       0, 1));
+                amx_ldx(op_ldst_xy(wp + 128, 2, 1));
+                wp += 256;
+                amx_ldy(op_ldst_xy(xp,       0, 1));
+                amx_ldy(op_ldst_xy(xp + 128, 2, 1));
+                xp += 256;
+
+                amx_matfp(op_matfp_bf16(0 * 64, 0 * 64));
+                amx_matfp(op_matfp_bf16(1 * 64, 1 * 64));
+                amx_matfp(op_matfp_bf16(2 * 64, 2 * 64));
+                amx_matfp(op_matfp_bf16(3 * 64, 3 * 64));
+            }
+
+            for (int m = 0; m < mc; m++) {
+                amx_stz(op_ldst_z(ztmp[2 * m + 0], (uint64_t) (2 * m + 0)));
+                amx_stz(op_ldst_z(ztmp[2 * m + 1], (uint64_t) (2 * m + 1)));
+            }
+
+            for (int m = 0; m < mc; m++) {
+                const float * ze = ztmp[2 * m + 0];
+                const float * zo = ztmp[2 * m + 1];
+                float * dst = (ncols == 32) ? (Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0) : row_out;
+                for (int g = 0; g < 4; g++) {
+                    float32x4_t ev = vld1q_f32(ze + g * 4);
+                    float32x4_t od = vld1q_f32(zo + g * 4);
+                    vst1q_f32(dst + g * 8 + 0, vzip1q_f32(ev, od));
+                    vst1q_f32(dst + g * 8 + 4, vzip2q_f32(ev, od));
+                }
+                if (ncols != 32) {
+                    std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0,
+                                row_out, (size_t) ncols * sizeof(float));
+                }
+            }
+        }
+    }
+    amx_clr();
+}
+
+// ---------------------------------------------------------------------------
+// Worker E: Signed AMX_MATINT s8 x s8 -> s16 (32x64 = 4,096 ops/inst)
+// Mathematically exact zero-overflow Q4_0 (K=32: max |sum| = 32 * 8 * 127 = 32,512 <= 32,767!)
+// ---------------------------------------------------------------------------
+static void amx_matint_q4_worker(
+    const RepackedSlab & W,
+    const PackedAct    & act,
+    int M, int nt_start, int nt_end,
+    float * Y, int64_t ldY
+) {
+    const int    nb_k     = W.nb_k;
+    const size_t sb_bytes = W.slab_bytes;
+    alignas(128) float   acc[32][64];
+    alignas(128) int16_t ztmp[2][64][32];
+
+    amx_set();
+    for (int nt = nt_start; nt < nt_end; nt++) {
+        const uint8_t * w_nt  = W.data + (size_t) nt * (size_t) nb_k * sb_bytes;
+        const int       col0  = nt * 64;
+        const int       ncols = (col0 + 64 <= W.N) ? 64 : (W.N - col0);
+
+        for (int mt = 0; mt < act.n_mt; mt++) {
+            const int m0 = mt * 32;
+            const int mc = (M - m0 > 32) ? 32 : (M - m0);
+            std::memset(acc, 0, sizeof(float) * (size_t) mc * 64);
+
+            auto drain_prev = [&](int kb_prev) {
+                const uint8_t * slab_p = w_nt + (size_t) kb_prev * sb_bytes;
+                const float   * df     = (const float *) (slab_p + 2048);
+                const size_t    ab_p   = (size_t) mt * (size_t) nb_k + (size_t) kb_prev;
+                const float   * xsc    = act.X_sc + ab_p * 32ULL;
+
+                float32x4_t d_v[16];
+                for (int i = 0; i < 16; i++) d_v[i] = vld1q_f32(df + i * 4);
+
+                for (int m = 0; m < mc; m++) {
+                    const float sc_m = xsc[m];
+                    if (sc_m == 0.0f) continue;
+                    const float32x4_t vsc = vdupq_n_f32(sc_m);
+                    const int16_t * ze = ztmp[kb_prev & 1][2 * m + 0];
+                    const int16_t * zo = ztmp[kb_prev & 1][2 * m + 1];
+                    float * am = acc[m];
+                    for (int g = 0; g < 4; g++) {
+                        int16x8_t ev = vld1q_s16(ze + g * 8);
+                        int16x8_t od = vld1q_s16(zo + g * 8);
+                        int16x8_t c0 = vzip1q_s16(ev, od); // cols 16*g + 0..7
+                        int16x8_t c1 = vzip2q_s16(ev, od); // cols 16*g + 8..15
+                        float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16 (c0))), vsc);
+                        float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(c0))), vsc);
+                        float32x4_t f2 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16 (c1))), vsc);
+                        float32x4_t f3 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(c1))), vsc);
+                        vst1q_f32(am + g * 16 +  0, vfmaq_f32(vld1q_f32(am + g * 16 +  0), f0, d_v[g * 4 + 0]));
+                        vst1q_f32(am + g * 16 +  4, vfmaq_f32(vld1q_f32(am + g * 16 +  4), f1, d_v[g * 4 + 1]));
+                        vst1q_f32(am + g * 16 +  8, vfmaq_f32(vld1q_f32(am + g * 16 +  8), f2, d_v[g * 4 + 2]));
+                        vst1q_f32(am + g * 16 + 12, vfmaq_f32(vld1q_f32(am + g * 16 + 12), f3, d_v[g * 4 + 3]));
+                    }
+                }
+            };
+
+            for (int kb = 0; kb < nb_k; kb++) {
+                const uint8_t * slab = w_nt + (size_t) kb * sb_bytes;
+                const uint8_t * wp   = slab;
+                const size_t    ab   = (size_t) mt * (size_t) nb_k + (size_t) kb;
+                const int8_t  * xp   = act.X_smmla_i8 + ab * 32ULL * 32ULL;
+
+                if (kb + 1 < nb_k) {
+                    __builtin_prefetch(slab + sb_bytes, 0, 1);
+                    __builtin_prefetch(slab + sb_bytes + 1024, 0, 1);
+                }
+
+                amx_zero_z_all();
+                for (int kk = 0; kk < 32; kk += 4) {
+                    amx_ldx(op_ldst_xy(wp,       0, 1));
+                    amx_ldx(op_ldst_xy(wp + 128, 2, 1));
+                    wp += 256;
+                    amx_ldy(op_ldst_xy(xp,       0, 1)); // 4 K-steps * 32 B = 128 B in 1 pair load!
+                    xp += 128;
+                    amx_matint(op_matint_s8_s16( 0,   0));
+                    amx_matint(op_matint_s8_s16(32,  64));
+                    amx_matint(op_matint_s8_s16(64, 128));
+                    amx_matint(op_matint_s8_s16(96, 192));
+                }
+
+                if (kb > 0) drain_prev(kb - 1);
+
+                for (int m = 0; m < mc; m++) {
+                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 0], (uint64_t) (2 * m + 0)));
+                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 1], (uint64_t) (2 * m + 1)));
+                }
+            }
+
+            if (nb_k > 0) drain_prev(nb_k - 1);
+
+            for (int m = 0; m < mc; m++) {
+                std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0,
+                            acc[m], (size_t) ncols * sizeof(float));
+            }
+        }
+    }
+    amx_clr();
+}
+
 static inline void amx_genlut_worker_dispatch(
     const RepackedSlab & W, const PackedAct & act,
     int M, int nt0, int nt1, float * Y, int64_t ldY
 ) {
-    if (W.mode == AMX_MODE_I8_MAC16) {
+    if (W.mode == AMX_MODE_BF16_MATFP) {
+        amx_matfp_bf16_worker(W, act, M, nt0, nt1, Y, ldY);
+    } else if (W.mode == AMX_MODE_Q4_MATINT) {
+        amx_matint_q4_worker(W, act, M, nt0, nt1, Y, ldY);
+    } else if (W.mode == AMX_MODE_I8_MAC16) {
         amx_mac16_i8_worker(W, act, M, nt0, nt1, Y, ldY);
     } else if (W.mode == AMX_MODE_U4_F32) {
         amx_genlut_f32_worker(W, act, M, nt0, nt1, Y, ldY);
@@ -2152,11 +2579,13 @@ static inline void amx_genlut_worker_dispatch(
 
 static bool shape_supported(enum ggml_type type, int64_t K, int64_t N, int64_t M) {
     if (!type_supported(type)) return false;
-    if (N < 64 || M < 1) return false;
-    if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) {
-        if (K < 64 || (K % 32) != 0) return false;
+    if (M < 1) return false;
+    if (type == GGML_TYPE_BF16) {
+        if (K < 32 || N < 32) return false;
+    } else if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q5_0 || type == GGML_TYPE_Q8_0) {
+        if (N < 64 || K < 64 || (K % 32) != 0) return false;
     } else {
-        if (K < QK_K || (K % QK_K) != 0) return false;
+        if (N < 64 || K < QK_K || (K % QK_K) != 0) return false;
     }
     if (K > (1LL << 26) || N > (1LL << 26) || M > (1LL << 24)) return false;
     return true;
@@ -2242,7 +2671,7 @@ bool ggml_amx_genlut_mul_mat_plane_f32(
     }
 
     PackedAct act;
-    if (!act.ensure((int) M, (int) K, W->k_sub, W->mode == AMX_MODE_U4_F32, W->mode == AMX_MODE_I8_MAC16)) {
+    if (!act.ensure((int) M, (int) K, W->k_sub, W->mode)) {
         get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
@@ -2297,17 +2726,21 @@ bool ggml_amx_genlut_mul_mat_plane_f32(
             const RepackedSlab * W;
             const PackedAct    * act;
             int                  M;
-            int                  nt_use;
+            int                  chunk;
             float              * Y;
             int64_t              ldY;
+            std::atomic<int>     next_nt;
         };
-        GemmCtx gctx { W.get(), &act, (int) M, nt_use, dst_f32, dst_row_stride_elems };
-        dispatch_apply_f((size_t) nt_use, q, &gctx, [](void * raw, size_t tid) {
+        const int base_chunk = (W->mode == AMX_MODE_I8_MAC16 && get_cfg().smmla_hybrid) ? 5 : 4;
+        const int chunk = (W->nb_n >= nt_use * base_chunk) ? base_chunk : 1;
+        GemmCtx gctx { W.get(), &act, (int) M, chunk, dst_f32, dst_row_stride_elems, 0 };
+        dispatch_apply_f((size_t) nt_use, q, &gctx, [](void * raw, size_t) {
             GemmCtx * c = (GemmCtx *) raw;
             const int nb_n = c->W->nb_n;
-            const int a = ((int) tid * nb_n) / c->nt_use;
-            const int b = (((int) tid + 1) * nb_n) / c->nt_use;
-            if (a < b) {
+            while (true) {
+                const int a = c->next_nt.fetch_add(c->chunk, std::memory_order_relaxed);
+                if (a >= nb_n) break;
+                const int b = std::min(a + c->chunk, nb_n);
                 amx_genlut_worker_dispatch(*c->W, *c->act, c->M, a, b, c->Y, c->ldY);
             }
         });
@@ -2334,7 +2767,10 @@ bool ggml_amx_genlut_mul_mat_f32(const struct ggml_tensor * dst, int n_threads) 
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
     if (!shape_supported(src0->type, K, N, M)) return false;
-    if (M > get_cfg().blas_max_m) return false;
+    const int64_t eff_blas_max_m = (src0->type == GGML_TYPE_BF16)
+        ? std::max<int64_t>(get_cfg().blas_max_m, 16384)
+        : get_cfg().blas_max_m;
+    if (M > eff_blas_max_m) return false;
     if (src0->ne[2] == 0 || src0->ne[3] == 0) return false;
     if ((src1->ne[2] % src0->ne[2]) != 0 || (src1->ne[3] % src0->ne[3]) != 0) return false;
 
@@ -2374,12 +2810,14 @@ bool ggml_amx_genlut_cpu_eligible(const struct ggml_tensor * dst) {
     const int64_t K = src0->ne[0];
     const int64_t N = src0->ne[1];
     const int64_t M = src1->ne[1];
-    // Q5_K/Q5_0 beat NEON at M>=4; Q4_0/Q4_K/Q2_K/TQ2_0 at M>=8; Q8_0 AMX_MAC16 beats NEON I8MM at M>=16.
+    // Q5_K/Q5_0 beat NEON at M>=4; Q4_0/Q4_K/Q2_K/TQ2_0/BF16 at M>=8; Q8_0 AMX_MAC16 at M>=16.
     int64_t eff_min_m = get_cfg().min_m;
     if (src0->type == GGML_TYPE_Q5_K || src0->type == GGML_TYPE_Q5_0) {
         eff_min_m = std::min<int64_t>(eff_min_m, 4);
     } else if (src0->type == GGML_TYPE_Q8_0) {
         eff_min_m = std::max<int64_t>(eff_min_m, 16);
+    } else if (src0->type == GGML_TYPE_BF16) {
+        eff_min_m = std::min<int64_t>(eff_min_m, 8);
     }
     if (M < eff_min_m) return false;
     if (!shape_supported(src0->type, K, N, M)) return false;
@@ -2426,9 +2864,7 @@ bool ggml_amx_genlut_cpu_begin(const void * pool_key, const struct ggml_tensor *
     slot->next_nt.store(0, std::memory_order_relaxed);
     slot->repacked = std::move(W);
     slot->ready    = (slot->repacked != nullptr) &&
-                     slot->act.ensure((int) M, (int) K, slot->repacked->k_sub,
-                                      slot->repacked->mode == AMX_MODE_U4_F32,
-                                      slot->repacked->mode == AMX_MODE_I8_MAC16);
+                     slot->act.ensure((int) M, (int) K, slot->repacked->k_sub, slot->repacked->mode);
     if (!slot->ready) {
         slot->repacked.reset();
         get_stats().fallbacks.fetch_add(1, std::memory_order_relaxed);

@@ -4363,7 +4363,7 @@ static int ggml_metal_op_mul_mat_impl(ggml_metal_op_t ctx, int idx) {
                     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op->src[1]),     3);
                     ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(glu),            4);
 
-                    ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + 31) / 32), ((ne01 + 31) / 32), 1, 32, 4, 1);
+                    ggml_metal_encoder_dispatch_threadgroups(enc, ((ne11 + 63) / 64), ((ne01 + 31) / 32), 1, 32, 4, 1);
                     return 3;
                 }
             }

@@ -13,6 +13,7 @@
 
 #include <arm_neon.h>
 #include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -44,9 +45,22 @@ struct AmxCfg {
     bool    log_stats    = false;
 };
 
+static bool has_arm_i8mm() {
+    static const bool avail = []() {
+        int32_t val = 0;
+        size_t len = sizeof(val);
+        if (sysctlbyname("hw.optional.arm.FEAT_I8MM", &val, &len, nullptr, 0) == 0) {
+            return val != 0;
+        }
+        return false;
+    }();
+    return avail;
+}
+
 static const AmxCfg & get_cfg() {
     static const AmxCfg cfg = []() {
         AmxCfg c;
+        c.smmla_hybrid = has_arm_i8mm();
         if (const char * v = std::getenv("GGML_AMX_GENLUT")) {
             if (v[0] != '\0') c.enabled = (std::atoi(v) != 0);
         }
@@ -60,7 +74,7 @@ static const AmxCfg & get_cfg() {
             if (v[0] != '\0') c.enable_q8 = (std::atoi(v) != 0);
         }
         if (const char * v = std::getenv("GGML_AMX_SMMLA_HYBRID")) {
-            if (v[0] != '\0') c.smmla_hybrid = (std::atoi(v) != 0);
+            if (v[0] != '\0') c.smmla_hybrid = (std::atoi(v) != 0) && has_arm_i8mm();
         }
         if (const char * v = std::getenv("GGML_AMX_GENLUT_CACHE_MB")) {
             if (v[0] != '\0') {
@@ -1854,6 +1868,169 @@ static void amx_genlut_f16_m1_vec_worker(
 // Worker C (Patch 0101 + Exp Patch B M5): AMX_MAC16 (INT16xINT16->INT32)
 // + Same-Core P-Everest NEON SMMLA (vmmlaq_s32) Shadow Co-Issue (4 AMX : 1 SMMLA!)
 // ---------------------------------------------------------------------------
+__attribute__((noinline, target("i8mm")))
+static void amx_mac16_i8_shadow_5tiles(
+    const RepackedSlab & W,
+    const PackedAct    & act,
+    int M, int nt,
+    float * Y, int64_t ldY,
+    float   (&acc)[32][32],
+    int32_t (&ztmp)[2][64][16]
+) {
+    const int    nb_k     = W.nb_k;
+    const size_t sb_bytes = W.slab_bytes;
+    const int nt_s    = nt + 4;
+    const int col0_s  = nt_s * 32;
+    const int ncols_s = (col0_s + 32 <= W.N) ? 32 : (W.N - col0_s);
+    const uint8_t * w_s_base = W.data + (size_t) nt_s * (size_t) nb_k * sb_bytes;
+    alignas(64) float acc_s[32][32];
+
+    for (int mt = 0; mt < act.n_mt; mt++) {
+        const int m0 = mt * 32;
+        const int mc = (M - m0 > 32) ? 32 : (M - m0);
+        const int n_mp = (mc + 1) / 2;
+        std::memset(acc_s, 0, sizeof(float) * (size_t) mc * 32);
+
+        for (int gi = 0; gi < 4; gi++) {
+            const int nt_a    = nt + gi;
+            const uint8_t * w_nt = W.data + (size_t) nt_a * (size_t) nb_k * sb_bytes;
+            const int col0_a  = nt_a * 32;
+            const int ncols_a = (col0_a + 32 <= W.N) ? 32 : (W.N - col0_a);
+            std::memset(acc, 0, sizeof(float) * (size_t) mc * 32);
+
+            // SMMLA computes 4 col-pairs (8 cols) of nt_s in the shadow of AMX tile nt_a!
+            const int np0 = gi * 4;
+            const int np1 = np0 + 4;
+
+            auto drain_prev = [&](int kb_prev) {
+                const uint8_t * slab_p = w_nt + (size_t) kb_prev * sb_bytes;
+                const float   * df     = (const float *) (slab_p + 2048);
+                const size_t    ab_p   = (size_t) mt * (size_t) nb_k + (size_t) kb_prev;
+                const float   * xsc    = act.X_sc + ab_p * 32;
+
+                float32x4_t d_v[8];
+                for (int i = 0; i < 8; i++) d_v[i] = vld1q_f32(df + i * 4);
+                for (int m = 0; m < mc; m++) {
+                    const float sc_m = xsc[m];
+                    if (sc_m == 0.0f) continue;
+                    const float32x4_t vsc = vdupq_n_f32(sc_m);
+                    const int32_t * ze = ztmp[kb_prev & 1][2 * m + 0];
+                    const int32_t * zo = ztmp[kb_prev & 1][2 * m + 1];
+                    float * am = acc[m];
+                    for (int g = 0; g < 4; g++) {
+                        int32x4_t ev = vld1q_s32(ze + g * 4);
+                        int32x4_t od = vld1q_s32(zo + g * 4);
+                        int32x4_t c0 = vzip1q_s32(ev, od);
+                        int32x4_t c1 = vzip2q_s32(ev, od);
+                        float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(c0), vsc);
+                        float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(c1), vsc);
+                        vst1q_f32(am + g * 8 + 0, vfmaq_f32(vld1q_f32(am + g * 8 + 0), f0, d_v[g * 2 + 0]));
+                        vst1q_f32(am + g * 8 + 4, vfmaq_f32(vld1q_f32(am + g * 8 + 4), f1, d_v[g * 2 + 1]));
+                    }
+                }
+            };
+
+            for (int kb = 0; kb < nb_k; kb++) {
+                const uint8_t * slab   = w_nt     + (size_t) kb * sb_bytes;
+                const uint8_t * slab_s = w_s_base + (size_t) kb * sb_bytes;
+                const uint8_t * wp     = slab;
+                const int8_t  * ws     = (const int8_t *) (slab_s + 2176);
+                const float   * dfs    = (const float *)  (slab_s + 2048);
+                const size_t    ab     = (size_t) mt * (size_t) nb_k + (size_t) kb;
+                const uint16_t * xp    = act.X_T_f16    + ab * 32ULL * 32ULL;
+                const int8_t   * xs    = act.X_smmla_i8 + ab * 32ULL * 32ULL;
+                const float    * xsci8 = act.X_sc_i8    + ab * 32ULL;
+
+                if (kb + 1 < nb_k) {
+                    __builtin_prefetch(slab + sb_bytes, 0, 1);
+                    __builtin_prefetch(slab_s + sb_bytes + 2176, 0, 1);
+                }
+
+                // Interleave AMX_MAC16 (8 groups of 4 K-steps) with NEON SMMLA (2 row-pairs per group!)
+                for (int grp = 0; grp < 8; grp++) {
+                    const int first = (grp == 0);
+                    amx_ldx(op_ldst_xy(wp,       0, 1));
+                    amx_ldx(op_ldst_xy(wp + 128, 2, 1));
+                    wp += 256;
+                    amx_ldy(op_ldst_xy(xp,       0, 1));
+                    amx_ldy(op_ldst_xy(xp + 64,  2, 1));
+                    xp += 128;
+
+                    const int mp_base = grp * 2;
+                    amx_mac16(op_mac16_i32(0 * 64, 0 * 64, first));
+                    amx_mac16(op_mac16_i32(1 * 64, 1 * 64, 0));
+                    if (mp_base < n_mp) {
+                        const int8_t * xmp = xs + mp_base * 64;
+                        int8x16_t xa0 = vld1q_s8(xmp +  0);
+                        int8x16_t xa1 = vld1q_s8(xmp + 16);
+                        int8x16_t xa2 = vld1q_s8(xmp + 32);
+                        int8x16_t xa3 = vld1q_s8(xmp + 48);
+                        const float sc0 = xsci8[mp_base * 2 + 0];
+                        const float sc1 = (mp_base * 2 + 1 < mc) ? xsci8[mp_base * 2 + 1] : 0.0f;
+                        for (int np = np0; np < np1; np++) {
+                            const int8_t * wnp = ws + np * 64;
+                            int32x4_t c = vdupq_n_s32(0);
+                            c = vmmlaq_s32(c, xa0, vld1q_s8(wnp +  0));
+                            c = vmmlaq_s32(c, xa1, vld1q_s8(wnp + 16));
+                            c = vmmlaq_s32(c, xa2, vld1q_s8(wnp + 32));
+                            c = vmmlaq_s32(c, xa3, vld1q_s8(wnp + 48));
+                            acc_s[mp_base * 2 + 0][np * 2 + 0] += (float) vgetq_lane_s32(c, 0) * sc0 * dfs[np * 2 + 0];
+                            acc_s[mp_base * 2 + 0][np * 2 + 1] += (float) vgetq_lane_s32(c, 1) * sc0 * dfs[np * 2 + 1];
+                            if (mp_base * 2 + 1 < mc) {
+                                acc_s[mp_base * 2 + 1][np * 2 + 0] += (float) vgetq_lane_s32(c, 2) * sc1 * dfs[np * 2 + 0];
+                                acc_s[mp_base * 2 + 1][np * 2 + 1] += (float) vgetq_lane_s32(c, 3) * sc1 * dfs[np * 2 + 1];
+                            }
+                        }
+                    }
+                    amx_mac16(op_mac16_i32(2 * 64, 2 * 64, 0));
+                    amx_mac16(op_mac16_i32(3 * 64, 3 * 64, 0));
+                    if (mp_base + 1 < n_mp) {
+                        const int mp2 = mp_base + 1;
+                        const int8_t * xmp = xs + mp2 * 64;
+                        int8x16_t xa0 = vld1q_s8(xmp +  0);
+                        int8x16_t xa1 = vld1q_s8(xmp + 16);
+                        int8x16_t xa2 = vld1q_s8(xmp + 32);
+                        int8x16_t xa3 = vld1q_s8(xmp + 48);
+                        const float sc0 = xsci8[mp2 * 2 + 0];
+                        const float sc1 = (mp2 * 2 + 1 < mc) ? xsci8[mp2 * 2 + 1] : 0.0f;
+                        for (int np = np0; np < np1; np++) {
+                            const int8_t * wnp = ws + np * 64;
+                            int32x4_t c = vdupq_n_s32(0);
+                            c = vmmlaq_s32(c, xa0, vld1q_s8(wnp +  0));
+                            c = vmmlaq_s32(c, xa1, vld1q_s8(wnp + 16));
+                            c = vmmlaq_s32(c, xa2, vld1q_s8(wnp + 32));
+                            c = vmmlaq_s32(c, xa3, vld1q_s8(wnp + 48));
+                            acc_s[mp2 * 2 + 0][np * 2 + 0] += (float) vgetq_lane_s32(c, 0) * sc0 * dfs[np * 2 + 0];
+                            acc_s[mp2 * 2 + 0][np * 2 + 1] += (float) vgetq_lane_s32(c, 1) * sc0 * dfs[np * 2 + 1];
+                            if (mp2 * 2 + 1 < mc) {
+                                acc_s[mp2 * 2 + 1][np * 2 + 0] += (float) vgetq_lane_s32(c, 2) * sc1 * dfs[np * 2 + 0];
+                                acc_s[mp2 * 2 + 1][np * 2 + 1] += (float) vgetq_lane_s32(c, 3) * sc1 * dfs[np * 2 + 1];
+                            }
+                        }
+                    }
+                }
+
+                if (kb > 0) drain_prev(kb - 1);
+
+                for (int m = 0; m < mc; m++) {
+                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 0], (uint64_t) (2 * m + 0)));
+                    amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 1], (uint64_t) (2 * m + 1)));
+                }
+            }
+
+            if (nb_k > 0) drain_prev(nb_k - 1);
+            for (int m = 0; m < mc; m++) {
+                std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0_a,
+                            acc[m], (size_t) ncols_a * sizeof(float));
+            }
+        }
+        for (int m = 0; m < mc; m++) {
+            std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0_s,
+                        acc_s[m], (size_t) ncols_s * sizeof(float));
+        }
+    }
+}
+
 static void amx_mac16_i8_worker(
     const RepackedSlab & W,
     const PackedAct    & act,
@@ -1865,173 +2042,16 @@ static void amx_mac16_i8_worker(
     alignas(64) float   acc[32][32];
     alignas(64) int32_t ztmp[2][64][16];
 
-#if defined(__ARM_FEATURE_MATMUL_INT8)
     const bool use_smmla = get_cfg().smmla_hybrid && (act.X_smmla_i8 != nullptr);
-#else
-    const bool use_smmla = false;
-#endif
 
     amx_set();
     int nt = nt_start;
     while (nt < nt_end) {
-#if defined(__ARM_FEATURE_MATMUL_INT8)
-        // Shadow-co-issue 1 full 32-col SMMLA tile across 4 AMX tiles (8 SMMLA cols / AMX tile)!
-        // Keeps AMX 100% saturated while harvesting Apple9's 4-wide NEON SMMLA pipes in parallel!
         if (use_smmla && (nt_end - nt) >= 5) {
-            const int nt_s    = nt + 4;
-            const int col0_s  = nt_s * 32;
-            const int ncols_s = (col0_s + 32 <= W.N) ? 32 : (W.N - col0_s);
-            const uint8_t * w_s_base = W.data + (size_t) nt_s * (size_t) nb_k * sb_bytes;
-            alignas(64) float acc_s[32][32];
-
-            for (int mt = 0; mt < act.n_mt; mt++) {
-                const int m0 = mt * 32;
-                const int mc = (M - m0 > 32) ? 32 : (M - m0);
-                const int n_mp = (mc + 1) / 2;
-                std::memset(acc_s, 0, sizeof(float) * (size_t) mc * 32);
-
-                for (int gi = 0; gi < 4; gi++) {
-                    const int nt_a    = nt + gi;
-                    const uint8_t * w_nt = W.data + (size_t) nt_a * (size_t) nb_k * sb_bytes;
-                    const int col0_a  = nt_a * 32;
-                    const int ncols_a = (col0_a + 32 <= W.N) ? 32 : (W.N - col0_a);
-                    std::memset(acc, 0, sizeof(float) * (size_t) mc * 32);
-
-                    // SMMLA computes 4 col-pairs (8 cols) of nt_s in the shadow of AMX tile nt_a!
-                    const int np0 = gi * 4;
-                    const int np1 = np0 + 4;
-
-                    auto drain_prev = [&](int kb_prev) {
-                        const uint8_t * slab_p = w_nt + (size_t) kb_prev * sb_bytes;
-                        const float   * df     = (const float *) (slab_p + 2048);
-                        const size_t    ab_p   = (size_t) mt * (size_t) nb_k + (size_t) kb_prev;
-                        const float   * xsc    = act.X_sc + ab_p * 32;
-
-                        float32x4_t d_v[8];
-                        for (int i = 0; i < 8; i++) d_v[i] = vld1q_f32(df + i * 4);
-                        for (int m = 0; m < mc; m++) {
-                            const float sc_m = xsc[m];
-                            if (sc_m == 0.0f) continue;
-                            const float32x4_t vsc = vdupq_n_f32(sc_m);
-                            const int32_t * ze = ztmp[kb_prev & 1][2 * m + 0];
-                            const int32_t * zo = ztmp[kb_prev & 1][2 * m + 1];
-                            float * am = acc[m];
-                            for (int g = 0; g < 4; g++) {
-                                int32x4_t ev = vld1q_s32(ze + g * 4);
-                                int32x4_t od = vld1q_s32(zo + g * 4);
-                                int32x4_t c0 = vzip1q_s32(ev, od);
-                                int32x4_t c1 = vzip2q_s32(ev, od);
-                                float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(c0), vsc);
-                                float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(c1), vsc);
-                                vst1q_f32(am + g * 8 + 0, vfmaq_f32(vld1q_f32(am + g * 8 + 0), f0, d_v[g * 2 + 0]));
-                                vst1q_f32(am + g * 8 + 4, vfmaq_f32(vld1q_f32(am + g * 8 + 4), f1, d_v[g * 2 + 1]));
-                            }
-                        }
-                    };
-
-                    for (int kb = 0; kb < nb_k; kb++) {
-                        const uint8_t * slab   = w_nt     + (size_t) kb * sb_bytes;
-                        const uint8_t * slab_s = w_s_base + (size_t) kb * sb_bytes;
-                        const uint8_t * wp     = slab;
-                        const int8_t  * ws     = (const int8_t *) (slab_s + 2176);
-                        const float   * dfs    = (const float *)  (slab_s + 2048);
-                        const size_t    ab     = (size_t) mt * (size_t) nb_k + (size_t) kb;
-                        const uint16_t * xp    = act.X_T_f16    + ab * 32ULL * 32ULL;
-                        const int8_t   * xs    = act.X_smmla_i8 + ab * 32ULL * 32ULL;
-                        const float    * xsci8 = act.X_sc_i8    + ab * 32ULL;
-
-                        if (kb + 1 < nb_k) {
-                            __builtin_prefetch(slab + sb_bytes, 0, 1);
-                            __builtin_prefetch(slab_s + sb_bytes + 2176, 0, 1);
-                        }
-
-                        // Interleave AMX_MAC16 (8 groups of 4 K-steps) with NEON SMMLA (2 row-pairs per group!)
-                        for (int grp = 0; grp < 8; grp++) {
-                            const int first = (grp == 0);
-                            amx_ldx(op_ldst_xy(wp,       0, 1));
-                            amx_ldx(op_ldst_xy(wp + 128, 2, 1));
-                            wp += 256;
-                            amx_ldy(op_ldst_xy(xp,       0, 1));
-                            amx_ldy(op_ldst_xy(xp + 64,  2, 1));
-                            xp += 128;
-
-                            const int mp_base = grp * 2;
-                            amx_mac16(op_mac16_i32(0 * 64, 0 * 64, first));
-                            amx_mac16(op_mac16_i32(1 * 64, 1 * 64, 0));
-                            if (mp_base < n_mp) {
-                                const int8_t * xmp = xs + mp_base * 64;
-                                int8x16_t xa0 = vld1q_s8(xmp +  0);
-                                int8x16_t xa1 = vld1q_s8(xmp + 16);
-                                int8x16_t xa2 = vld1q_s8(xmp + 32);
-                                int8x16_t xa3 = vld1q_s8(xmp + 48);
-                                const float sc0 = xsci8[mp_base * 2 + 0];
-                                const float sc1 = (mp_base * 2 + 1 < mc) ? xsci8[mp_base * 2 + 1] : 0.0f;
-                                for (int np = np0; np < np1; np++) {
-                                    const int8_t * wnp = ws + np * 64;
-                                    int32x4_t c = vdupq_n_s32(0);
-                                    c = vmmlaq_s32(c, xa0, vld1q_s8(wnp +  0));
-                                    c = vmmlaq_s32(c, xa1, vld1q_s8(wnp + 16));
-                                    c = vmmlaq_s32(c, xa2, vld1q_s8(wnp + 32));
-                                    c = vmmlaq_s32(c, xa3, vld1q_s8(wnp + 48));
-                                    acc_s[mp_base * 2 + 0][np * 2 + 0] += (float) vgetq_lane_s32(c, 0) * sc0 * dfs[np * 2 + 0];
-                                    acc_s[mp_base * 2 + 0][np * 2 + 1] += (float) vgetq_lane_s32(c, 1) * sc0 * dfs[np * 2 + 1];
-                                    if (mp_base * 2 + 1 < mc) {
-                                        acc_s[mp_base * 2 + 1][np * 2 + 0] += (float) vgetq_lane_s32(c, 2) * sc1 * dfs[np * 2 + 0];
-                                        acc_s[mp_base * 2 + 1][np * 2 + 1] += (float) vgetq_lane_s32(c, 3) * sc1 * dfs[np * 2 + 1];
-                                    }
-                                }
-                            }
-                            amx_mac16(op_mac16_i32(2 * 64, 2 * 64, 0));
-                            amx_mac16(op_mac16_i32(3 * 64, 3 * 64, 0));
-                            if (mp_base + 1 < n_mp) {
-                                const int mp2 = mp_base + 1;
-                                const int8_t * xmp = xs + mp2 * 64;
-                                int8x16_t xa0 = vld1q_s8(xmp +  0);
-                                int8x16_t xa1 = vld1q_s8(xmp + 16);
-                                int8x16_t xa2 = vld1q_s8(xmp + 32);
-                                int8x16_t xa3 = vld1q_s8(xmp + 48);
-                                const float sc0 = xsci8[mp2 * 2 + 0];
-                                const float sc1 = (mp2 * 2 + 1 < mc) ? xsci8[mp2 * 2 + 1] : 0.0f;
-                                for (int np = np0; np < np1; np++) {
-                                    const int8_t * wnp = ws + np * 64;
-                                    int32x4_t c = vdupq_n_s32(0);
-                                    c = vmmlaq_s32(c, xa0, vld1q_s8(wnp +  0));
-                                    c = vmmlaq_s32(c, xa1, vld1q_s8(wnp + 16));
-                                    c = vmmlaq_s32(c, xa2, vld1q_s8(wnp + 32));
-                                    c = vmmlaq_s32(c, xa3, vld1q_s8(wnp + 48));
-                                    acc_s[mp2 * 2 + 0][np * 2 + 0] += (float) vgetq_lane_s32(c, 0) * sc0 * dfs[np * 2 + 0];
-                                    acc_s[mp2 * 2 + 0][np * 2 + 1] += (float) vgetq_lane_s32(c, 1) * sc0 * dfs[np * 2 + 1];
-                                    if (mp2 * 2 + 1 < mc) {
-                                        acc_s[mp2 * 2 + 1][np * 2 + 0] += (float) vgetq_lane_s32(c, 2) * sc1 * dfs[np * 2 + 0];
-                                        acc_s[mp2 * 2 + 1][np * 2 + 1] += (float) vgetq_lane_s32(c, 3) * sc1 * dfs[np * 2 + 1];
-                                    }
-                                }
-                            }
-                        }
-
-                        if (kb > 0) drain_prev(kb - 1);
-
-                        for (int m = 0; m < mc; m++) {
-                            amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 0], (uint64_t) (2 * m + 0)));
-                            amx_stz(op_ldst_z(ztmp[kb & 1][2 * m + 1], (uint64_t) (2 * m + 1)));
-                        }
-                    }
-
-                    if (nb_k > 0) drain_prev(nb_k - 1);
-                    for (int m = 0; m < mc; m++) {
-                        std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0_a,
-                                    acc[m], (size_t) ncols_a * sizeof(float));
-                    }
-                }
-                for (int m = 0; m < mc; m++) {
-                    std::memcpy(Y + (size_t) (m0 + m) * (size_t) ldY + (size_t) col0_s,
-                                acc_s[m], (size_t) ncols_s * sizeof(float));
-                }
-            }
+            amx_mac16_i8_shadow_5tiles(W, act, M, nt, Y, ldY, acc, ztmp);
             nt += 5;
             continue;
         }
-#endif
         const uint8_t * w_nt  = W.data + (size_t) nt * (size_t) nb_k * sb_bytes;
         const int       col0  = nt * 32;
         const int       ncols = (col0 + 32 <= W.N) ? 32 : (W.N - col0);

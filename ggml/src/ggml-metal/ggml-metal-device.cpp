@@ -167,7 +167,7 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mm_swiglu_du
     }
     res.nsg  = 4;
     res.nr0  = 32;
-    res.nr1  = 32;
+    res.nr1  = 64;
     res.smem = 0;
     return res;
 }

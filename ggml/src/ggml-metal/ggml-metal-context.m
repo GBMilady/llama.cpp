@@ -312,8 +312,13 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         res->cmd_buf_last = nil;
 
         res->ane_event         = nil;
-        res->ane_event_handle  = nil;
-        res->ane_io_ev         = NULL;
+        for (int s = 0; s < 4; ++s) {
+            res->ane_hw_events[s]    = nil;
+            res->ane_hw_handles[s]   = nil;
+            res->ane_hw_io_evs[s]    = NULL;
+            res->ane_hw_seqs[s]      = 0;
+            res->ane_hw_done_vals[s] = 0;
+        }
         res->ane_listener      = nil;
         res->ane_listen_q      = nil;
         res->ane_event_seq     = 0;

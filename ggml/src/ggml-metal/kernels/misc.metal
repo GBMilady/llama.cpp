@@ -3348,41 +3348,46 @@ kernel void kernel_mul_mm_f16_f32_swiglu_dualpipe(
     const uint M = (uint) args.ne1;
     const uint N = (uint) args.ne0;
     const uint K = (uint) args.ne00;
-    const uint m_base = tgpig.x * 32u;
+    const uint m_base = tgpig.x * 64u;
     const uint n_base = tgpig.y * 32u;
     if (m_base >= M || n_base >= N) return;
 
     const uint r = tiitg >> 2;        // 0..31
     const uint c = (tiitg & 3u) * 8u; // 0, 8, 16, 24
 
-    threadgroup half  X_sh [32 * 32];
+    // BM=64, BN=32, BK=32 -> 2x weight reuse across 64 tokens! (8 KiB X + WG + WU + 2 KiB staging)
+    threadgroup half  X_sh [64 * 32];
     threadgroup half  WG_sh[32 * 32];
     threadgroup half  WU_sh[32 * 32];
     threadgroup float sg_g [4][64];
     threadgroup float sg_u [4][64];
 
-    simdgroup_float8x8 ag00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    // 4 SGs split M (each SG owns 16 M rows x 32 N cols: 2x4 tiles of 8x8 for gate & up)
+    simdgroup_float8x8 ag[2][4];
+    simdgroup_float8x8 au[2][4];
+    for (uint mi = 0; mi < 2u; ++mi) {
+        for (uint ni = 0; ni < 4u; ++ni) {
+            ag[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            au[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
 
-    const uint sg_m = (sgitg >> 1) * 16u;
-    const uint sg_n = (sgitg & 1u) * 16u;
+    const uint sg_m = sgitg * 16u;
 
     for (uint k = 0; k < K; k += 32u) {
-        const uint m_row = m_base + r;
-        threadgroup half * xd = X_sh + r * 32u + c;
-        if (m_row < M) {
-            device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + k + c;
-            *(threadgroup half4 *)(xd + 0u) = half4(*(device const float4 *)(xs + 0u));
-            *(threadgroup half4 *)(xd + 4u) = half4(*(device const float4 *)(xs + 4u));
-        } else {
-            *(threadgroup half4 *)(xd + 0u) = half4(0.0h);
-            *(threadgroup half4 *)(xd + 4u) = half4(0.0h);
+        // Load 64 rows of X ONCE (two 32-row halves)
+        for (uint mh = 0; mh < 2u; ++mh) {
+            const uint mr = mh * 32u + r;
+            const uint m_row = m_base + mr;
+            threadgroup half * xd = X_sh + mr * 32u + c;
+            if (m_row < M) {
+                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + k + c;
+                *(threadgroup half4 *)(xd + 0u) = half4(*(device const float4 *)(xs + 0u));
+                *(threadgroup half4 *)(xd + 4u) = half4(*(device const float4 *)(xs + 4u));
+            } else {
+                *(threadgroup half4 *)(xd + 0u) = half4(0.0h);
+                *(threadgroup half4 *)(xd + 4u) = half4(0.0h);
+            }
         }
 
         const uint n_row = n_base + r;
@@ -3405,32 +3410,48 @@ kernel void kernel_mul_mm_f16_f32_swiglu_dualpipe(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint kk = 0; kk < 32u; kk += 8u) {
-            simdgroup_half8x8 A0, A1, BG0, BG1, BU0, BU1;
-            simdgroup_load(A0,  X_sh  + (sg_m + 0u) * 32u + kk, 32, ulong2(0, 0), false);
-            simdgroup_load(A1,  X_sh  + (sg_m + 8u) * 32u + kk, 32, ulong2(0, 0), false);
-            simdgroup_load(BG0, WG_sh + (sg_n + 0u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_load(BG1, WG_sh + (sg_n + 8u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(ag00, A0, BG0, ag00);
-            simdgroup_multiply_accumulate(ag01, A0, BG1, ag01);
-            simdgroup_multiply_accumulate(ag10, A1, BG0, ag10);
-            simdgroup_multiply_accumulate(ag11, A1, BG1, ag11);
+            simdgroup_half8x8 A0, A1, B0, B1, B2, B3;
+            simdgroup_load(A0, X_sh + (sg_m + 0u) * 32u + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(A1, X_sh + (sg_m + 8u) * 32u + kk, 32, ulong2(0, 0), false);
 
-            simdgroup_load(BU0, WU_sh + (sg_n + 0u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_load(BU1, WU_sh + (sg_n + 8u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(au00, A0, BU0, au00);
-            simdgroup_multiply_accumulate(au01, A0, BU1, au01);
-            simdgroup_multiply_accumulate(au10, A1, BU0, au10);
-            simdgroup_multiply_accumulate(au11, A1, BU1, au11);
+            simdgroup_load(B0, WG_sh +  0u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B1, WG_sh +  8u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B2, WG_sh + 16u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B3, WG_sh + 24u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(ag[0][0], A0, B0, ag[0][0]);
+            simdgroup_multiply_accumulate(ag[0][1], A0, B1, ag[0][1]);
+            simdgroup_multiply_accumulate(ag[0][2], A0, B2, ag[0][2]);
+            simdgroup_multiply_accumulate(ag[0][3], A0, B3, ag[0][3]);
+            simdgroup_multiply_accumulate(ag[1][0], A1, B0, ag[1][0]);
+            simdgroup_multiply_accumulate(ag[1][1], A1, B1, ag[1][1]);
+            simdgroup_multiply_accumulate(ag[1][2], A1, B2, ag[1][2]);
+            simdgroup_multiply_accumulate(ag[1][3], A1, B3, ag[1][3]);
+
+            simdgroup_load(B0, WU_sh +  0u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B1, WU_sh +  8u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B2, WU_sh + 16u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B3, WU_sh + 24u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(au[0][0], A0, B0, au[0][0]);
+            simdgroup_multiply_accumulate(au[0][1], A0, B1, au[0][1]);
+            simdgroup_multiply_accumulate(au[0][2], A0, B2, au[0][2]);
+            simdgroup_multiply_accumulate(au[0][3], A0, B3, au[0][3]);
+            simdgroup_multiply_accumulate(au[1][0], A1, B0, au[1][0]);
+            simdgroup_multiply_accumulate(au[1][1], A1, B1, au[1][1]);
+            simdgroup_multiply_accumulate(au[1][2], A1, B2, au[1][2]);
+            simdgroup_multiply_accumulate(au[1][3], A1, B3, au[1][3]);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const uint lane = tiitg & 31u;
-    dualpipe_swiglu_store_tile8x8(ag00, au00, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 0u, n_base + sg_n + 0u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag01, au01, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 0u, n_base + sg_n + 8u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag10, au10, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 8u, n_base + sg_n + 0u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag11, au11, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 8u, n_base + sg_n + 8u, M, N, lane);
+    for (uint mi = 0; mi < 2u; ++mi) {
+        for (uint ni = 0; ni < 4u; ++ni) {
+            dualpipe_swiglu_store_tile8x8(
+                ag[mi][ni], au[mi][ni], sg_g[sgitg], sg_u[sgitg], dst,
+                m_base + sg_m + mi * 8u, n_base + ni * 8u, M, N, lane);
+        }
+    }
 }
 
 kernel void kernel_mul_mm_q8_0_f32_swiglu_dualpipe(
@@ -3445,41 +3466,43 @@ kernel void kernel_mul_mm_q8_0_f32_swiglu_dualpipe(
     const uint M = (uint) args.ne1;
     const uint N = (uint) args.ne0;
     const uint K = (uint) args.ne00;
-    const uint m_base = tgpig.x * 32u;
+    const uint m_base = tgpig.x * 64u;
     const uint n_base = tgpig.y * 32u;
     if (m_base >= M || n_base >= N) return;
 
     const uint r = tiitg >> 2;        // 0..31
     const uint c = (tiitg & 3u) * 8u; // 0, 8, 16, 24
 
-    threadgroup half  X_sh [32 * 32];
+    threadgroup half  X_sh [64 * 32];
     threadgroup half  WG_sh[32 * 32];
     threadgroup half  WU_sh[32 * 32];
     threadgroup float sg_g [4][64];
     threadgroup float sg_u [4][64];
 
-    simdgroup_float8x8 ag00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 ag[2][4];
+    simdgroup_float8x8 au[2][4];
+    for (uint mi = 0; mi < 2u; ++mi) {
+        for (uint ni = 0; ni < 4u; ++ni) {
+            ag[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            au[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
 
-    const uint sg_m = (sgitg >> 1) * 16u;
-    const uint sg_n = (sgitg & 1u) * 16u;
+    const uint sg_m = sgitg * 16u;
 
     for (uint k = 0; k < K; k += 32u) {
-        const uint m_row = m_base + r;
-        threadgroup half * xd = X_sh + r * 32u + c;
-        if (m_row < M) {
-            device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + k + c;
-            *(threadgroup half4 *)(xd + 0u) = half4(*(device const float4 *)(xs + 0u));
-            *(threadgroup half4 *)(xd + 4u) = half4(*(device const float4 *)(xs + 4u));
-        } else {
-            *(threadgroup half4 *)(xd + 0u) = half4(0.0h);
-            *(threadgroup half4 *)(xd + 4u) = half4(0.0h);
+        for (uint mh = 0; mh < 2u; ++mh) {
+            const uint mr = mh * 32u + r;
+            const uint m_row = m_base + mr;
+            threadgroup half * xd = X_sh + mr * 32u + c;
+            if (m_row < M) {
+                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + k + c;
+                *(threadgroup half4 *)(xd + 0u) = half4(*(device const float4 *)(xs + 0u));
+                *(threadgroup half4 *)(xd + 4u) = half4(*(device const float4 *)(xs + 4u));
+            } else {
+                *(threadgroup half4 *)(xd + 0u) = half4(0.0h);
+                *(threadgroup half4 *)(xd + 4u) = half4(0.0h);
+            }
         }
 
         const uint n_row = n_base + r;
@@ -3507,32 +3530,48 @@ kernel void kernel_mul_mm_q8_0_f32_swiglu_dualpipe(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint kk = 0; kk < 32u; kk += 8u) {
-            simdgroup_half8x8 A0, A1, BG0, BG1, BU0, BU1;
-            simdgroup_load(A0,  X_sh  + (sg_m + 0u) * 32u + kk, 32, ulong2(0, 0), false);
-            simdgroup_load(A1,  X_sh  + (sg_m + 8u) * 32u + kk, 32, ulong2(0, 0), false);
-            simdgroup_load(BG0, WG_sh + (sg_n + 0u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_load(BG1, WG_sh + (sg_n + 8u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(ag00, A0, BG0, ag00);
-            simdgroup_multiply_accumulate(ag01, A0, BG1, ag01);
-            simdgroup_multiply_accumulate(ag10, A1, BG0, ag10);
-            simdgroup_multiply_accumulate(ag11, A1, BG1, ag11);
+            simdgroup_half8x8 A0, A1, B0, B1, B2, B3;
+            simdgroup_load(A0, X_sh + (sg_m + 0u) * 32u + kk, 32, ulong2(0, 0), false);
+            simdgroup_load(A1, X_sh + (sg_m + 8u) * 32u + kk, 32, ulong2(0, 0), false);
 
-            simdgroup_load(BU0, WU_sh + (sg_n + 0u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_load(BU1, WU_sh + (sg_n + 8u) * 32u + kk, 32, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(au00, A0, BU0, au00);
-            simdgroup_multiply_accumulate(au01, A0, BU1, au01);
-            simdgroup_multiply_accumulate(au10, A1, BU0, au10);
-            simdgroup_multiply_accumulate(au11, A1, BU1, au11);
+            simdgroup_load(B0, WG_sh +  0u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B1, WG_sh +  8u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B2, WG_sh + 16u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B3, WG_sh + 24u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(ag[0][0], A0, B0, ag[0][0]);
+            simdgroup_multiply_accumulate(ag[0][1], A0, B1, ag[0][1]);
+            simdgroup_multiply_accumulate(ag[0][2], A0, B2, ag[0][2]);
+            simdgroup_multiply_accumulate(ag[0][3], A0, B3, ag[0][3]);
+            simdgroup_multiply_accumulate(ag[1][0], A1, B0, ag[1][0]);
+            simdgroup_multiply_accumulate(ag[1][1], A1, B1, ag[1][1]);
+            simdgroup_multiply_accumulate(ag[1][2], A1, B2, ag[1][2]);
+            simdgroup_multiply_accumulate(ag[1][3], A1, B3, ag[1][3]);
+
+            simdgroup_load(B0, WU_sh +  0u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B1, WU_sh +  8u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B2, WU_sh + 16u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_load(B3, WU_sh + 24u * 32u + kk, 32, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(au[0][0], A0, B0, au[0][0]);
+            simdgroup_multiply_accumulate(au[0][1], A0, B1, au[0][1]);
+            simdgroup_multiply_accumulate(au[0][2], A0, B2, au[0][2]);
+            simdgroup_multiply_accumulate(au[0][3], A0, B3, au[0][3]);
+            simdgroup_multiply_accumulate(au[1][0], A1, B0, au[1][0]);
+            simdgroup_multiply_accumulate(au[1][1], A1, B1, au[1][1]);
+            simdgroup_multiply_accumulate(au[1][2], A1, B2, au[1][2]);
+            simdgroup_multiply_accumulate(au[1][3], A1, B3, au[1][3]);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const uint lane = tiitg & 31u;
-    dualpipe_swiglu_store_tile8x8(ag00, au00, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 0u, n_base + sg_n + 0u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag01, au01, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 0u, n_base + sg_n + 8u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag10, au10, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 8u, n_base + sg_n + 0u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag11, au11, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 8u, n_base + sg_n + 8u, M, N, lane);
+    for (uint mi = 0; mi < 2u; ++mi) {
+        for (uint ni = 0; ni < 4u; ++ni) {
+            dualpipe_swiglu_store_tile8x8(
+                ag[mi][ni], au[mi][ni], sg_g[sgitg], sg_u[sgitg], dst,
+                m_base + sg_m + mi * 8u, n_base + ni * 8u, M, N, lane);
+        }
+    }
 }
 
 #if defined(GGML_METAL_HAS_BF16)
@@ -3548,39 +3587,41 @@ kernel void kernel_mul_mm_bf16_f32_swiglu_dualpipe(
     const uint M = (uint) args.ne1;
     const uint N = (uint) args.ne0;
     const uint K = (uint) args.ne00;
-    const uint m_base = tgpig.x * 32u;
+    const uint m_base = tgpig.x * 64u;
     const uint n_base = tgpig.y * 32u;
     if (m_base >= M || n_base >= N) return;
 
     const uint r = tiitg >> 2;        // 0..31
     const uint c = (tiitg & 3u) * 4u; // 0, 4, 8, 12
 
-    threadgroup float X_sh [32 * 16];
+    threadgroup float X_sh [64 * 16];
     threadgroup float WG_sh[32 * 16];
     threadgroup float WU_sh[32 * 16];
     threadgroup float sg_g [4][64];
     threadgroup float sg_u [4][64];
 
-    simdgroup_float8x8 ag00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 ag11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 au11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 ag[2][4];
+    simdgroup_float8x8 au[2][4];
+    for (uint mi = 0; mi < 2u; ++mi) {
+        for (uint ni = 0; ni < 4u; ++ni) {
+            ag[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            au[mi][ni] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        }
+    }
 
-    const uint sg_m = (sgitg >> 1) * 16u;
-    const uint sg_n = (sgitg & 1u) * 16u;
+    const uint sg_m = sgitg * 16u;
 
     for (uint k = 0; k < K; k += 16u) {
-        const uint m_row = m_base + r;
-        threadgroup float * xd = X_sh + r * 16u + c;
-        if (m_row < M) {
-            device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + k + c;
-            *(threadgroup float4 *) xd = *(device const float4 *) xs;
-        } else {
-            *(threadgroup float4 *) xd = float4(0.0f);
+        for (uint mh = 0; mh < 2u; ++mh) {
+            const uint mr = mh * 32u + r;
+            const uint m_row = m_base + mr;
+            threadgroup float * xd = X_sh + mr * 16u + c;
+            if (m_row < M) {
+                device const float * xs = (device const float *)(src1 + (ulong) m_row * args.nb11) + k + c;
+                *(threadgroup float4 *) xd = *(device const float4 *) xs;
+            } else {
+                *(threadgroup float4 *) xd = float4(0.0f);
+            }
         }
 
         const uint n_row = n_base + r;
@@ -3599,31 +3640,47 @@ kernel void kernel_mul_mm_bf16_f32_swiglu_dualpipe(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint kk = 0; kk < 16u; kk += 8u) {
-            simdgroup_float8x8 A0, A1, BG0, BG1, BU0, BU1;
-            simdgroup_load(A0,  X_sh  + (sg_m + 0u) * 16u + kk, 16, ulong2(0, 0), false);
-            simdgroup_load(A1,  X_sh  + (sg_m + 8u) * 16u + kk, 16, ulong2(0, 0), false);
-            simdgroup_load(BG0, WG_sh + (sg_n + 0u) * 16u + kk, 16, ulong2(0, 0), true);
-            simdgroup_load(BG1, WG_sh + (sg_n + 8u) * 16u + kk, 16, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(ag00, A0, BG0, ag00);
-            simdgroup_multiply_accumulate(ag01, A0, BG1, ag01);
-            simdgroup_multiply_accumulate(ag10, A1, BG0, ag10);
-            simdgroup_multiply_accumulate(ag11, A1, BG1, ag11);
+            simdgroup_float8x8 A0, A1, B0, B1, B2, B3;
+            simdgroup_load(A0, X_sh + (sg_m + 0u) * 16u + kk, 16, ulong2(0, 0), false);
+            simdgroup_load(A1, X_sh + (sg_m + 8u) * 16u + kk, 16, ulong2(0, 0), false);
 
-            simdgroup_load(BU0, WU_sh + (sg_n + 0u) * 16u + kk, 16, ulong2(0, 0), true);
-            simdgroup_load(BU1, WU_sh + (sg_n + 8u) * 16u + kk, 16, ulong2(0, 0), true);
-            simdgroup_multiply_accumulate(au00, A0, BU0, au00);
-            simdgroup_multiply_accumulate(au01, A0, BU1, au01);
-            simdgroup_multiply_accumulate(au10, A1, BU0, au10);
-            simdgroup_multiply_accumulate(au11, A1, BU1, au11);
+            simdgroup_load(B0, WG_sh +  0u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B1, WG_sh +  8u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B2, WG_sh + 16u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B3, WG_sh + 24u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(ag[0][0], A0, B0, ag[0][0]);
+            simdgroup_multiply_accumulate(ag[0][1], A0, B1, ag[0][1]);
+            simdgroup_multiply_accumulate(ag[0][2], A0, B2, ag[0][2]);
+            simdgroup_multiply_accumulate(ag[0][3], A0, B3, ag[0][3]);
+            simdgroup_multiply_accumulate(ag[1][0], A1, B0, ag[1][0]);
+            simdgroup_multiply_accumulate(ag[1][1], A1, B1, ag[1][1]);
+            simdgroup_multiply_accumulate(ag[1][2], A1, B2, ag[1][2]);
+            simdgroup_multiply_accumulate(ag[1][3], A1, B3, ag[1][3]);
+
+            simdgroup_load(B0, WU_sh +  0u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B1, WU_sh +  8u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B2, WU_sh + 16u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_load(B3, WU_sh + 24u * 16u + kk, 16, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(au[0][0], A0, B0, au[0][0]);
+            simdgroup_multiply_accumulate(au[0][1], A0, B1, au[0][1]);
+            simdgroup_multiply_accumulate(au[0][2], A0, B2, au[0][2]);
+            simdgroup_multiply_accumulate(au[0][3], A0, B3, au[0][3]);
+            simdgroup_multiply_accumulate(au[1][0], A1, B0, au[1][0]);
+            simdgroup_multiply_accumulate(au[1][1], A1, B1, au[1][1]);
+            simdgroup_multiply_accumulate(au[1][2], A1, B2, au[1][2]);
+            simdgroup_multiply_accumulate(au[1][3], A1, B3, au[1][3]);
         }
 
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     const uint lane = tiitg & 31u;
-    dualpipe_swiglu_store_tile8x8(ag00, au00, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 0u, n_base + sg_n + 0u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag01, au01, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 0u, n_base + sg_n + 8u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag10, au10, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 8u, n_base + sg_n + 0u, M, N, lane);
-    dualpipe_swiglu_store_tile8x8(ag11, au11, sg_g[sgitg], sg_u[sgitg], dst, m_base + sg_m + 8u, n_base + sg_n + 8u, M, N, lane);
+    for (uint mi = 0; mi < 2u; ++mi) {
+        for (uint ni = 0; ni < 4u; ++ni) {
+            dualpipe_swiglu_store_tile8x8(
+                ag[mi][ni], au[mi][ni], sg_g[sgitg], sg_u[sgitg], dst,
+                m_base + sg_m + mi * 8u, n_base + ni * 8u, M, N, lane);
+        }
+    }
 }
 #endif

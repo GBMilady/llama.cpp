@@ -441,6 +441,9 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        uint32_t n_ctx_initial;         // initial allocated KV cache size for dynamic grow, 0 = full n_ctx
+        bool     kv_grow;               // grow KV cache buffers on demand from n_ctx_initial up to n_ctx_seq
     };
 
     struct llama_model_tensor_override {
@@ -873,6 +876,9 @@ extern "C" {
 
     // Check if the memory supports shifting
     LLAMA_API bool llama_memory_can_shift(llama_memory_t mem);
+
+    // Current allocated KV cache cell capacity (0 if not applicable)
+    LLAMA_API uint32_t llama_memory_kv_size(llama_memory_t mem);
 
     //
     // State / sessions

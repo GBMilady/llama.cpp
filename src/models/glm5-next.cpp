@@ -212,7 +212,7 @@ llama_memory_i * llama_model_glm5_next::create_memory(const llama_memory_params 
         /* attn_type_k       */ params.type_k,
         /* attn_type_v       */ params.type_v,
         /* attn_v_trans      */ !cparams.flash_attn,
-        /* attn_kv_size      */ cparams.n_ctx_seq,
+        /* attn_kv_size      */ hparams.swa_type == LLAMA_SWA_TYPE_NONE ? cparams.n_ctx_initial : cparams.n_ctx_seq,
         /* attn_n_swa        */ hparams.n_swa,
         /* attn_swa_type     */ hparams.swa_type,
         /* recurrent_type_r  */ GGML_TYPE_F32,

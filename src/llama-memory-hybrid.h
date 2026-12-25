@@ -82,6 +82,10 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0)       override;
 
+    bool     resize         (uint32_t new_kv_size) override;
+    uint32_t get_kv_size    () const               override;
+    void     set_kv_size_max(uint32_t max_kv_size) override;
+
     //
     // llama_memory_hybrid specific API
     //

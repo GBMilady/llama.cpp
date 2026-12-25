@@ -1688,6 +1688,27 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CTX_SIZE"));
     add_opt(common_arg(
+        {"--ctx-initial", "--kv-dynamic-initial"}, "N",
+        "initial allocated KV cache size in tokens for grow-on-demand KV cache; grows up to -c/--ctx-size on demand; --ctx-initial is an alias for --kv-dynamic-initial (default: 0; growth is off by default; when --kv-grow is set with initial=0, auto-starts at 65536)",
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.n_ctx_initial = value;
+        }
+    ).set_env("LLAMA_ARG_KV_DYNAMIC_INITIAL"));
+    add_opt(common_arg(
+        {"--kv-grow"},
+        {"--no-kv-grow"},
+        "enable grow-on-demand KV cache allocation starting at --kv-dynamic-initial up to -c/--ctx-size; growth is off by default; when --kv-grow is set with initial=0, auto-starts at 65536",
+        [](common_params & params, bool value) {
+            params.kv_grow = value;
+            if (!value) {
+                params.n_ctx_initial = 0;
+            }
+        }
+    ).set_env("LLAMA_ARG_KV_GROW"));
+    add_opt(common_arg(
         { "--kv-unified-per-slot" }, "N",
         "context limit per parallel slot (default: unset, behavior unchanged).\n"
         "when set without -c/--ctx-size, the shared KV pool is sized to n_parallel*N",

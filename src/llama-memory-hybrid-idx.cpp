@@ -354,15 +354,20 @@ void llama_memory_hybrid_idx::state_read(llama_io_read_i & io, llama_seq_id seq_
     // two find_slot calls agree only while both caches see the same occupancy, which a restore cannot promise
     llama_kv_cache::slot_info_vec_t sinfos_attn;
 
+    // route any restore-time growth through this->resize() so mem_attn and mem_idx grow atomically
+    const llama_kv_cache::resize_cb_t resize_cb = mem_idx
+        ? llama_kv_cache::resize_cb_t([this](uint32_t new_kv_size) { return this->resize(new_kv_size); })
+        : nullptr;
+
     try {
         // the indexer cache has the SWA type of the attention cache, so both read the same partial state
-        get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr);
+        get_mem_attn()->state_read_sinfo(io, seq_id, flags, mem_idx ? &sinfos_attn : nullptr, nullptr, resize_cb);
 
         get_mem_recr()->state_read(io, seq_id, flags);
 
         // [TAG_HYBRID_IDX_STATE] must mirror the write order in state_write
         if (mem_idx) {
-            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn);
+            mem_idx->state_read_sinfo(io, seq_id, flags, nullptr, &sinfos_attn, resize_cb);
             // a restore that rewrites cells does it behind the pool layout's back
             if (!sinfos_attn.empty()) {
                 if (mem_idx->is_compact_idx()) {
@@ -444,6 +449,39 @@ void llama_memory_hybrid_idx::state_drop(llama_seq_id seq_id) {
 
 llama_kv_cache * llama_memory_hybrid_idx::get_mem_idx() const {
     return mem_idx.get();
+}
+
+bool llama_memory_hybrid_idx::resize(uint32_t new_kv_size) {
+    if (!mem_idx) {
+        return llama_memory_hybrid::resize(new_kv_size);
+    }
+
+    // Two-phase atomic resize: allocate & copy both mem_attn and mem_idx before committing either swap
+    // so an OOM in either cache leaves both untouched and consistent. mem_recr is never touched.
+    llama_kv_cache::resize_plan plan_attn(get_mem_attn()->is_no_alloc());
+    if (!get_mem_attn()->prepare_resize(new_kv_size, plan_attn)) {
+        return false;
+    }
+
+    llama_kv_cache::resize_plan plan_idx(mem_idx->is_no_alloc());
+    if (!mem_idx->prepare_resize(new_kv_size, plan_idx)) {
+        return false;
+    }
+
+    get_mem_attn()->commit_resize(std::move(plan_attn));
+    mem_idx->commit_resize(std::move(plan_idx));
+
+    // Rebuild CPU kpool layout from preserved cells on next step; keep mem_idx_stale intact (no re-pooling).
+    kpool_layout_invalidate(-1);
+
+    return true;
+}
+
+void llama_memory_hybrid_idx::set_kv_size_max(uint32_t max_kv_size) {
+    llama_memory_hybrid::set_kv_size_max(max_kv_size);
+    if (mem_idx) {
+        mem_idx->set_kv_size_max(max_kv_size);
+    }
 }
 
 //

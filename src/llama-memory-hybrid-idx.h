@@ -80,6 +80,9 @@ public:
     bool state_write_qsa_ckpt(llama_io_write_i & io, llama_seq_id seq_id) const override;
     bool state_read_qsa_ckpt (llama_io_read_i  & io, llama_seq_id seq_id)       override;
 
+    bool resize         (uint32_t new_kv_size) override;
+    void set_kv_size_max(uint32_t max_kv_size) override;
+
     //
     // llama_memory_hybrid_idx specific API
     //

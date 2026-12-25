@@ -5,8 +5,10 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <atomic>
 #include <memory>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -167,9 +169,50 @@ public:
     void state_write(llama_io_write_i & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) const override;
     void state_read (llama_io_read_i  & io, llama_seq_id seq_id = -1, llama_state_seq_flags flags = 0) override;
 
+    bool     resize         (uint32_t new_kv_size) override;
+    uint32_t get_kv_size    () const               override;
+    void     set_kv_size_max(uint32_t max_kv_size) override;
+
     //
     // llama_kv_cache specific API
     //
+
+    struct kv_layer {
+        // layer index in the model
+        // note: can be different from the layer index in the KV cache
+        uint32_t il;
+
+        ggml_tensor * k;
+        ggml_tensor * v;
+        ggml_tensor * k_raw_ring = nullptr;
+
+        ggml_tensor * k_scale;
+        ggml_tensor * v_scale;
+
+        std::vector<ggml_tensor *> k_stream;
+        std::vector<ggml_tensor *> v_stream;
+
+        ggml_tensor * k_rot = nullptr;
+        ggml_tensor * v_rot = nullptr;
+    };
+
+    // Two-phase resize plan so compound caches (e.g. mem_attn + mem_idx) can allocate & copy
+    // atomically before committing either swap.
+    struct resize_plan {
+        uint32_t new_kv_size           = 0;
+        uint32_t new_compact_pool_size = 0;
+        uint32_t active_cells_copied   = 0;
+        int64_t  t_start_us            = 0;
+
+        llama_memory_bufs     ctxs_bufs;
+        std::vector<kv_layer> layers;
+
+        explicit resize_plan(bool no_alloc) : ctxs_bufs(no_alloc) {}
+    };
+
+    bool prepare_resize(uint32_t new_kv_size, resize_plan & plan) const;
+    void commit_resize (resize_plan && plan);
+    bool is_no_alloc   () const { return ctxs_bufs.no_alloc; }
 
     uint32_t get_size()     const;
     uint32_t get_n_seq_max() const;
@@ -195,16 +238,20 @@ public:
     // The stream holding seq_id's cells.
     uint32_t get_stream(llama_seq_id seq_id) const;
 
+    using resize_cb_t = std::function<bool(uint32_t)>;
+
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
     //   sinfos_in : if set, the layout to use instead of searching. one entry per stream, cell count must match the blob
+    //   resize_cb : if set, called instead of resize() so compound caches grow all sub-caches atomically
     void state_read_sinfo(
             llama_io_read_i & io,
                llama_seq_id   seq_id,
       llama_state_seq_flags   flags,
             slot_info_vec_t * sinfos_out,
-      const slot_info_vec_t * sinfos_in);
+      const slot_info_vec_t * sinfos_in,
+        const resize_cb_t   & resize_cb = nullptr);
 
     // undo a state_read() of seq_id (-1 for the whole cache) that another memory module failed to complete
     void state_clear(llama_seq_id seq_id);
@@ -314,24 +361,13 @@ private:
     const llama_model & model;
     const llama_hparams & hparams;
 
-    struct kv_layer {
-        // layer index in the model
-        // note: can be different from the layer index in the KV cache
-        uint32_t il;
-
-        ggml_tensor * k;
-        ggml_tensor * v;
-        ggml_tensor * k_raw_ring = nullptr;
-
-        ggml_tensor * k_scale;
-        ggml_tensor * v_scale;
-
-        std::vector<ggml_tensor *> k_stream;
-        std::vector<ggml_tensor *> v_stream;
-
-        ggml_tensor * k_rot = nullptr;
-        ggml_tensor * v_rot = nullptr;
-    };
+    kv_layer create_layer_tensors(
+            ggml_context * ctx,
+                uint32_t   il,
+                uint32_t   alloc_kv_size,
+                uint32_t   pool_size,
+               ggml_type   t_k,
+               ggml_type   t_v) const;
 
     bool v_trans = true;  // the value tensor is transposed
 
@@ -406,6 +442,11 @@ private:
     bool     compact_idx       = false;
     uint32_t compact_pool_size = 0;
 
+    // Dynamic grow-on-demand state
+    std::string           name_tag_str;
+    std::atomic<uint32_t> kv_size_cur{0};
+    uint32_t              kv_size_max = 0;
+
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
 
@@ -436,7 +477,7 @@ private:
     void state_write_data(llama_io_write_i & io, const cell_ranges_t & cr) const;
 
     // sinfo_in, when set, replaces the find_slot call: the cells are given by the caller
-    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr);
+    bool state_read_meta(llama_io_read_i & io, uint32_t strm, uint32_t cell_count,       slot_info & sinfo, llama_seq_id dest_seq_id = -1, const slot_info * sinfo_in = nullptr, const resize_cb_t & resize_cb = nullptr);
     bool state_read_data(llama_io_read_i & io, uint32_t strm, uint32_t cell_count, const slot_info & sinfo);
 
     void state_clear(llama_seq_id seq_id, uint32_t strm, const slot_info & sinfo);

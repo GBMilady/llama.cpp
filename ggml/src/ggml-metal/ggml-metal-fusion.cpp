@@ -1572,6 +1572,90 @@ static bool ggml_metal_fusion_check_mul_mat_q8_0_gate_up_swiglu(
     return true;
 }
 
+// Patch 0103 (M2): Prefill (ne11 >= 9) fused MUL_MAT(gate) + MUL_MAT(up) + GLU(swiglu)
+// using Apple9 dual-pipe 0xcf MMA (FP32 pipe) + FP16 ALU dequant & SwiGLU epilogue.
+// GGML_METAL_DUALPIPE_SWIGLU: 0=off, 1=F16 only (default ON, +18.7-21.8%), 2=F16+Q8_0+BF16.
+static bool ggml_metal_fusion_check_mul_mat_dualpipe_swiglu(
+        const ggml_metal_fusion       * fusion,
+        const ggml_tensor * const     * nodes,
+        const ggml_cgraph             * gf,
+        const int                     * node_idxs,
+              int                       idx,
+              ggml_metal_fusion_mode    mode) {
+    GGML_UNUSED(fusion);
+    GGML_UNUSED(mode);
+
+    static const int dp_mode = []() {
+        const char * v = getenv("GGML_METAL_DUALPIPE_SWIGLU");
+        if (!v || v[0] == '\0') return 1; // default ON for proven F16 (+18.7-21.8%)
+        return atoi(v);
+    }();
+    if (dp_mode <= 0) {
+        return false;
+    }
+
+    const ggml_tensor * m0  = nodes[0];
+    const ggml_tensor * m1  = nodes[1];
+    const ggml_tensor * glu = nodes[2];
+
+    if (m0->op != GGML_OP_MUL_MAT || m1->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU) {
+        return false;
+    }
+    if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] == nullptr) {
+        return false;
+    }
+    if (ggml_get_op_params_i32(glu, 1) != 0) {
+        return false;
+    }
+    const bool m0_is_gate = (glu->src[0] == m0 && glu->src[1] == m1);
+    const bool m1_is_gate = (glu->src[0] == m1 && glu->src[1] == m0);
+    if (!m0_is_gate && !m1_is_gate) {
+        return false;
+    }
+    if (ggml_node_get_use_count(gf, node_idxs[idx + 0]) != 1 ||
+        ggml_node_get_use_count(gf, node_idxs[idx + 1]) != 1) {
+        return false;
+    }
+    if (m0->src[1] != m1->src[1]) {
+        return false;
+    }
+    if (ggml_get_src_scale(m0, 0) != nullptr || ggml_get_src_scale(m1, 0) != nullptr) {
+        return false;
+    }
+    const ggml_tensor * w0 = m0->src[0];
+    const ggml_tensor * w1 = m1->src[0];
+    const ggml_tensor * x  = m0->src[1];
+    if (!w0 || !w1 || !x) {
+        return false;
+    }
+    const bool is_f16  = (w0->type == GGML_TYPE_F16  && w1->type == GGML_TYPE_F16);
+    const bool is_more = (dp_mode >= 2) &&
+        ((w0->type == GGML_TYPE_Q8_0 && w1->type == GGML_TYPE_Q8_0) ||
+         (w0->type == GGML_TYPE_BF16 && w1->type == GGML_TYPE_BF16));
+    if ((!is_f16 && !is_more) ||
+        x->type != GGML_TYPE_F32 || m0->type != GGML_TYPE_F32 ||
+        m1->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ggml_is_transposed(w0) || ggml_is_transposed(w1) || ggml_is_transposed(x)) {
+        return false;
+    }
+    if (!ggml_are_same_shape(w0, w1) || !ggml_are_same_stride(w0, w1)) {
+        return false;
+    }
+    if (x->nb[0] != sizeof(float) || !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    // Prefill batch (ne11 >= 9) — disjoint from few-row MMA (2 <= ne11 <= 8)
+    if (x->ne[1] <= 8 || x->ne[2] != 1 || x->ne[3] != 1 || w0->ne[2] != 1 || w0->ne[3] != 1) {
+        return false;
+    }
+    if (w0->ne[0] < 64 || (w0->ne[0] % 32) != 0) {
+        return false;
+    }
+    return true;
+}
+
 // Fused MUL_MAT(w_up, lo) + [RESHAPE...] + DSV4_HC_PRE(gated, hc=4):
 // Eliminates 75x DSV4_HC_PRE dispatches & ~41 MB/step of hc_gate DRAM R+W traffic (direct register sigmoid-mix!)
 static bool ggml_metal_fusion_check_mul_mat_dsv4_hc_pre_gated(
@@ -2172,6 +2256,7 @@ static const std::vector<ggml_metal_fusion> ggml_metal_fusions = {
     { GGML_METAL_FUSION_CONT_SSM_CONV_SILU_QK_L2,  ops_cont_ssm_conv_silu_qk_l2,  {2, 4}, true, ggml_metal_fusion_check_cont_ssm_conv_silu_qk_l2 },
     { GGML_METAL_FUSION_CONT_SSM_CONV_SILU,        ops_cont_ssm_conv_silu,        {}, true,  ggml_metal_fusion_check_cont_ssm_conv_silu },
     { GGML_METAL_FUSION_MUL_MAT_Q8_0_GATE_UP_SWIGLU, ops_mul_mat_q8_0_gate_up_swiglu, {}, true, ggml_metal_fusion_check_mul_mat_q8_0_gate_up_swiglu },
+    { GGML_METAL_FUSION_MUL_MAT_DUALPIPE_SWIGLU,     ops_mul_mat_q8_0_gate_up_swiglu, {}, true, ggml_metal_fusion_check_mul_mat_dualpipe_swiglu },
     { GGML_METAL_FUSION_MUL_MAT_HC_SCALE_SILU,       ops_mul_mat_hc_scale_silu_view,  {1}, true, ggml_metal_fusion_check_mul_mat_hc_scale_silu },
     { GGML_METAL_FUSION_MUL_MAT_HC_SCALE_SILU,       ops_mul_mat_hc_scale_silu,       {1}, true, ggml_metal_fusion_check_mul_mat_hc_scale_silu },
     { GGML_METAL_FUSION_MUL_MAT_DSV4_HC_PRE_GATED,   ops_mul_mat_hc_pre_r2,           {}, true, ggml_metal_fusion_check_mul_mat_dsv4_hc_pre_gated },

@@ -1792,6 +1792,34 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 } else {
                     dev->props.max_working_set_size   = dev->mtl_device.maxBufferLength;
                 }
+#if TARGET_OS_OSX
+                // Exp Patch C (M6): AppleAVD <50% RAM wired-memory cliff guard (GGML_METAL_AVD_GUARD=1 or
+                // GGML_METAL_AVD_WIRED_MAX_MB=<MiB>). Prevents Metal wired allocations from crossing 50% of
+                // physical RAM (18.0 GiB on 36 GB hosts) where AppleAVD::isSystemWiredLimitExceeded() blocks HW decode.
+                {
+                    size_t avd_cap = 0;
+                    const char * avd_mb = getenv("GGML_METAL_AVD_WIRED_MAX_MB");
+                    if (avd_mb && avd_mb[0] != '\0' && atol(avd_mb) > 0) {
+                        avd_cap = (size_t) atol(avd_mb) * 1024ULL * 1024ULL;
+                    } else {
+                        const char * avd_en = getenv("GGML_METAL_AVD_GUARD");
+                        if (avd_en && avd_en[0] != '\0' && atoi(avd_en) != 0) {
+                            uint64_t phys_ram = 0;
+                            size_t len = sizeof(phys_ram);
+                            if (sysctlbyname("hw.memsize", &phys_ram, &len, NULL, 0) == 0 && phys_ram > 0) {
+                                avd_cap = (size_t) (phys_ram / 2ULL);
+                            }
+                        }
+                    }
+                    if (avd_cap > 0 && avd_cap < dev->props.max_working_set_size) {
+                        GGML_LOG_INFO("%s: AppleAVD wired-RAM guard active: capping working set %.2f -> %.2f MiB\n",
+                                      __func__,
+                                      dev->props.max_working_set_size / (1024.0 * 1024.0),
+                                      avd_cap / (1024.0 * 1024.0));
+                        dev->props.max_working_set_size = avd_cap;
+                    }
+                }
+#endif
 
                 {
                     const char * val = getenv("GGML_METAL_FUSION_DEBUG");
@@ -2559,7 +2587,9 @@ void ggml_metal_device_event_synchronize(ggml_metal_device_t dev, ggml_metal_eve
 
 void ggml_metal_device_get_memory(ggml_metal_device_t dev, size_t * free, size_t * total) {
     if (@available(macOS 10.12, iOS 16.0, *)) {
-        *total     = dev->mtl_device.recommendedMaxWorkingSetSize;
+        *total     = dev->props.max_working_set_size > 0
+                         ? dev->props.max_working_set_size
+                         : dev->mtl_device.recommendedMaxWorkingSetSize;
         size_t cur = dev->mtl_device.currentAllocatedSize;
         // it's possible to allocate more than `recommendedMaxWorkingSetSize`
         *free      = *total > cur ? *total - cur : 0;

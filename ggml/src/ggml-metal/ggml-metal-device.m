@@ -907,6 +907,43 @@ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline(ggml_meta
     return res;
 }
 
+// Patch 0112: Unprivileged Apple Silicon G15S queue QoS priority helper (MTLIOAccelCommandQueue::setGPUPriority:).
+// Valid foreground values strictly {0=HIGH, 1=NORMAL (OS default), 2=LOW}; passing >=3 asserts validateGPUPriority.
+static bool ggml_metal_set_queue_gpu_priority(id<MTLCommandQueue> q, NSUInteger prio) {
+    if (q == nil || prio > 2) {
+        return false;
+    }
+    SEL sel = NSSelectorFromString(@"setGPUPriority:");
+    if ([q respondsToSelector:sel]) {
+        return ((BOOL (*)(id, SEL, NSUInteger)) objc_msgSend)(q, sel, prio) ? true : false;
+    }
+    return false;
+}
+
+static int ggml_metal_get_env_gpu_priority(void) {
+    static int cached = -2;
+    if (cached == -2) {
+        cached = -1; // unset = leave OS default (1 = NORMAL)
+        const char * ev = getenv("GGML_METAL_GPU_PRIORITY");
+        if (ev && ev[0] != '\0') {
+            if (strcmp(ev, "high") == 0 || strcmp(ev, "HIGH") == 0) {
+                cached = 0;
+            } else if (strcmp(ev, "normal") == 0 || strcmp(ev, "NORMAL") == 0) {
+                cached = 1;
+            } else if (strcmp(ev, "low") == 0 || strcmp(ev, "LOW") == 0) {
+                cached = 2;
+            } else {
+                char * end = NULL;
+                long v = strtol(ev, &end, 10);
+                if (end != ev && v >= 0 && v <= 2) {
+                    cached = (int) v;
+                }
+            }
+        }
+    }
+    return cached;
+}
+
 struct ggml_metal_pipeline_with_params ggml_metal_library_compile_pipeline(ggml_metal_library_t lib, const char * base, const char * name, ggml_metal_cv_t cv) {
     struct ggml_metal_pipeline_with_params res = {
         /*.pipeline =*/ nil,
@@ -1417,6 +1454,8 @@ ggml_metal_rsets_t ggml_metal_rsets_init(ggml_metal_device_t dev) {
             id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"ggml_metal_keepalive"] : nil;
             if (fn) {
                 res->ka_queue    = [dev->mtl_device newCommandQueue];
+                // Patch 0112: Keep background residency keepalive on LOW GPU priority (2) so it never preempts active work
+                ggml_metal_set_queue_gpu_priority(res->ka_queue, 2);
                 res->ka_pipeline = [dev->mtl_device newComputePipelineStateWithFunction:fn error:&err];
                 res->ka_buf      = [dev->mtl_device newBufferWithLength:256 options:MTLResourceStorageModeShared];
             }
@@ -1698,6 +1737,14 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->mtl_queue = [dev->mtl_device newCommandQueue];
                 if (dev->mtl_queue == nil) {
                     GGML_LOG_ERROR("%s: error: failed to create command queue\n", __func__);
+                } else {
+                    const int gpu_prio = ggml_metal_get_env_gpu_priority();
+                    if (gpu_prio >= 0) {
+                        const bool ok_p = ggml_metal_set_queue_gpu_priority(dev->mtl_queue, (NSUInteger) gpu_prio);
+                        GGML_LOG_INFO("%s: GGML_METAL_GPU_PRIORITY=%d (%s) -> %s\n", __func__, gpu_prio,
+                                      gpu_prio == 0 ? "HIGH" : (gpu_prio == 1 ? "NORMAL" : "LOW"),
+                                      ok_p ? "applied" : "unsupported");
+                    }
                 }
 
                 dev->addr_virt = 0x000000400ULL;
@@ -1910,6 +1957,12 @@ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
                 dev->lossless_tex_cache = calloc(1, sizeof(struct ggml_metal_lossless_tex_cache));
                 dev->lossless_tex_cache->lock = [[NSLock alloc] init];
                 dev->lossless_tex_cache->blit_queue = [dev->mtl_device newCommandQueue];
+                {
+                    const int gpu_prio = ggml_metal_get_env_gpu_priority();
+                    if (gpu_prio >= 0 && dev->lossless_tex_cache->blit_queue) {
+                        ggml_metal_set_queue_gpu_priority(dev->lossless_tex_cache->blit_queue, (NSUInteger) gpu_prio);
+                    }
+                }
                 {
                     const char * mb_env = getenv("GGML_METAL_LOSSLESS_TEX_MB");
                     long mb = (mb_env && mb_env[0] != '\0') ? atol(mb_env) : 1024L;
